@@ -51,8 +51,10 @@ command, and verifies the complete pipeline:
 git clone https://github.com/thomaslane79-creator/docking-universal.git
 cd docking-universal
 bash install.sh
-docking-universal run
 ```
+
+On Mac, open the desktop icon when setup finishes. On Ubuntu, run
+`docking-universal desktop` from Terminal.
 
 On Apple Silicon macOS 15 or later, setup installs a private Miniforge under
 `~/.docking-universal` if Conda is unavailable. Other Unix systems require

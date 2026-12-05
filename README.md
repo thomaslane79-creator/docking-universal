@@ -12,7 +12,7 @@ Docking Universal is a desktop application for rigid-receptor molecular docking.
 | **64-bit Windows PC with an Intel or AMD processor** | Follow the [Windows installation steps](docs/installation.md#windows-64-bit-intel-or-amd). Download and extract the ZIP, then double-click the installer. Setup opens its own window. |
 | **Ubuntu** | Follow the [Ubuntu installation steps](docs/installation.md#ubuntu). The CLI and integration workflow are tested in GitHub Actions. Native desktop and PyMOL verification is still open. |
 
-A GitHub account and Git are optional for downloading a copy. Setup needs internet access for dependencies. On Windows, the installer supplies its own Python and Conda. Once the desktop opens, use the on-screen controls to run studies.
+You can download the ZIP without Git or a GitHub account. If you prefer Git, [clone the repository before running setup](docs/installation.md#git-route). Setup needs internet access for dependencies. On Windows, the installer supplies its own Python and Conda. Once the desktop opens, use the on-screen controls to run studies.
 
 ## Try your first study
 

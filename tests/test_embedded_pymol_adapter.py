@@ -10,7 +10,7 @@ class ReviewPickTests(unittest.TestCase):
         import sys
         from types import SimpleNamespace
         from unittest.mock import patch
-        from PyQt6.QtTest import QTest
+        from PyQt6.QtTest import QSignalSpy, QTest
         from docking_universal.gui.qt import QtCore, QtWidgets
         from docking_universal.viewer.embedded_pymol import create_embedded_pymol_widget
 
@@ -36,10 +36,11 @@ class ReviewPickTests(unittest.TestCase):
         residue = {'name': 'ASP', 'chain': 'A', 'number': '30'}
         left = QtCore.Qt.MouseButton.LeftButton
 
+        centers = QSignalSpy(widget.residuePicked)
         QTest.mouseClick(widget, left)
         widget._du_queue_review_pick(residue)
         self.assertEqual(events, [])
-        QTest.qWait(app.doubleClickInterval() + 20)
+        self.assertTrue(centers.wait(app.doubleClickInterval() + 1000))
         self.assertEqual(events, [('center', residue)])
 
         for pick_arrives_first in (True, False):
