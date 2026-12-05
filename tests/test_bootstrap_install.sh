@@ -293,6 +293,56 @@ env PATH="$mock_bin:$PATH" BOOTSTRAP_TEST_STATE="$state_file" \
   "$project_dir/install.sh" >/dev/null || fail "Mac installer with existing desktop item"
 grep -q '^unrelated shortcut$' "$DOCKING_UNIVERSAL_DESKTOP_DIR/Docking Universal.app" || fail "Mac installer replaced an existing desktop item"
 
+# A clean Mac can run the same installer without Conda on PATH.
+mv "$mock_bin/conda" "$work_dir/conda-fixture"
+mkdir "$work_dir/private-desktop"
+cat > "$mock_bin/xcode-select" <<'EOF'
+#!/usr/bin/env bash
+[ "$1" = "-p" ]
+EOF
+cat > "$mock_bin/curl" <<'EOF'
+#!/usr/bin/env bash
+set -eu
+while [ "$1" != "--output" ]; do shift; done
+cat > "$2" <<'INSTALLER'
+#!/usr/bin/env bash
+set -eu
+case "$0" in *.sh) ;; *) exit 2;; esac
+[ "$1" = "-b" ] && [ "$2" = "-p" ]
+mkdir -p "$3/bin"
+cp "$BOOTSTRAP_TEST_CONDA_FIXTURE" "$3/bin/conda"
+INSTALLER
+printf 'downloaded\n' >> "$BOOTSTRAP_TEST_DOWNLOADS"
+EOF
+cat > "$mock_bin/shasum" <<'EOF'
+#!/usr/bin/env bash
+if [ "${BOOTSTRAP_TEST_BAD_CHECKSUM:-0}" = 1 ]; then
+  printf 'invalid  %s\n' "$3"
+else
+  printf 'd70bfa2e97afcda96927c9b9ca0e2316cb7750e4ce651c94388267cbe9588711  %s\n' "$3"
+fi
+EOF
+chmod +x "$mock_bin/xcode-select" "$mock_bin/curl" "$mock_bin/shasum"
+private_mac_setup() {
+  env -u DOCKING_UNIVERSAL_CONDA PATH="$mock_bin:/usr/bin:/bin" \
+    BOOTSTRAP_TEST_STATE="$state_file" BOOTSTRAP_TEST_LOG="$log_file" \
+    BOOTSTRAP_TEST_CONDA_FIXTURE="$work_dir/conda-fixture" BOOTSTRAP_TEST_DOWNLOADS="$work_dir/downloads" \
+    DOCKING_UNIVERSAL_DESKTOP_DIR="$work_dir/private-desktop" DOCKING_UNIVERSAL_MAC_INSTALL_ROOT="$1" \
+    "$project_dir/install.sh"
+}
+if BOOTSTRAP_TEST_BAD_CHECKSUM=1 private_mac_setup "$work_dir/bad-integrity" > "$work_dir/miniforge-error.log" 2>&1; then
+  fail "Mac installer ran an unverified Miniforge download"
+fi
+grep -q 'Miniforge checksum mismatch' "$work_dir/miniforge-error.log" || fail "missing Miniforge integrity error"
+[ ! -e "$work_dir/bad-integrity/miniforge3" ] || fail "bad Miniforge download changed the install root"
+: > "$work_dir/downloads"
+private_mac_setup "$work_dir/private" >/dev/null || fail "single-command Mac install"
+private_mac_setup "$work_dir/private" >/dev/null || fail "private Mac install retry"
+[ "$(cat "$work_dir/downloads")" = downloaded ] || fail "reinstall downloaded Miniforge again"
+[ -x "$work_dir/private/miniforge3/bin/docking-universal" ] || fail "private Mac launcher"
+[ "$(readlink "$work_dir/private-desktop/Docking Universal.app")" = "$mac_app" ] || fail "private Mac shortcut"
+mv "$work_dir/conda-fixture" "$mock_bin/conda"
+
 # A GPU request must fail before any Conda invocation on unsupported platforms.
 cat > "$mock_bin/uname" <<'EOF'
 #!/usr/bin/env bash

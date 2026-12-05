@@ -16,6 +16,7 @@ installs the public command into the main environment, and verifies the full
 pipeline. It is safe to run again after updating the repository.
 
 Apple Silicon macOS 15+ also receives the pinned embedded PyMOL viewer.
+When Conda is unavailable, this Mac installer supplies a private Miniforge.
 --with-gpu additionally installs the experimental accepted Apple OpenCL AD4
 engine and AutoGrid (macOS 26.2+). Vina remains the default. Other platforms
 retain the companion viewer; their GPU backends are not validated here.
@@ -47,7 +48,8 @@ if [ "$with_gpu" -eq 1 ]; then
   fi
 fi
 
-if ! command -v "$conda_command" >/dev/null 2>&1; then
+if ! command -v "$conda_command" >/dev/null 2>&1 && \
+   { [ "$embedded_mac" -ne 1 ] || [ -n "${DOCKING_UNIVERSAL_CONDA:-}" ]; }; then
   cat >&2 <<'EOF'
 Error: Conda was not found.
 
@@ -70,6 +72,66 @@ if [ ! -f "$project_dir/environment.yml" ] || \
   exit 1
 fi
 
+run_with_retry() {
+  description=$1
+  shift
+  attempts=${DOCKING_UNIVERSAL_INSTALL_RETRIES:-3}
+  delay=${DOCKING_UNIVERSAL_INSTALL_RETRY_DELAY:-3}
+  attempt=1
+  while ! "$@"; do
+    if [ "$attempt" -ge "$attempts" ]; then
+      printf '\nError: %s failed after %s attempts.\n' "$description" "$attempts" >&2
+      printf 'Installation is resumable: check the network connection and run ./install.sh again.\n' >&2
+      return 1
+    fi
+    printf '\nWarning: %s failed (attempt %s/%s); retrying in %s seconds.\n' \
+      "$description" "$attempt" "$attempts" "$delay" >&2
+    sleep "$delay"
+    attempt=$((attempt + 1))
+  done
+}
+
+if [ "$embedded_mac" -eq 1 ] && ! command -v "$conda_command" >/dev/null 2>&1; then
+  if ! xcode-select -p >/dev/null 2>&1; then
+    printf 'Click Install in the Apple Command Line Tools window. Setup will continue when it finishes.\n'
+    xcode-select --install
+    checks=0
+    until xcode-select -p >/dev/null 2>&1; do
+      if [ "$checks" -ge 180 ]; then
+        printf 'Apple Command Line Tools did not finish. Run the same install command after they are ready.\n' >&2
+        exit 1
+      fi
+      sleep 5
+      checks=$((checks + 1))
+    done
+  fi
+  private_prefix=${DOCKING_UNIVERSAL_MAC_INSTALL_ROOT:-"$HOME/.docking-universal"}/miniforge3
+  conda_command="$private_prefix/bin/conda"
+  if [ ! -x "$conda_command" ]; then
+    if [ -e "$private_prefix" ] || [ -L "$private_prefix" ]; then
+      printf 'Setup found an incomplete Miniforge installation at %s. Use an empty install root or ask for help.\n' "$private_prefix" >&2
+      exit 1
+    fi
+    printf 'Downloading the private Miniforge dependency manager.\n'
+    bootstrap_dir=$(mktemp -d "${TMPDIR:-/tmp}/du-miniforge.XXXXXX")
+    bootstrap_file="$bootstrap_dir/Miniforge.sh"
+    trap 'rm -f "$bootstrap_file"; rmdir "$bootstrap_dir"' EXIT
+    run_with_retry "Miniforge download" curl --fail --show-error --location --output "$bootstrap_file" \
+      https://github.com/conda-forge/miniforge/releases/download/26.7.2-0/Miniforge3-MacOSX-arm64.sh
+    actual_sha=$(shasum -a 256 "$bootstrap_file" | awk '{print $1}')
+    if [ "$actual_sha" != d70bfa2e97afcda96927c9b9ca0e2316cb7750e4ce651c94388267cbe9588711 ]; then
+      printf 'Error: Miniforge checksum mismatch. Setup stopped before running it.\n' >&2
+      exit 1
+    fi
+    bash "$bootstrap_file" -b -p "$private_prefix"
+    rm -f "$bootstrap_file"
+    rmdir "$bootstrap_dir"
+    trap - EXIT
+  fi
+  export CONDA_ENVS_PATH="$private_prefix/envs" CONDA_PKGS_DIRS="$private_prefix/pkgs"
+  export CONDA_REGISTER_ENVS=false
+fi
+
 conda_path=$(command -v "$conda_command")
 case "$conda_path" in
   */*) ;;
@@ -89,25 +151,6 @@ environment_exists() {
     $1 == requested_name { found = 1 }
     END { exit(found ? 0 : 1) }
   '
-}
-
-run_with_retry() {
-  description=$1
-  shift
-  attempts=${DOCKING_UNIVERSAL_INSTALL_RETRIES:-3}
-  delay=${DOCKING_UNIVERSAL_INSTALL_RETRY_DELAY:-3}
-  attempt=1
-  while ! "$@"; do
-    if [ "$attempt" -ge "$attempts" ]; then
-      printf '\nError: %s failed after %s attempts.\n' "$description" "$attempts" >&2
-      printf 'Installation is resumable: check the network connection and run ./install.sh again.\n' >&2
-      return 1
-    fi
-    printf '\nWarning: %s failed (attempt %s/%s); retrying in %s seconds.\n' \
-      "$description" "$attempt" "$attempts" "$delay" >&2
-    sleep "$delay"
-    attempt=$((attempt + 1))
-  done
 }
 
 install_environment() {
@@ -263,6 +306,7 @@ EOF
       printf 'Desktop shortcut already points to this installation.\n'
     else
       printf 'Desktop shortcut already exists and was not replaced: %s\n' "$desktop_shortcut"
+      printf 'Open this installation from: %s\n' "$app_root"
     fi
   else
     printf 'Desktop folder not found; application is available at %s\n' "$app_root"
@@ -272,6 +316,9 @@ fi
 cat <<'EOF'
 
 Docking Universal installation completed successfully.
+
+On Mac, open the Docking Universal icon on your desktop. To start the app in Terminal:
+  docking-universal desktop
 
 Start the guided pipeline with:
   docking-universal run

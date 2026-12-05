@@ -19,7 +19,7 @@ The five full reference runs are a separate set. They cover 1STP Vina and QuickV
 
 ## CPU engine, structure route, and site decision
 
-The 13 rows cover every pair of factor values across the two engines, three structure routes and four site cases. The five existing full workflows provide the local mmCIF rows. Four local PDB cases and the first in-app RCSB case passed with one screened compound each. The three pending rows can use the same established inputs and one screened compound per row. The five baseline walkthroughs retain their original workloads.
+The 13 rows cover every pair of factor values across the two engines, three structure routes and four site cases. All 13 passed on Mac. The newer local PDB and in-app download cases screened one compound each. The five baseline walkthroughs retain their original workloads.
 
 | Case | Structure route | Engine | Site case | Fixture | Execution |
 |---|---|---|---|---|---|

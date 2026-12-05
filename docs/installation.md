@@ -1,112 +1,46 @@
-# Installation
+# Install and open Docking Universal
 
-Vina 1.2.7's matching Python API is used for supported sequential persistent
-batches in its separate engine environment; the main scientific Python does not
-need to import it. Unsupported versions/configurations retain command-line
-execution with a recorded reason. See [execution settings and validation](docking-performance.md)
-for CPU/backend overrides, provenance and the limited scope of timing results.
+Choose [Mac](#macos-apple-silicon), [Windows](#windows-64-bit-intel-or-amd), or [Ubuntu](#ubuntu). Start with the standard CPU installation and AutoDock Vina. Allow time for the first install to download and configure its dependencies.
 
-If GitHub is new to you, begin with the
-[GitHub essentials guide for Docking Universal](assets/github-essentials-for-docking-universal.pdf).
-It explains how to obtain and update the repository, record an exact software
-state for reproducibility, and report problems without exposing research data.
+## Download Docking Universal
 
-## Recommended Conda installation
+1. Open the [Docking Universal GitHub repository](https://github.com/thomaslane79-creator/docking-universal). If you were given a link to a specific test build, open that link instead.
+2. Select **Code**, then **Download ZIP**. Keep the ZIP together with your other downloads until you have extracted it.
+3. Extract the ZIP. On Mac, double-click it in Finder. On Windows, right-click it and choose **Extract All…**, then select **Extract**. Open the extracted folder that contains the installer files.
 
-The established installation below uses the Unix installer. Native Windows has
-a separate opted-in **development preview**, not a WSL substitution or a full
-desktop release. Its default private installer now supplies Python/Conda and the
-scientific dependencies, with installed-code PDB/mmCIF preparation, Vina
-screening, local interactions and reports accepted on a native Windows runner.
-The bounded Qt-to-scientific-host workflow also passes its installed native
-gate at `00e2241`: preparation/site approval, protocol PDF/bundle, selected-ligand
-Vina screening, local interactions/reports, cancellation and reopening.
-The later installed gates also accept QuickVina-W, private Chromium and
-embedded/detachable PyMOL with process-local CPU software graphics. The strict
-reviewed-site control gate passes all four Vina/QuickVina-W short/five-repeat
-cases at `ba85d2f`, including PDFs and verified approved bundles. Fresh installs
-now enable that control capability. Its final enabled-default run at `73054b9`
-passes [native acceptance 39512043939](https://github.com/thomaslane79-creator/docking-universal/actions/runs/39512043939),
-with no test-only capability override or configuration rewrite; all eight
-[general checks 39512043826](https://github.com/thomaslane79-creator/docking-universal/actions/runs/39512043826)
-pass too. This accepts the bounded Server 2022/x64 CPU/control profile, not all
-Windows machines. A real Windows 11 Home/Intel test remains next.
-This does not change sampling/approval criteria or reapprove existing studies.
-Broader chemistry interventions, consumer VM/profile coverage and native GPU
-support remain separate acceptance work. See
-[cross-platform status and exact test boundaries](cross-platform-compatibility.md).
+## macOS (Apple Silicon)
 
-On supported Apple-Silicon Macs, the installer now includes the embedded PyMOL
-runtime. `bash install.sh --with-gpu` additionally installs the pinned optional
-experimental AD4 GPU engine and AutoGrid (macOS 26.2+). Vina stays the default.
-See [Mac runtime packaging, requirements and validation](mac-runtime-packaging.md).
+1. Open **Apple menu → About This Mac**. A **Chip** named Apple M1, M2, or another M-series chip is Apple Silicon. This is the desktop configuration used for the beta walkthrough. For other Mac configurations, check the [platform requirements](cross-platform-compatibility.md).
+2. Open **Terminal**. Press **Command–Space**, type **Terminal**, then press **Return**. In Finder, find `install.sh` inside the extracted Docking Universal folder.
+3. In Terminal, type **bash** followed by **one space**. Before pressing Return, drag `install.sh` from Finder into Terminal. Terminal fills in the file path. Press **Return**. This runs the same command as `bash install.sh` from the extracted folder. Setup installs a private Miniforge if Conda is missing. If macOS opens an **Apple Command Line Tools** dialog, click **Install** and leave Terminal open while setup waits.
+4. Wait for **Docking Universal installation completed successfully.** Double-click **Docking Universal** on your desktop. If a shortcut already exists for another copy, setup keeps it and prints **Open this installation from** with the new app’s location. To open that copy, use Finder’s **Go → Go to Folder**, paste the printed path without the final `Docking Universal.app`, and then double-click the app in that folder.
 
-Docking Universal uses external scientific programs as composable stages. The repository's `environment.yml` contains the direct dependency set exercised on current Ubuntu and macOS GitHub runners. The 0.7.0 validation interface uses this declared environment; run integration or release validation on the intended workstation before production use because compiled scientific packages can differ across platforms.
+## Windows (64-bit Intel or AMD)
 
-P2Rank 2.5.1 is the pinned primary pocket detector on macOS, Linux, and
-Windows. The same upstream archive and prediction models are used on every
-platform. Unix uses `prank`; the owned native Windows installation uses its
-verified Java 17 and UTF-8 argument adapter to invoke the unchanged upstream
-main class, without a batch-file command shell. The archive identity and SHA-256 are recorded in
-`dependencies/p2rank.json`. fpocket remains the supported fallback detector.
+1. In the extracted folder, double-click **install-windows.cmd**. If you only see **install-windows**, File Explorer may be hiding the extension. Choose **View → Show → File name extensions** to reveal it.
+2. A setup window opens and asks whether to continue with the development preview. Press **Y**. It downloads private dependencies into your user profile. Leave this window open. Python, Conda, Git, and administrator access are unnecessary for the standard installer.
+3. When setup reports **Native preview installed** and asks you to press a key, close the window. Double-click the **Docking Universal** shortcut on your desktop.
+4. If no shortcut was created, press **Windows–R**, paste the line below, and press **Enter**. This uses the default installation folder.
 
-The desktop additionally uses pinned P2Rank 2.6-alpha for **visualization only**
-(`dependencies/p2rank-visualization.json`; approximately 292 MB compressed).
-It is installed alongside 2.5.1, not in its place. A local asynchronous worker
-exports unfilled pocket-space points; its complete prediction table must exactly
-match the retained stable prediction table before a surface is shown. Receptor
-coordinates are not uploaded. BioJava component downloads are disabled for this
-visual-only run; changes affecting prediction parity cause visualization to fail
-closed. Surfaces are cached by receptor and prediction hashes. They approximate
-sampled predicted space, not an exact enclosed-cavity boundary or a volume
-measurement. Existing scientific predictions, boxes and report figures are
-unchanged. A failed visualization does not approve or alter a docking region.
-The display uses an object-local 1.4 Å rolling probe to smooth the grid envelope.
-Only clipping planes expand automatically; camera orientation and zoom stay
-fixed, and no grid points or scientific detector results are changed.
+   ```text
+   "%LOCALAPPDATA%\DockingUniversalPreview\bin\docking-universal.cmd" desktop
+   ```
 
-### Beginner route: no Git required
+The Windows build is a research preview. An existing or partial installation is kept when setup refuses to overwrite its folder. If that happens, save the error and ask the person who sent the beta for help with a separate destination. The same applies if setup asks for a manager folder without spaces or non-ASCII characters. [Windows platform details](cross-platform-compatibility.md)
 
-For the native Windows development preview, extract the source ZIP and open
-`install-windows.cmd`. Read and approve the preview notice. The default installer
-downloads its own pinned private manager and scientific dependencies; do not
-install Python, Conda, Git, Java or Node first. It needs initial Internet access
-and a new installation folder, but does not need administrator access or change
-system Python/PATH. It must not overwrite an existing installation. Launch the
-installed `bin/docking-universal.cmd` with the desired subcommand. The optional
-expert `-BootstrapOnly` mode intentionally skips the scientific dependencies.
-The renderer can use an existing local Chrome/Edge, or download its own private
-Chromium if neither is available. `-PrivateBrowser` explicitly selects the
-private browser even when one is installed. This download is only a setup
-dependency: rendering and inspection stay local, and no structures are sent.
-The lockfile-pinned Playwright package chooses the browser revision; its archive
-is not independently SHA-pinned. The installed private executable is hashed and
-checked before use, without registering it as a system/default browser.
-Profiles with spaces/non-ASCII currently need an explicit ASCII, space-free
-`-ManagerRoot`; application and study paths may contain spaces/Unicode. Follow
-the compatibility record before treating this preview as a supported full GUI.
+## Ubuntu
 
-On macOS/Linux, to try the software without learning Git first:
+1. Install the [Linux Miniforge build](https://github.com/conda-forge/miniforge#unix-like-platforms-macos-linux--wsl) for your processor if needed. Accept shell initialization and reopen Terminal.
+2. Extract the ZIP from the [download steps](#download-docking-universal). Open the extracted folder and choose **Open in Terminal** from its context menu. If that option is unavailable, type `cd` followed by one space in Terminal, drag the folder into the window, and press **Enter**.
+3. Paste `bash install.sh`, then press **Enter**. Wait for the installation success message. From the same Terminal, enter `docking-universal desktop` to try the desktop. The [platform notes](cross-platform-compatibility.md) describe the current Linux validation coverage.
 
-1. Open <https://github.com/thomaslane79-creator/docking-universal>.
-2. Select **Code**, then **Download ZIP**.
-3. Extract the ZIP.
-4. Install [Miniforge](https://github.com/conda-forge/miniforge) if Conda is not already installed.
-5. Open a terminal in the extracted folder and run:
+## Troubleshooting first launch
 
-```bash
-bash install.sh
-docking-universal run
-```
+- **Mac setup stops while installing Apple Command Line Tools.** Let the Apple installer finish, then run the same Docking Universal command again. The setup window shows the first error if it stopped for another reason.
+- **Nothing opens on Windows.** Check whether the installer reported **Native preview installed**, then try the launch line above. Save any message the window shows.
+- **The app opens.** Choose **New study** and follow the [1STP walkthrough](reference-study-walkthrough.md). To report a problem, save the exact message, operating system, app version or build link, and the step you were on.
 
-To use the graphical workflow, run `docking-universal desktop` without
-arguments. The study launcher can create a study or reopen an existing one;
-command-line `--state-root` and `--study` remain available for controlled and
-automated launches.
-
-On macOS, Finder can open a terminal at a folder through **Services → New
-Terminal at Folder** when that service is enabled. On common Linux desktops,
-right-click the extracted folder and choose **Open in Terminal**.
+## Advanced installation and maintenance
 
 ### Git route
 
@@ -120,11 +54,11 @@ bash install.sh
 docking-universal run
 ```
 
-If Conda is unavailable, `install.sh` stops before changing anything and links
-to the recommended Miniforge installer. Running `make setup` is equivalent to
-running `./install.sh`. The installer is idempotent: missing environments are
-created and existing environments receive required updates without removing
-user-added packages. Experts who want strict declared-only environments can use
+On Apple Silicon macOS 15 or later, setup installs a private Miniforge under
+`~/.docking-universal` if Conda is unavailable. Other Unix systems require
+an existing Conda installation. Running `make setup` is equivalent to running
+`./install.sh`. Missing environments are created and existing environments
+receive required updates. Experts who want strict declared-only environments can use
 `conda env update -f FILE --prune` manually.
 
 The installed `docking-universal` launcher works for every subcommand without
