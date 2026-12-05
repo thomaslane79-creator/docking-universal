@@ -309,6 +309,7 @@ cat > "$2" <<'INSTALLER'
 set -eu
 case "$0" in *.sh) ;; *) exit 2;; esac
 [ "$1" = "-b" ] && [ "$2" = "-p" ]
+[ -z "${CONDA_SHLVL:-}" ] && [ -z "${CONDA_PREFIX:-}" ]
 mkdir -p "$3/bin"
 cp "$BOOTSTRAP_TEST_CONDA_FIXTURE" "$3/bin/conda"
 INSTALLER
@@ -325,7 +326,7 @@ EOF
 chmod +x "$mock_bin/xcode-select" "$mock_bin/curl" "$mock_bin/shasum"
 private_mac_setup() {
   env -u DOCKING_UNIVERSAL_CONDA PATH="$mock_bin:/usr/bin:/bin" \
-    BOOTSTRAP_TEST_STATE="$state_file" BOOTSTRAP_TEST_LOG="$log_file" \
+    BOOTSTRAP_TEST_STATE="$state_file" BOOTSTRAP_TEST_LOG="$log_file" CONDA_SHLVL=1 CONDA_PREFIX=/other-conda \
     BOOTSTRAP_TEST_CONDA_FIXTURE="$work_dir/conda-fixture" BOOTSTRAP_TEST_DOWNLOADS="$work_dir/downloads" \
     DOCKING_UNIVERSAL_DESKTOP_DIR="$work_dir/private-desktop" DOCKING_UNIVERSAL_MAC_INSTALL_ROOT="$1" \
     "$project_dir/install.sh"

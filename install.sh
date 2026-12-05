@@ -107,6 +107,7 @@ if [ "$embedded_mac" -eq 1 ] && ! command -v "$conda_command" >/dev/null 2>&1; t
   fi
   private_prefix=${DOCKING_UNIVERSAL_MAC_INSTALL_ROOT:-"$HOME/.docking-universal"}/miniforge3
   conda_command="$private_prefix/bin/conda"
+  unset CONDA_DEFAULT_ENV CONDA_EXE CONDA_PREFIX CONDA_PROMPT_MODIFIER CONDA_PYTHON_EXE CONDA_ROOT CONDA_SHLVL
   if [ ! -x "$conda_command" ]; then
     if [ -e "$private_prefix" ] || [ -L "$private_prefix" ]; then
       printf 'Setup found an incomplete Miniforge installation at %s. Use an empty install root or ask for help.\n' "$private_prefix" >&2
