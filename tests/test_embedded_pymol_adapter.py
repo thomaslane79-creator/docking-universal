@@ -5,6 +5,55 @@ import unittest
 from docking_universal.viewer.embedded_pymol import EmbeddedPymolAdapter
 
 
+class ReviewPickTests(unittest.TestCase):
+    def test_native_pick_dispatches_once_for_single_and_double_click(self):
+        import sys
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from PyQt6.QtTest import QTest
+        from docking_universal.gui.qt import QtCore, QtWidgets
+        from docking_universal.viewer.embedded_pymol import create_embedded_pymol_widget
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        class NativeViewport(QtWidgets.QWidget):
+            def mousePressEvent(self, event, state=0):
+                event.accept()
+
+        modules = {
+            'pymol': SimpleNamespace(invocation=SimpleNamespace(options=SimpleNamespace())),
+            'pmg_qt.pymol_gl_widget': SimpleNamespace(PyMOLGLWidget=NativeViewport),
+        }
+        with patch.dict(sys.modules, modules):
+            widget = create_embedded_pymol_widget()
+        self.addCleanup(lambda app=app: widget.close())
+        widget._du_expand_clipping = lambda: None
+        widget._du_review_picking = True
+        widget.show()
+        app.processEvents()
+        events = []
+        widget.residuePicked.connect(lambda residue: events.append(('center', residue)))
+        widget.residueDoublePicked.connect(lambda residue: events.append(('label', residue)))
+        residue = {'name': 'ASP', 'chain': 'A', 'number': '30'}
+        left = QtCore.Qt.MouseButton.LeftButton
+
+        QTest.mouseClick(widget, left)
+        widget._du_queue_review_pick(residue)
+        self.assertEqual(events, [])
+        QTest.qWait(app.doubleClickInterval() + 20)
+        self.assertEqual(events, [('center', residue)])
+
+        for pick_arrives_first in (True, False):
+            events.clear()
+            QTest.mouseClick(widget, left)
+            if pick_arrives_first:
+                widget._du_queue_review_pick(residue)
+            QTest.mouseDClick(widget, left)
+            if not pick_arrives_first:
+                widget._du_queue_review_pick(residue)
+            QTest.qWait(app.doubleClickInterval() + 20)
+            self.assertEqual(events, [('label', residue)])
+
+
 class FakeCommand:
     def __init__(self):
         self.objects = ["receptor", "du_evidence_old"]
@@ -735,7 +784,7 @@ class EmbeddedEvidenceCameraTests(unittest.TestCase):
             adapter = EmbeddedPymolAdapter(widget)
             protein_view = widget.cmd.get_view()
 
-            adapter.sync_evidence_ligands([first])
+            adapter.show_evidence_ligand(first)
             self.assertEqual(widget.cmd.get_view(), protein_view)
             self.assertEqual(widget.cmd.loads[0][2:], (0, 0))
             self.assertEqual(widget.cmd.auto_zoom, 1)
@@ -745,6 +794,22 @@ class EmbeddedEvidenceCameraTests(unittest.TestCase):
             self.assertEqual(widget.cmd.loads[1][2:], (0, 0))
             self.assertEqual(widget.cmd.auto_zoom, 1)
             self.assertIn("du_evidence_old", widget.cmd.disabled)
+
+    def test_hide_pockets_restores_only_previously_enabled_pocket_objects(self):
+        from unittest.mock import patch
+
+        widget = FakeWidget()
+        adapter = EmbeddedPymolAdapter(widget)
+        camera = widget.cmd.get_view()
+        objects = ['receptor', 'du_evidence_old', 'du_pocket_space_2', 'P2_pocket_2',
+                   'pocket_9_cavity', 'du_pocket_space_src', 'du_box']
+        with patch.object(widget.cmd, 'get_names', side_effect=lambda _kind, enabled_only=0:
+                          [n for n in objects if not enabled_only or n != 'pocket_9_cavity']):
+            adapter.set_pockets_hidden(True)
+            self.assertEqual(set(widget.cmd.disabled), {'du_pocket_space_2', 'P2_pocket_2'})
+            adapter.set_pockets_hidden(False)
+        self.assertEqual(set(widget.cmd.enabled), {'du_pocket_space_2', 'P2_pocket_2'})
+        self.assertEqual(widget.cmd.get_view(), camera)
 
     def test_candidate_box_preserves_user_camera_and_rotation_pivot(self):
         from unittest.mock import patch

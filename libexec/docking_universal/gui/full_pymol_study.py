@@ -1,6 +1,7 @@
 """Study navigation inside the full PyMOL shell; no second scientific state."""
 from .qt import QtCore, QtWidgets
 from .pocket_evidence import PocketEvidencePanel
+from .navigation_table import enable_table_sorting
 
 
 class FullPyMOLStudyPanel(QtWidgets.QWidget):
@@ -19,11 +20,29 @@ class FullPyMOLStudyPanel(QtWidgets.QWidget):
 
         evidence_page = QtWidgets.QWidget()
         evidence_layout = QtWidgets.QVBoxLayout(evidence_page)
-        evidence_layout.addWidget(QtWidgets.QLabel("Predicted pockets and ligand-defined sites · select to review"))
+        evidence_scroll = QtWidgets.QScrollArea()
+        evidence_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+        evidence_scroll.setWidgetResizable(True)
+        evidence_scroll.setWidget(evidence_page)
+        site_caption = QtWidgets.QLabel("Predicted pockets and ligand-defined sites · select to review")
+        site_caption.setWordWrap(True)
+        evidence_layout.addWidget(site_caption)
         self.box_toggle = QtWidgets.QCheckBox('Show docking search boxes')
         self.box_toggle.setToolTip('A docking box defines the search volume. A P2Rank pocket is a predicted cavity, not the box.')
         self.box_toggle.toggled.connect(self._update_box_visibility)
         evidence_layout.addWidget(self.box_toggle)
+        self.hide_pockets_toggle = QtWidgets.QCheckBox('Hide all pockets')
+        self.hide_pockets_toggle.setToolTip(owner.hide_pockets_toggle.toolTip())
+        self.hide_pockets_toggle.setChecked(owner.hide_pockets_toggle.isChecked())
+        self.hide_pockets_toggle.toggled.connect(owner.hide_pockets_toggle.setChecked)
+        evidence_layout.addWidget(self.hide_pockets_toggle)
+        self.removed_residue_labels = QtWidgets.QCheckBox(owner.removed_residue_labels.text())
+        self.removed_residue_labels.setToolTip(owner.removed_residue_labels.toolTip())
+        self.removed_residue_labels.setChecked(owner.removed_residue_labels.isChecked())
+        self.removed_residue_labels.setVisible(not owner.removed_residue_labels.isHidden())
+        self.removed_residue_labels.toggled.connect(owner.removed_residue_labels.setChecked)
+        owner.removed_residue_labels.toggled.connect(self.removed_residue_labels.setChecked)
+        evidence_layout.addWidget(self.removed_residue_labels)
         self.regions = QtWidgets.QComboBox()
         self.regions.setSizeAdjustPolicy(QtWidgets.QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon)
         self.regions.setMinimumContentsLength(12)
@@ -86,7 +105,7 @@ class FullPyMOLStudyPanel(QtWidgets.QWidget):
         self.evidence.render_2d_button.hide()
         self.evidence.note.setText("Click a ligand to show it; click again to hide it. Ctrl/Cmd-click selects several. Viewing is not approval.")
         evidence_layout.addWidget(self.evidence, 1)
-        self.tabs.addTab(evidence_page, "Pockets and sites")
+        self.tabs.addTab(evidence_scroll, "Pockets and sites")
 
         poses_page = QtWidgets.QWidget()
         poses_layout = QtWidgets.QVBoxLayout(poses_page)
@@ -112,7 +131,7 @@ class FullPyMOLStudyPanel(QtWidgets.QWidget):
         self.poses.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.poses.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
         self.poses.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
-        self.poses.setSortingEnabled(True)
+        enable_table_sorting(self.poses)
         self.poses.setToolTip('Select rows to view structures. Ctrl/Cmd-click or Shift-click to compare several; click column headings to sort.')
         poses_layout.addWidget(self.poses, 1)
         self.plip_status = QtWidgets.QLabel('Select one cluster or pose to review PLIP interactions.')
@@ -193,6 +212,7 @@ class FullPyMOLStudyPanel(QtWidgets.QWidget):
         self.refresh()
 
     def dispose(self):
+        self.owner.removed_residue_labels.toggled.disconnect(self.removed_residue_labels.setChecked)
         self.owner.smooth_site_pan.toggled.disconnect(self.animate_center.setChecked)
         self.owner.rationale.textChanged.disconnect(self.approval_note.setText)
         if self.contact_controls is not None:
@@ -231,14 +251,12 @@ class FullPyMOLStudyPanel(QtWidgets.QWidget):
             from ..services.pdb_lookup_status import lookup_status_for_state
             self.evidence.set_lookup_status(lookup_status_for_state(owner.state))
             candidates = owner.state.workflow_data.get("pocket_candidates", [])
-            rows = sorted(owner.candidates.selectionModel().selectedRows(), key=lambda row: row.row())
-            ids = [str(candidates[row.row()]['id']) for row in rows
-                   if row.row() < len(candidates)]
-            from ..pocket_metadata import candidate_display_label
-            visible_ids = [candidate_display_label(candidates[row.row()]) for row in rows
-                           if row.row() < len(candidates)]
+            selected_candidates = owner._selected_candidates()
+            ids = [str(item['id']) for item in selected_candidates]
+            from ..pocket_metadata import candidate_display_labels
+            labels = candidate_display_labels(candidates)
+            visible_ids = [labels[identity] for identity in ids]
             pending = any(item.kind == 'select_pockets' for item in owner.state.pending_decisions)
-            selected_candidates = [candidates[row.row()] for row in rows if row.row() < len(candidates)]
             ligand_only = bool(selected_candidates) and all((candidate.get('evidence') or {}).get('kind') == 'ligand_defined' for candidate in selected_candidates)
             self.ligand_labels.setVisible(bool(selected_candidates))
             if self.contact_controls is not None:
@@ -250,13 +268,13 @@ class FullPyMOLStudyPanel(QtWidgets.QWidget):
             self.detail_context.setVisible(len(ids) > 1)
             self.approve_regions.setEnabled(bool(ids and pending and owner.host_controller.available))
             self.approval_note.setEnabled(bool(pending and owner.host_controller.available))
-            candidate = candidates[rows[0].row()] if rows and rows[0].row() < len(candidates) else None
+            candidate = selected_candidates[0] if selected_candidates else None
             from ..services.preparation_site_issues import candidate_with_model_change_review
-            candidate = candidate_with_model_change_review(owner.state, candidate)
+            candidate = candidate_with_model_change_review(owner.state, candidate, include_original_positions=True)
             regions = []
             for item in candidates:
                 score = item.get("evidence", {}).get("score")
-                label = candidate_display_label(item)
+                label = labels[str(item['id'])]
                 if score is not None:
                     label += f" · score {score}"
                 regions.append((label, str(item["id"])))
@@ -274,6 +292,8 @@ class FullPyMOLStudyPanel(QtWidgets.QWidget):
                 item = self.site_list.item(i)
                 item.setSelected(item.data(QtCore.Qt.ItemDataRole.UserRole) in ids)
             del blocker
+            if candidate:
+                candidate = dict(candidate, display_label=labels[str(candidate['id'])])
             self.evidence.set_candidate(candidate)
             conformation = (candidate or {}).get("evidence", {}).get("conformational_site_evidence") or {}
             self.evidence.warning.set_conformation_text(conformation, compact=True)
@@ -355,16 +375,7 @@ class FullPyMOLStudyPanel(QtWidgets.QWidget):
         if self._syncing:
             return
         identities = {item.data(QtCore.Qt.ItemDataRole.UserRole) for item in self.site_list.selectedItems()}
-        candidates = self.owner.state.workflow_data.get('pocket_candidates', [])
-        table = self.owner.candidates
-        blocker = QtCore.QSignalBlocker(table)
-        table.clearSelection()
-        selection = table.selectionModel()
-        for row, candidate in enumerate(candidates):
-            if str(candidate['id']) in identities:
-                selection.select(table.model().index(row, 0),
-                    QtCore.QItemSelectionModel.SelectionFlag.Select | QtCore.QItemSelectionModel.SelectionFlag.Rows)
-        del blocker
+        self.owner._select_candidate_ids(identities)
         self.owner._candidate_highlight_changed(clear_empty_overlays=True)
         self._update_contact_context()
         self._update_ligand_labels(self.ligand_labels.isChecked())

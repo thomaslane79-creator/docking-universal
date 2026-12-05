@@ -144,10 +144,15 @@ def prepare_native_candidate(options: ReceptorPreparationOptions, *,
             version_text = (receptor / "p2rank_version.process.log").read_text(encoding="utf-8", errors="replace")
             if not re.search(r"\bP2Rank\s+2\.5\.1\b", version_text):
                 raise ValueError("The native candidate requires primary P2Rank 2.5.1; no version substitution")
-        normalized = normalize_structure_input(source, root / "source-input")
+        bound_reference = None
+        if options.site_mode == "ligand":
+            bound_reference = (options.ligand_resname, options.ligand_chain_id,
+                               options.ligand_residue_number + options.ligand_insertion_code)
+        normalized = normalize_structure_input(source, root / "source-input",
+                                               bound_reference=bound_reference)
         from docking_universal_region import validate_protein_pdb
         validate_protein_pdb(normalized.engine_pdb_path)
-        reference = (dict(resname=options.ligand_resname, chain=options.ligand_chain_id,
+        reference = (dict(resname=normalized.legacy_ligand_alias or options.ligand_resname, chain=options.ligand_chain_id,
                           number=options.ligand_residue_number, insertion_code=options.ligand_insertion_code)
                      if options.ligand_resname and options.ligand_chain_id and options.ligand_residue_number else None)
         linked = filter_receptor_pdb(normalized.engine_pdb_path, filtered, bound_reference=reference)

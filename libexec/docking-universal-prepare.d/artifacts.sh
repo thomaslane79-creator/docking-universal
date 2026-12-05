@@ -245,8 +245,11 @@ Pocket Detection (fpocket)
 Mode:
 $MODE
 
-Score threshold:
+Primary score threshold:
 $SCORE_THRESHOLD
+
+Applied fpocket score threshold:
+${FPOCKET_APPLIED_SCORE_THRESHOLD:-$SCORE_THRESHOLD}
 
 All pockets passing threshold stored in:
 $FROZEN_DIR

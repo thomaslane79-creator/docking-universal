@@ -1,6 +1,64 @@
 """Explicit model-change review; the host owns preview verification and execution."""
 from .qt import QtCore, QtWidgets
-from .explanations import ExplanationLabel
+from .navigation_table import enable_table_sorting, numeric_cell
+
+
+RECEPTOR_CHANGE_GUIDE = """1. Read the failure
+The reason beside each checkbox comes from preparation diagnostics. A residue can be flagged because it is incomplete, failed template matching, or was involved in a rejected repair. The complete diagnostic text is included below when available.
+
+2. Choose an exact change
+Use the reported-component checkboxes to propose exclusions. An unchecked component stays in the model. Select all marks every listed component for review, and Clear selection empties that list. The original structure stays on disk. Preparation uses a separate reviewed model.
+
+3. Check the preview
+The preview records the exact changes, removed atom count, any proposed new atoms, and the preparation method. High severity means that a proposed exclusion removes a standard amino acid from the scored receptor. When boxes already exist, the preview shows whether the affected residues are inside each box and gives the distance for those outside. If box review is still pending, the app reports the impact when the boxes are available.
+
+4. Options that can keep every residue
+Depending on the input and the tools available, you can try a different preparation tool, select a deposited alternate conformation, or import a reviewed side-chain candidate. You can also use a corrected structure in a new study. Leave the removal checkboxes and additional omissions empty to keep all residues.
+
+What the advanced controls do
+Preparation tool changes which program prepares the receptor and may change atom types or charges. Alternate conformations selects among coordinates already deposited for a residue. The PDBFixer checkbox applies after approved removals. The app runs Meeko on the edited model first. If Meeko fails and the box is checked, PDBFixer can repair side chains on the remaining residues. No missing residues, backbone atoms or loops are built here.
+
+5. What to enter, if anything
+Other exact omissions accepts one residue per line, for example NAG A 1. Add an insertion code as a fourth field when needed, and use a period for a blank chain. Leave the field blank if you only want to review the listed components.
+Local side-chain candidate accepts the path to a reviewed candidate receipt (.json). Use Browse to select it. Leave it blank unless you already have a receipt.
+Rationale records why the proposed change is acceptable for this study. A written rationale is required for changes such as an additional omission, an alternate conformation, or a different preparation tool. When you only select reported removals using the current preparation tool, the app can record a standard rationale for you.
+
+6. Confirm and retry
+The confirmation near the action button approves the current preview. Standard amino-acid removals also require the high-severity checkbox. Updating a choice clears the previous approval. The action starts a separate preparation attempt, and the study retains the chosen changes and warnings. Successful preparation does not validate a docking pose."""
+
+
+class ReviewExplanationLabel(QtWidgets.QWidget):
+    """Pair a wrapping summary with a standard button for in-dialog help."""
+
+    def __init__(self, summary, title, details):
+        super().__init__()
+        self.explanation_title = title
+        self.details_text = ''
+        row = QtWidgets.QHBoxLayout(self)
+        row.setContentsMargins(0, 0, 0, 0)
+        self.summary = QtWidgets.QLabel()
+        self.summary.setWordWrap(True)
+        self.summary.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        row.addWidget(self.summary, 1)
+        self.help_button = QtWidgets.QToolButton()
+        self.help_button.setText('Explain…')
+        self.help_button.setAccessibleName(f'Explain {title}')
+        self.help_button.clicked.connect(self.show_explanation)
+        row.addWidget(self.help_button, 0, QtCore.Qt.AlignmentFlag.AlignVCenter)
+        self.set_content(summary, details)
+
+    def set_content(self, summary, details):
+        self.summary.setText(summary)
+        self.summary.setVisible(bool(summary))
+        self.details_text = details
+        self.help_button.setVisible(bool(details))
+
+    def text(self):
+        return self.summary.text()
+
+    def show_explanation(self):
+        if self.details_text:
+            self.window().show_review_help(self.explanation_title, self.details_text)
 
 
 class ReceptorModelReviewDialog(QtWidgets.QDialog):
@@ -27,7 +85,24 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
                 row['backend'] not in guidance.get('attempted_backends', [])), None)
         self._suggested_already_tried = bool(self._suggested_backend and guidance.get('last_backend') == self._suggested_backend)
         self._method_labels = {'meeko': 'Standard preparation', 'adfr': 'Alternative preparation'}
-        outer = QtWidgets.QVBoxLayout(self)
+        window_layout = QtWidgets.QVBoxLayout(self)
+        window_layout.setContentsMargins(0, 0, 0, 0)
+        self._review_pages = QtWidgets.QStackedWidget()
+        window_layout.addWidget(self._review_pages)
+        self._review_page = QtWidgets.QWidget()
+        self._review_pages.addWidget(self._review_page)
+        self._help_page = QtWidgets.QWidget()
+        help_layout = QtWidgets.QVBoxLayout(self._help_page)
+        self._help_title = QtWidgets.QLabel()
+        self._help_title.setWordWrap(True)
+        help_layout.addWidget(self._help_title)
+        self._help_text = QtWidgets.QTextBrowser()
+        help_layout.addWidget(self._help_text, 1)
+        self._help_back = QtWidgets.QPushButton('Back to review')
+        self._help_back.clicked.connect(self.close_review_help)
+        help_layout.addWidget(self._help_back)
+        self._review_pages.addWidget(self._help_page)
+        outer = QtWidgets.QVBoxLayout(self._review_page)
         scroll = QtWidgets.QScrollArea()
         self._scroll_area = scroll
         scroll.setWidgetResizable(True)
@@ -35,13 +110,10 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
         layout = QtWidgets.QVBoxLayout(body)
         scroll.setWidget(body)
         outer.addWidget(scroll, 1)
-        introduction = ExplanationLabel(
+        introduction = ReviewExplanationLabel(
             'Exclusions change the scored receptor and are not recommended. Successful preparation does not validate the model.',
             'Reviewing receptor-model changes',
-            'The original structure and reviewed docking boxes are retained. Choose only the exact changes '
-            'you intend. Exclusion is not recommended: it changes the scored receptor. Successful preparation '
-            'does not validate the model or binding pose. No missing residues, backbone atoms or loops are built here.')
-        introduction.setWordWrap(True)
+            RECEPTOR_CHANGE_GUIDE)
         if guidance:
             introduction.explanation_title = 'Preparation recovery guidance'
             next_step = guidance['next_step']
@@ -51,8 +123,11 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
                 next_step += (' Standard Vina scoring does not use the supplied partial charges; '
                     'AutoDock-GPU uses AD4 scoring, which does. Continuing with the retained '
                     'receptor for Vina is not yet enabled.')
-            introduction.set_content(guidance['summary'] + '\n' + next_step,
-                guidance['details'] + '\n\n' + introduction.details_text)
+            diagnostic_details = guidance.get('details', '').strip()
+            detailed_help = RECEPTOR_CHANGE_GUIDE
+            if diagnostic_details:
+                detailed_help += '\n\nRecorded preparation diagnostics\n' + diagnostic_details
+            introduction.set_content(guidance['summary'] + '\n' + next_step, detailed_help)
         self.recovery_guidance = introduction
         layout.addWidget(introduction)
         self.reported_exclusions = []
@@ -66,11 +141,11 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
                 matching.append((key, inventory[key]))
         if matching:
             introduction.set_content('Preparation flagged these residues in this or an earlier attempt. Select any you want to remove.',
-                guidance.get('details', ''))
+                detailed_help)
             if guidance.get('diagnosis_code') == 'unsupported_charge_assignment':
                 introduction.set_content('Some components could not be prepared. Select any you want to remove.\n'
                     'Vina ignores supplied partial charges; AD4 uses them. Continuing with all components '
-                    'using Vina is not yet available.', guidance.get('details', ''))
+                    'using Vina is not yet available.', detailed_help)
             group = QtWidgets.QGroupBox('Select components to remove')
             group.setObjectName('reported_component_exclusions')
             group_layout = QtWidgets.QVBoxLayout(group)
@@ -103,8 +178,7 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
             if action['target'] == 'method' and not self._suggested_backend:
                 continue
             self.recovery_actions.addItem(action['label'], action)
-        self.recovery_action_note = ExplanationLabel('', 'Recovery steps', '')
-        self.recovery_action_note.setWordWrap(True)
+        self.recovery_action_note = ReviewExplanationLabel('', 'Recovery steps', '')
         self.recovery_action_button = QtWidgets.QPushButton()
         self.recovery_action_button.setObjectName('open_preparation_recovery_action')
         self.recovery_action_button.clicked.connect(self.open_recovery_action)
@@ -134,7 +208,11 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
         self.backend_controls = QtWidgets.QWidget()
         backend_row = QtWidgets.QHBoxLayout(self.backend_controls)
         backend_row.setContentsMargins(0, 0, 0, 0)
-        backend_row.addWidget(QtWidgets.QLabel('Preparation tool'))
+        backend_row.addWidget(ReviewExplanationLabel(
+            'Preparation tool', 'Choosing a preparation tool',
+            'Meeko is the standard preparation tool. ADFRsuite is an alternative when installed. '
+            'The selected tool assigns atom types and charges and can change the prepared model. '
+            'Preview the change and give a rationale before retrying with a different tool.'))
         self.preparation_backend = QtWidgets.QComboBox()
         self.preparation_backend.setObjectName('reviewed_receptor_preparation_backend')
         for label, value in (('Meeko', 'meeko'), ('ADFRsuite', 'adfr')):
@@ -156,7 +234,7 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
         layout.addWidget(self.backend_controls)
         roles = guidance.get('tool_roles') or {}
         if roles:
-            self.tool_guide = ExplanationLabel('Cleanup pipeline and tool results',
+            self.tool_guide = ReviewExplanationLabel('Cleanup pipeline and tool results',
                 'Cleanup pipeline and recorded attempts',
                 '1. Normalize and filter the input using the reviewed component and conformer choices.\n'
                 '2. Use Reduce2 for hydrogen placement. Use PDB2PQR/PROPKA for protonation when selected by the runtime and settings.\n'
@@ -165,12 +243,10 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
                 + '\n\n'.join(roles.values()) + '\n\n' +
                 '\n'.join(name + ': ' + str(status).replace('_', ' ')
                           for name, status in guidance.get('stage_statuses', {}).items()))
-            self.tool_guide.setWordWrap(True)
             backend_row.addWidget(self.tool_guide, 1)
         self.backend_controls.hide()
         self.advanced_backend_toggle.toggled.connect(self.backend_controls.setVisible)
         self.update_method_summary()
-        layout.addWidget(QtWidgets.QLabel('Deposited alternate conformations (no choice is selected automatically)'))
         rows = [r for r in initial_preview['residue_inventory'] if r['alternate_locations']]
         self.alternates = QtWidgets.QTableWidget(len(rows), 3)
         self.alternates.setObjectName('receptor_alternate_locations')
@@ -182,23 +258,29 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
             self.alternates.setItem(index, 0, QtWidgets.QTableWidgetItem(row['label']))
             occupancies = ', '.join(f"{a['altloc']}: {a['occupancy_min']:.2f}–{a['occupancy_max']:.2f}"
                                     for a in row['alternate_locations'])
-            self.alternates.setItem(index, 1, QtWidgets.QTableWidgetItem(occupancies))
+            occupancy = numeric_cell(max(a['occupancy_max'] for a in row['alternate_locations']), occupancies)
+            occupancy.setToolTip('Sort by the highest deposited occupancy for this residue.')
+            self.alternates.setItem(index, 1, occupancy)
             choice = QtWidgets.QComboBox()
             choice.addItem('Leave unresolved', '')
             for alternative in row['alternate_locations']:
                 choice.addItem('Use ' + alternative['altloc'], alternative['altloc'])
             choice.currentIndexChanged.connect(self.invalidate_preview)
+            sort_item = QtWidgets.QTableWidgetItem(choice.currentText())
+            choice.currentTextChanged.connect(sort_item.setText)
+            self.alternates.setItem(index, 2, sort_item)
             self.alternates.setCellWidget(index, 2, choice)
             self._alternatives.append((row, choice))
+        enable_table_sorting(self.alternates)
         if not rows:
             self.alternates.hide()
-            layout.addWidget(QtWidgets.QLabel('No nonblank alternate-location labels were found in these input coordinates.'))
+            layout.addWidget(QtWidgets.QLabel('No alternate conformations are available in this input.'))
         else:
+            layout.addWidget(QtWidgets.QLabel('Deposited alternate conformations'))
             layout.addWidget(self.alternates)
-            explanation = ExplanationLabel('Occupancy is a deposited fraction, not a quality score.',
+            explanation = ReviewExplanationLabel('Occupancy is a deposited fraction, not a quality score.',
                 'Alternate conformations and occupancy',
                 'Occupancy is the deposited fraction for that conformation. A higher occupancy is not a docking score or proof of correctness. A and B are labels, not quality grades.')
-            explanation.setWordWrap(True)
             layout.addWidget(explanation)
         partial = [r['label'] + ' missing ' + ', '.join(r['missing_backbone_atom_names'])
                    for r in initial_preview['residue_inventory'] if r['missing_backbone_atom_names']]
@@ -212,7 +294,12 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
         manual_exclusions = QtWidgets.QWidget()
         manual_layout = QtWidgets.QVBoxLayout(manual_exclusions)
         manual_layout.setContentsMargins(0, 0, 0, 0)
-        manual_layout.addWidget(QtWidgets.QLabel('Other exact omissions — leave blank to keep all components'))
+        manual_layout.addWidget(ReviewExplanationLabel(
+            'Additional residues to remove (optional)', 'Additional residue exclusions',
+            'Leave this field empty when reviewing only the listed components. To propose an additional '
+            'removal, enter one exact residue per line using its name, chain and number, such as NAG A 1. '
+            'Add the insertion code as a fourth field if present. Use a period for a blank chain. '
+            'The preview and a written rationale are required before applying any additional removals.'))
         self.exclusions = QtWidgets.QPlainTextEdit()
         self.exclusions.setObjectName('receptor_exact_exclusions')
         self.exclusions.setPlaceholderText('One exact identity per line: NAG A 1\nOptional fourth field: insertion code. Use . for a blank chain.')
@@ -228,20 +315,28 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
             layout.addWidget(self.manual_exclusion_toggle)
             manual_exclusions.hide()
         layout.addWidget(manual_exclusions)
-        self.repair_after_exclusions = QtWidgets.QCheckBox('Allow guarded side-chain repair after removals')
+        self.repair_after_exclusions = QtWidgets.QCheckBox('If Meeko fails after removal, try PDBFixer on remaining residues')
         self.repair_after_exclusions.setChecked(bool(guidance.get('prefer_guarded_sidechain_repair')))
-        self.repair_after_exclusions.setToolTip('If strict Meeko requires it, repair missing side-chain atoms while preserving the retained heavy atoms.')
         self.repair_after_exclusions.toggled.connect(self.invalidate_preview)
-        layout.addWidget(self.repair_after_exclusions)
+        repair_row = QtWidgets.QHBoxLayout()
+        repair_row.addWidget(self.repair_after_exclusions)
+        repair_row.addWidget(ReviewExplanationLabel(
+            '', 'Guarded side-chain repair',
+            'The app first removes the approved residues from a copy and tries Meeko. If Meeko '
+            'fails, PDBFixer can propose missing side-chain atoms on the remaining residues. '
+            'If the repair passes the geometry checks, Meeko retries. Removed residues stay out. '
+            'The app checks the generated geometry and preserves retained heavy-atom coordinates. '
+            'This does not rebuild missing backbone atoms, residues, or loops.'))
+        repair_row.addStretch()
+        layout.addLayout(repair_row)
         candidate_group = QtWidgets.QGroupBox('Local side-chain candidate — optional, explicit review required')
         candidate_layout = QtWidgets.QVBoxLayout(candidate_group)
-        candidate_note = ExplanationLabel(
+        candidate_note = ReviewExplanationLabel(
             'Import a locally generated candidate only after reviewing its exact added atoms.',
             'Local side-chain candidates',
             'Select a candidate receipt only after reviewing its exact missing side-chain atoms. '
             'The host verifies the parent/model hashes and every unchanged observed record. '
             'This imports a locally generated candidate; it does not generate atoms or prove chemical correctness.')
-        candidate_note.setWordWrap(True)
         candidate_layout.addWidget(candidate_note)
         candidate_row = QtWidgets.QHBoxLayout()
         self.sidechain_candidate = QtWidgets.QLineEdit()
@@ -263,6 +358,7 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
         candidate_group.setVisible(not self._box_review_pending)
         self.preview_button = QtWidgets.QPushButton('Preview method and optional changes' if guidance else
             'Preview exact changes' if self._box_review_pending else 'Preview exact changes and distances to selected boxes')
+        self.preview_button.setToolTip("Refresh the exact changes and their impact before approval.")
         self.preview_button.clicked.connect(self.preview)
         layout.addWidget(self.preview_button)
         self.details = QtWidgets.QPlainTextEdit()
@@ -272,8 +368,15 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
         self.details.setPlainText('Preview the choices before approving. No receptor has been changed.')
         layout.addWidget(self.details, 1)
         self.rationale = QtWidgets.QLineEdit()
-        self.rationale.setPlaceholderText('Why are these specific changes acceptable for this study?')
+        self.rationale.setPlaceholderText('Required for advanced changes: explain why this change is acceptable')
+        self.rationale.setToolTip('This note is saved with the attempt. It is optional when you only select reported removals using the current preparation tool.')
         self.rationale.textChanged.connect(self.update_accept)
+        rationale_help = ReviewExplanationLabel(
+            'Rationale', 'When a rationale is required',
+            'Describe why the specific change is acceptable for this study. This note is saved with the '
+            'attempt. You can leave it blank when you are only selecting listed removals and keeping '
+            'the current preparation tool. The app records a standard rationale in that case.')
+        layout.addWidget(rationale_help)
         layout.addWidget(self.rationale)
         self.acknowledge = QtWidgets.QCheckBox(
             'I reviewed these exact changes; retain warnings when the docking box is generated.'
@@ -315,14 +418,33 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
                     advanced_layout.addLayout(item.layout())
                 else:
                     advanced_layout.addItem(item)
+            layout.removeWidget(rationale_help)
             layout.removeWidget(self.rationale)
+            advanced_layout.addWidget(rationale_help)
             advanced_layout.addWidget(self.rationale)
             layout.removeWidget(self.preview_button)
             advanced_layout.addWidget(self.preview_button)
             toggle = QtWidgets.QToolButton()
             toggle.setText('More options and details…')
             toggle.setCheckable(True)
-            toggle.toggled.connect(advanced.setVisible)
+            def fit_compact_review():
+                margins = outer.contentsMargins()
+                frame = 2 * scroll.frameWidth()
+                body_width = self.width() - margins.left() - margins.right() - frame
+                content_height = max(body.sizeHint().height(), layout.totalHeightForWidth(body_width))
+                footer_height = (self.acknowledge.sizeHint().height() + buttons.sizeHint().height()
+                                 + 2 * outer.spacing())
+                self.resize(self.width(), min(730, content_height + frame + footer_height
+                                              + margins.top() + margins.bottom()))
+
+            def set_advanced_visible(expanded):
+                advanced.setVisible(expanded)
+                if expanded:
+                    self.resize(self.width(), max(self.height(), 730))
+                else:
+                    fit_compact_review()
+
+            toggle.toggled.connect(set_advanced_visible)
             options_position = layout.indexOf(self.details) + 1
             layout.insertWidget(options_position, toggle)
             layout.insertWidget(options_position + 1, advanced)
@@ -330,6 +452,9 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
             layout.addStretch(1)
             self.preview_button.setText('Update preview')
         self.update_recovery_action()
+        self.update_accept()
+        if matching:
+            fit_compact_review()
 
     def update_recovery_action(self, *_):
         action = self.recovery_actions.currentData()
@@ -375,8 +500,27 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
             self.candidate_toggle.setChecked(True)
             self._scroll_area.ensureWidgetVisible(self.sidechain_candidate)
             self.browse_candidate()
-        else:
+        elif target == 'explanation':
             self.recovery_action_note.show_explanation()
+
+    def show_review_help(self, title, details):
+        self._review_help_focus = self.focusWidget()
+        self._help_title.setText(title)
+        self._help_text.setPlainText(details)
+        self._review_pages.setCurrentWidget(self._help_page)
+        self._help_back.setFocus()
+
+    def close_review_help(self):
+        self._review_pages.setCurrentWidget(self._review_page)
+        previous = getattr(self, '_review_help_focus', None)
+        if previous is not None and previous.isVisible():
+            previous.setFocus()
+
+    def reject(self):
+        if self._review_pages.currentWidget() is self._help_page:
+            self.close_review_help()
+        else:
+            super().reject()
 
     def update_method_summary(self, *_):
         backend = self.preparation_backend.currentData()
@@ -440,6 +584,7 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
         self.protein_acknowledge.setChecked(False)
         self.prepare_button.setEnabled(False)
         self.details.setPlainText('Choices changed. Preview again; nothing has been adopted or prepared.')
+        self.update_accept()
 
     def preview(self):
         try:
@@ -454,7 +599,9 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
                     f"{record.get('new_atoms_generated', 0)}. Retained coordinates are unchanged."]
             text.append('Preparation method: ' + self._method_labels[self.preparation_backend.currentData()] + '.')
             if record.get('choices', {}).get('repair_after_exclusions'):
-                text.append('Guarded PDBFixer side-chain repair may run before a second strict Meeko attempt.')
+                text.append('Retry order: remove the selected residues, then run Meeko. If Meeko fails, '
+                            'PDBFixer may repair the remaining side chains before Meeko retries. '
+                            'Removed residues stay out.')
             method_only = all(change.get('kind') == 'preparation_method_change' for change in record['changes'])
             self.prepare_button.setText('Keep structure and try this method' if method_only else
                 'Remove selected and retry' if self.reported_exclusions else 'Use reviewed model and prepare')
@@ -471,7 +618,7 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
                             + ('inside this box' if r['inside_box'] else f"{r['minimum_distance_to_box_angstrom']:.2f} Å from the box")
                             for r in box['residues'])
             text.append('Distance is not permission to ignore an issue. The warning persists through protocol, docking and reports. '
-                        'Only a new strict preparation attempt will run; no further automatic repair or residue deletion is allowed.')
+                        'The new preparation attempt uses the changes shown above. Any additional removal requires approval.')
             self.details.setPlainText('\n'.join(text))
             self._reviewed = record
             self.acknowledge.setChecked(False)
@@ -483,10 +630,24 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
         self.update_accept()
 
     def update_accept(self, *_):
-        only_reported = (any(checkbox.isChecked() for _, checkbox in self.reported_exclusions)
-            and not self.exclusions.toPlainText().strip() and not self.sidechain_candidate.text().strip()
+        reported_selected = any(checkbox.isChecked() for _, checkbox in self.reported_exclusions)
+        manual_exclusions = bool(self.exclusions.toPlainText().strip())
+        candidate_selected = bool(self.sidechain_candidate.text().strip())
+        backend = self.preparation_backend.currentData()
+        has_removals = reported_selected or manual_exclusions
+        self.repair_after_exclusions.setEnabled(has_removals and backend == 'meeko' and not candidate_selected)
+        self.repair_after_exclusions.setToolTip(
+            'Select a residue to remove first.' if not has_removals
+            else 'Available with Meeko when no separate side-chain candidate is selected.'
+            if not self.repair_after_exclusions.isEnabled()
+            else 'If Meeko fails, PDBFixer can repair side chains on remaining residues.')
+        only_reported = (reported_selected
+            and not manual_exclusions and not candidate_selected
             and not any(choice.currentData() for _, choice in self._alternatives)
-            and self.preparation_backend.currentData() == self._initial_backend)
+            and backend == self._initial_backend)
+        self.rationale.setPlaceholderText(
+            'Optional rationale for the listed removals' if only_reported
+            else 'Required for advanced changes: explain why this change is acceptable')
         self.prepare_button.setEnabled(bool(self._reviewed and (self.rationale.text().strip() or only_reported)
             and self.acknowledge.isChecked()
             and (self._reviewed['severity'] != 'high' or self.protein_acknowledge.isChecked())))

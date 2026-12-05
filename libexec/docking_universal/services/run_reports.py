@@ -108,7 +108,7 @@ def _validate_output(output, sources):
     return output
 
 
-def export_report(source, output, python_executable, report_script, quality):
+def export_report(source, output, python_executable, report_script, quality, *, full_study=False):
     """Create a PDF copy from the figures retained with a completed report."""
     source = Path(source).resolve()
     output = _validate_output(output, [source])
@@ -120,10 +120,14 @@ def export_report(source, output, python_executable, report_script, quality):
     with tempfile.TemporaryDirectory(prefix='.du-report-', dir=output.parent) as directory:
         assets = Path(directory)
         staged = assets / 'report.pdf'
-        result = subprocess.run([
+        command = [
             str(python_executable), str(report_script), str(root), '--reuse-figures',
-            '--pdf-quality', quality, '--report-assets-output', str(assets), '--out', str(staged),
-        ], capture_output=True, text=True)
+            '--pdf-quality', quality, '--report-assets-output', str(assets),
+        ]
+        if full_study:
+            command.append('--include-control-appendix')
+        command.extend(('--out', str(staged)))
+        result = subprocess.run(command, capture_output=True, text=True)
         if result.returncode or not staged.is_file():
             detail = result.stderr.strip() or result.stdout.strip() or 'no report produced'
             raise ValueError(f'{source.name} could not be exported: {detail[-1800:]}')
@@ -190,7 +194,7 @@ def build_merged_report(roots, reports, output, python_executable, report_script
     reports = [Path(report).resolve() for report in reports]
     if len(roots) != len(reports):
         raise ValueError('Every selected run must have its retained report.')
-    fingerprint = require_matching_methods(roots)
+    require_matching_methods(roots)
     output = _validate_output(output, reports)
     with tempfile.TemporaryDirectory(prefix='du-merged-report-') as directory:
         stage = Path(directory)
@@ -248,7 +252,6 @@ def build_merged_report(roots, reports, output, python_executable, report_script
         for number, root in enumerate(roots, 1):
             parts += [Paragraph(escape(f'Run {number}: {root.name}'), styles['Heading2']),
                       Paragraph(escape(str(root)), styles['BodyText']), Spacer(1, 6)]
-        parts += [Spacer(1, 10), Paragraph('Matching-method record: ' + fingerprint, styles['BodyText'])]
         SimpleDocTemplate(str(cover)).build(parts)
         writer = PdfWriter()
         writer.append(PdfReader(cover), outline_item='Source runs and matching methods')

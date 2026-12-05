@@ -41,7 +41,7 @@ def backend_residue_ids(text):
     return residues
 
 
-def _project_reviewed_changes(record, geometry):
+def _project_reviewed_changes(record, geometry, *, include_original_positions=False):
     """Locate reviewed changes in a later box using the pinned original model."""
     source = Path(record['source_path'])
     data = source.read_bytes()
@@ -50,7 +50,10 @@ def _project_reviewed_changes(record, geometry):
     from .receptor_model_review import inspect_source_data
     _, _, atoms, _ = inspect_source_data(data)
     choices = record.get('choices') or {}
-    rows = list(choices.get('exclusions') or []) + list(choices.get('alternate_locations') or [])
+    exclusions = choices.get('exclusions') or []
+    excluded = {tuple(row.get(key, '') for key in ('resname', 'chain', 'number', 'insertion_code'))
+                for row in exclusions}
+    rows = [*exclusions, *(choices.get('alternate_locations') or [])]
     for change in record.get('changes') or []:
         rows.extend(change.get('generated_atoms') or [])
         rows.extend(change.get('rejected_inferred_edges') or [])
@@ -71,19 +74,24 @@ def _project_reviewed_changes(record, geometry):
         _, _, modeled, _ = inspect_source_data(model_data)
     residues = []
     for key in sorted(selected):
-        coordinates = [tuple(float(line[start:start + 8]) for start in (30, 38, 46))
+        heavy_atoms = [(line[12:16].strip(), tuple(float(line[start:start + 8]) for start in (30, 38, 46)))
                        for line in atoms[key] if line[76:78].strip().upper() not in {'H', 'D'}]
+        coordinates = [xyz for _, xyz in heavy_atoms]
+        residue = {'residue': key[0], 'chain': key[1], 'number': key[2] + key[3]}
+        if include_original_positions and key in excluded and heavy_atoms:
+            alpha_carbon = next((xyz for atom_name, xyz in heavy_atoms if atom_name == 'CA'), None)
+            residue['original_position'] = list(alpha_carbon) if alpha_carbon else [
+                sum(axis) / len(heavy_atoms) for axis in zip(*coordinates)]
         coordinates.extend(tuple(float(line[start:start + 8]) for start in (30, 38, 46))
                            for line in modeled.get(key, [])
                            if (key, line[12:16].strip()) in generated)
         if not coordinates:
             raise ValueError('A reviewed residue has no heavy-atom coordinates for box-impact review')
-        residues.append({'residue': key[0], 'chain': key[1], 'number': key[2] + key[3],
-                         'coordinates': coordinates})
+        residues.append(dict(residue, coordinates=coordinates))
     return for_box({'residues': residues}, geometry)['residues']
 
 
-def candidate_with_model_change_review(state, candidate, *, geometry_override=None):
+def candidate_with_model_change_review(state, candidate, *, geometry_override=None, include_original_positions=False):
     """Decorate a GUI copy; reopening a box must not hide a successful override."""
     if candidate is None:
         return None
@@ -129,7 +137,8 @@ def candidate_with_model_change_review(state, candidate, *, geometry_override=No
                 # an empty pre-box preview as evidence of no affected residues.
                 if retained.get('source_path') and retained.get('source_sha256'):
                     review['residues'] = _project_reviewed_changes(retained,
-                        geometry_override if geometry_override is not None else config_geometry(box_path))
+                        geometry_override if geometry_override is not None else config_geometry(box_path),
+                        include_original_positions=include_original_positions)
                 else:
                     # Older retained records may contain only the original
                     # hash-bound per-box review; preserve that compatibility.

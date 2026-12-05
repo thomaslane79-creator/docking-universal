@@ -5,6 +5,9 @@ import hashlib
 import json
 from ..poseedit_renderer import LAYOUT_REVISION
 
+INPUT_CACHE_DIRECTORY = 'input_evidence_interactions'
+RELATED_CACHE_DIRECTORY = 'evidence_interactions'
+
 
 def evidence_diagram_path(cache):
     """Resolve a versioned display derivative without replacing historical PNGs."""
@@ -46,14 +49,16 @@ def evidence_inputs(observation):
                 raise ValueError('The original input structure, normalized coordinates or selected ligand could not be verified')
         if chemistry.suffix.lower() not in ('.cif', '.mmcif'):
             raise ValueError('The input structure has no retained mmCIF component definition for 2D interactions')
-        digest = hashlib.sha256(b'input-deposited-interactions-v1')
+        digest = hashlib.sha256(b'input-deposited-interactions-v2')
         digest.update(json.dumps(identity).encode())
+        digest.update((observation.get('pdb_ligand_alias') or '').encode())
         digest.update(str(observation.get('altloc') or '').encode())
         digest.update(source.read_bytes())
         digest.update(chemistry.read_bytes())
         digest.update(aligned.read_bytes())
-        cache = aligned.parent / 'input_evidence_interactions' / digest.hexdigest()[:24]
+        cache = aligned.parent / INPUT_CACHE_DIRECTORY / digest.hexdigest()[:24]
         return dict(entry='Input', ligand=ligand, chain=chain, residue=residue,
+                    pdb_ligand_alias=observation.get('pdb_ligand_alias'),
                     source=str(source.resolve()), source_sha256=observation['deposited_source_sha256'],
                     chemistry=str(chemistry.resolve()), chemistry_sha256=observation['component_source_sha256'],
                     chemistry_kind='input_mmcif', altloc=observation.get('altloc') or '', aligned=str(aligned.resolve()),
@@ -68,7 +73,7 @@ def evidence_inputs(observation):
     digest.update(json.dumps(identity).encode())
     digest.update(source.read_bytes())
     digest.update(chemistry.read_bytes())
-    cache = root / "evidence_interactions" / digest.hexdigest()[:24]
+    cache = root / RELATED_CACHE_DIRECTORY / digest.hexdigest()[:24]
     return dict(entry=entry, ligand=ligand, chain=chain, residue=residue,
                 source=str(source.resolve()), chemistry=str(chemistry.resolve()),
                 aligned=str(aligned.resolve()), cache=str(cache.resolve()))
@@ -94,7 +99,7 @@ def materialize_inputs(record):
             break  # the retained evidence collector uses the first model
         if not line.startswith(("ATOM  ", "HETATM")):
             continue
-        match = (line[17:20].strip() == record["ligand"]
+        match = (line[17:20].strip() == (record.get("pdb_ligand_alias") or record["ligand"])
                  and line[21:22].strip() == record["chain"]
                  and (line[22:26].strip() + line[26:27].strip()) == record["residue"])
         if match:

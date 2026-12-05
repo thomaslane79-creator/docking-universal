@@ -38,11 +38,11 @@ class ReceptorModelReviewGuiTests(unittest.TestCase):
         self.assertEqual(self.dialog.choices(), {'exclusions': [], 'alternate_locations': []})
         self.assertFalse(self.dialog.prepare_button.isEnabled())
         self.assertEqual(self.calls, [])
-        note = self.dialog.findChildren(QtWidgets.QLabel)[0]
+        note = self.dialog.recovery_guidance
         self.assertIn('not recommended', note.text())
         note.show_explanation()
-        self.assertIn('No missing residues', note.explanation_window.content.toPlainText())
-        note.explanation_window.close()
+        self.assertIn('No missing residues', self.dialog._help_text.toPlainText())
+        self.dialog._help_back.click()
 
     def test_exact_choices_preview_and_rationale_are_required_before_accept(self):
         self.dialog.exclusions.setPlainText('NAG A 1\nNAG B 1')
@@ -57,6 +57,48 @@ class ReceptorModelReviewGuiTests(unittest.TestCase):
         self.assertIn('exploratory', why)
         self.assertIn('13.44 Å', self.dialog.details.toPlainText())
 
+    def test_read_recovery_steps_opens_help_inside_modal_review(self):
+        callback = self.dialog._preview_callback
+        self.dialog.close()
+        self.initial['recovery_guidance'] = {
+            'summary': 'Preparation failed.',
+            'next_step': 'Review the failure.',
+            'details': 'Retained failure detail.',
+            'actions': [{'label': 'Review checks', 'target': 'explanation',
+                         'instructions': 'Inspect the retained diagnostic files.'}],
+        }
+        self.dialog = ReceptorModelReviewDialog(self.initial, callback)
+        self.dialog.setModal(True)
+        self.dialog.show()
+        self.dialog.recovery_action_button.click()
+        self.app.processEvents()
+        self.assertIs(self.dialog._review_pages.currentWidget(), self.dialog._help_page)
+        self.assertIn('Inspect the retained diagnostic files.', self.dialog._help_text.toPlainText())
+        self.assertIn('Retained failure detail.', self.dialog._help_text.toPlainText())
+        self.dialog._help_back.click()
+        self.assertIs(self.dialog._review_pages.currentWidget(), self.dialog._review_page)
+        self.assertTrue(self.dialog.isVisible())
+        self.assertEqual(self.calls, [])
+
+    def test_disabled_repair_option_can_open_inline_help_in_modal_review(self):
+        from docking_universal.gui.receptor_model_review import ReviewExplanationLabel
+
+        self.dialog.setModal(True)
+        self.dialog.show()
+        self.assertFalse(self.dialog.repair_after_exclusions.isEnabled())
+        link = next(label for label in self.dialog.findChildren(ReviewExplanationLabel)
+                    if label.explanation_title == 'Guarded side-chain repair')
+        self.assertTrue(link.isEnabled())
+        from PyQt6.QtTest import QTest
+        self.dialog._scroll_area.ensureWidgetVisible(link)
+        QTest.mouseClick(link.help_button, QtCore.Qt.MouseButton.LeftButton)
+        self.assertIs(self.dialog._review_pages.currentWidget(), self.dialog._help_page)
+        self.assertIn('Removed residues stay out', self.dialog._help_text.toPlainText())
+        self.dialog.reject()  # Escape goes back to the review.
+        self.assertIs(self.dialog._review_pages.currentWidget(), self.dialog._review_page)
+        self.assertTrue(self.dialog.isVisible())
+        self.assertEqual(self.calls, [])
+
     def test_reported_components_use_unchecked_boxes_and_exact_preview(self):
         callback = self.dialog._preview_callback
         self.dialog.close()
@@ -70,31 +112,42 @@ class ReceptorModelReviewGuiTests(unittest.TestCase):
         self.app.processEvents()
         key, checkbox = self.dialog.reported_exclusions[0]
         self.assertIn('Select any you want to remove', self.dialog.recovery_guidance.text())
+        self.assertIn('Check the preview', self.dialog.recovery_guidance.details_text)
+        self.assertIn('What to enter, if anything', self.dialog.recovery_guidance.details_text)
+        self.assertIn('Test diagnosis.', self.dialog.recovery_guidance.details_text)
         self.assertFalse(self.dialog.recovery_actions.isVisibleTo(self.dialog))
         self.assertFalse(self.dialog.partial_note.isVisibleTo(self.dialog))
         self.assertFalse(self.dialog.method_summary.isVisibleTo(self.dialog))
-        self.assertIs(self.dialog.acknowledge.parentWidget(), self.dialog)
+        self.assertIs(self.dialog.acknowledge.parentWidget(), self.dialog._review_page)
         self.assertTrue(self.dialog.acknowledge.isVisibleTo(self.dialog))
         toggle = next(button for button in self.dialog.findChildren(QtWidgets.QToolButton)
                       if button.text() == 'More options and details…')
+        compact_height = self.dialog.height()
         toggle.setChecked(True)
+        self.assertGreater(self.dialog.height(), compact_height)
         self.app.processEvents()
         self.assertTrue(self.dialog.partial_note.isVisibleTo(self.dialog))
         self.assertTrue(self.dialog.method_summary.isVisibleTo(self.dialog))
         self.assertTrue(self.dialog.acknowledge.isVisibleTo(self.dialog))
         toggle.setChecked(False)
         self.app.processEvents()
+        self.assertEqual(self.dialog.height(), compact_height)
         self.assertFalse(self.dialog.partial_note.isVisibleTo(self.dialog))
         self.assertFalse(checkbox.isChecked())
         self.assertEqual(self.dialog.choices()['exclusions'], [])
+        self.assertFalse(self.dialog.repair_after_exclusions.isEnabled())
         self.dialog.findChild(QtWidgets.QPushButton, 'select_all_reported_exclusions').click()
         self.assertTrue(checkbox.isChecked())
+        self.assertTrue(self.dialog.repair_after_exclusions.isEnabled())
         self.assertTrue(self.dialog.choices()['repair_after_exclusions'])
+        self.assertIn('PDBFixer on remaining residues', self.dialog.repair_after_exclusions.text())
         self.assertFalse(self.dialog.prepare_button.isEnabled())
         self.dialog.findChild(QtWidgets.QPushButton, 'clear_reported_exclusions').click()
         self.assertFalse(checkbox.isChecked())
+        self.assertFalse(self.dialog.repair_after_exclusions.isEnabled())
         checkbox.setChecked(True)
         self.assertEqual(self.calls[-1]['exclusions'], [affected])
+        self.assertIn('Optional rationale', self.dialog.rationale.placeholderText())
         self.assertFalse(self.dialog.prepare_button.isEnabled())
         self.dialog.acknowledge.setChecked(True)
         choices, _, reason = self.dialog.approved_change()
@@ -193,9 +246,9 @@ class ReceptorModelReviewGuiTests(unittest.TestCase):
         self.assertFalse(self.dialog.prepare_button.isEnabled())
         self.assertEqual(self.calls, [])
         self.dialog.tool_guide.show_explanation()
-        text=self.dialog.tool_guide.explanation_window.content.toPlainText()
+        text=self.dialog._help_text.toPlainText()
         self.assertIn('Reduce2',text);self.assertIn('PDB2PQR',text)
-        self.dialog.tool_guide.explanation_window.close()
+        self.dialog._help_back.click()
 
     def test_every_diagnosis_renders_guided_actions_without_launching_work(self):
         from docking_universal.services.failed_preparation_recovery import _actionable_guidance

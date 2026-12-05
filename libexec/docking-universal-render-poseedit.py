@@ -14,6 +14,7 @@ import tempfile
 from pathlib import Path
 from docking_universal.poseedit_renderer import LAYOUT_REVISION
 from docking_universal.browser_runtime import find_chromium
+from docking_universal.viewer.plip_contacts import PAIRED_CONTACT_PREFIXES, STYLES
 
 POLICY = "approved-poseedit-local-v1"
 
@@ -65,7 +66,8 @@ def main() -> int:
                 "--ligand", args.ligand, "--receptor", args.receptor,
                 "--output-root", work, "--ligand-id", args.ligand_id)
         command(sys.executable, root / "boundary_scene.py", "--output-root", work)
-        command(node, root / "build_page.mjs", work, root / "assets")
+        colors = {kind: STYLES[kind][1] for kind in PAIRED_CONTACT_PREFIXES}
+        command(node, root / "build_page.mjs", work, root / "assets", json.dumps(colors))
         environment = os.environ.copy()
         environment["CHROME_PATH"] = str(chrome)
         environment["RENDER_SCALE"] = str(args.scale)

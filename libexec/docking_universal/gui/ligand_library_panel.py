@@ -172,7 +172,16 @@ class LigandLibraryPanel(QtWidgets.QWidget):
         self.table.setToolTip('Double-click a compound name to edit it for this docking run.')
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
-        self.table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Interactive)
+        header = self.table.horizontalHeader()
+        header.setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Interactive)
+        # Sorting goes before pagination so neighboring pages share one order.
+        header.setSectionsClickable(True)
+        header.setSortIndicator(-1, QtCore.Qt.SortOrder.AscendingOrder)
+        header.setSortIndicatorShown(True)
+        header.sortIndicatorChanged.connect(self._sort_changed)
+        self.table.verticalHeader().sectionClicked.connect(
+            lambda row: self.table.setCurrentCell(row, 1)
+        )
         for column, width in enumerate((48, 180, 150, 95, 60, 190)):
             self.table.setColumnWidth(column, width)
         self.table.horizontalHeader().setStretchLastSection(True)
@@ -311,7 +320,30 @@ class LigandLibraryPanel(QtWidgets.QWidget):
         pages = max(1, (count + size - 1) // size)
         self._page = max(0, min(self._page, pages - 1))
         start = self._page * size
-        visible = self.library['records'][start:start + size]
+        records = self.library['records']
+        header = self.table.horizontalHeader()
+        column = header.sortIndicatorSection()
+        if 0 <= column < self.table.columnCount():
+            from pathlib import Path
+
+            def sort_key(record):
+                if column == 0:
+                    return record['record_id'] in self._selected_ids
+                if column == 1:
+                    return self._name_overrides.get(record['record_id'], record['name']).casefold()
+                if column == 2:
+                    return (str(record.get('source_sheet') or Path(record['source']).name).casefold(),
+                            record.get('source_row', record.get('source_record', 0)))
+                if column == 3:
+                    return str(record['formula']).casefold()
+                if column == 4:
+                    charge = record['formal_charge']
+                    return (0, float(charge)) if isinstance(charge, (int, float)) else (1, str(charge))
+                return 'ready' if record['valid'] else str(record['error']).casefold()
+
+            records = sorted(records, key=sort_key,
+                             reverse=header.sortIndicatorOrder() == QtCore.Qt.SortOrder.DescendingOrder)
+        visible = records[start:start + size]
         blocker = QtCore.QSignalBlocker(self.table)
         self.table.clearContents()
         self.table.setRowCount(len(visible))
@@ -348,7 +380,7 @@ class LigandLibraryPanel(QtWidgets.QWidget):
         self.page_number.setValue(self._page + 1)
         del page_blocker
         self.page_total.setText(f"of {pages}")
-        self.page_range.setText(f"Records {start + 1 if count else 0}–{start + len(visible)} of {count}")
+        self.page_range.setText(f"Rows {start + 1 if count else 0}–{start + len(visible)} of {count}")
         self.previous_button.setEnabled(self._page > 0)
         self.next_button.setEnabled(self._page + 1 < pages)
         self._pixmap = None
@@ -358,6 +390,9 @@ class LigandLibraryPanel(QtWidgets.QWidget):
     def set_page(self, page):
         self._page = page
         self._render_page()
+
+    def _sort_changed(self, *_args):
+        self.set_page(0)
 
     def _page_size_changed(self, *_args):
         self._page = 0

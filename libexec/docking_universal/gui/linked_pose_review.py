@@ -233,7 +233,7 @@ class LinkedPosePanel(QtWidgets.QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.setObjectName("linked_pose_review")
-        self.setMinimumWidth(320)
+        self.setMinimumWidth(220)
         self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding,
                            QtWidgets.QSizePolicy.Policy.Expanding)
         self.query = None

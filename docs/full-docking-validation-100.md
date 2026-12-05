@@ -1,5 +1,9 @@
 # 100 actual docking workflows: curated coverage
 
+This document preserves the historical cohort and its outcomes. The
+[reference validation coverage](reference-validation-coverage.md) describes
+the current smaller matrix and how to record new runs separately.
+
 This is a separate cohort from the earlier 100 mixed GUI/pipeline checks. Those
 checks do **not** count as 100 docking workflows. A new completed case must
 perform new molecular docking and retain clustering, PLIP/2D, reports, native

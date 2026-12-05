@@ -5,8 +5,9 @@ Scientific method
 -----------------
 Poses are compared by symmetry-aware heavy-atom RMSD without coordinate fitting,
 because every pose already shares the receptor coordinate frame. Chemical states
-are clustered separately. RDKit Butina clustering uses a configurable RMSD cutoff
-(1.5 A by default). The representative is the lowest-energy member of a cluster;
+are clustered separately. Poses are processed from lowest energy to highest.
+A pose joins its nearest existing representative within the cutoff (1.5 A by
+default), or starts a new cluster. The representative is its lowest-energy member;
 the default selected outputs are the three lowest-energy distinct clusters.
 
 This is consensus organization, not validation. Cluster population and seed
@@ -26,6 +27,7 @@ from docking_universal.meeko_export import export_sdf
 from docking_universal.sdf_io import read_sdf, sdf_writer, write_pdb
 import tempfile
 from docking_universal.pose_visuals import RANK_COLORS
+from docking_universal.services.reclustering import CURRENT_CLUSTERING_METHOD
 from collections import defaultdict
 from pathlib import Path
 
@@ -310,7 +312,6 @@ conformer support are reported separately as measures of search repeatability.
 
     from rdkit import Chem
     from rdkit.Chem import rdMolAlign
-    from rdkit.ML.Cluster import Butina
 
     output = args.out.expanduser().resolve()
     with tempfile.TemporaryDirectory(prefix="docking-universal-cluster-") as tmp:
@@ -342,16 +343,21 @@ conformer support are reported separately as measures of search repeatability.
     clusters = []
     next_cluster_id = 1
     for (state, smiles), indices in groups.items():
-        distances = []
-        for local_i in range(1, len(indices)):
-            for local_j in range(local_i):
-                first = records[indices[local_i]]["molecule"]
-                second = records[indices[local_j]]["molecule"]
-                distances.append(rdMolAlign.CalcRMS(first, second, maxMatches=100000))
-        local_clusters = Butina.ClusterData(distances, len(indices), args.cluster_rmsd, isDistData=True)
-        for members in local_clusters:
-            member_indices = [indices[index] for index in members]
-            representative_index = min(member_indices, key=lambda index: records[index]["energy"])
+        local_clusters = []
+        ordered = sorted(indices, key=lambda index: (records[index]["energy"], index))
+        for index in ordered:
+            molecule = records[index]["molecule"]
+            distance, rank = min(
+                ((rdMolAlign.CalcRMS(molecule, records[members[0]]["molecule"], maxMatches=100000), position)
+                 for position, members in enumerate(local_clusters)),
+                default=(math.inf, -1),
+            )
+            if distance <= args.cluster_rmsd:
+                local_clusters[rank].append(index)
+            else:
+                local_clusters.append([index])
+        for member_indices in local_clusters:
+            representative_index = member_indices[0]
             energies = sorted(records[index]["energy"] for index in member_indices)
             seeds = sorted({records[index]["seed"] for index in member_indices if records[index]["seed"] is not None})
             conformers = sorted({records[index]["conformer"] for index in member_indices})
@@ -430,7 +436,7 @@ conformer support are reported separately as measures of search repeatability.
 
     browser = write_browser(output, args.receptor.expanduser().resolve(), selected, args.contact_cutoff)
     report = {
-        "method": "RDKit symmetry-aware heavy-atom CalcRMS without fitting; Butina clustering",
+        "method": CURRENT_CLUSTERING_METHOD,
         "engine": args.engine,
         "scoring_function": "AD4" if args.engine == 'adgpu' else 'Vina',
         "cluster_rmsd_angstrom": args.cluster_rmsd,

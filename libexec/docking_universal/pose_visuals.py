@@ -5,7 +5,33 @@ import json
 from pathlib import Path
 
 RANK_COLORS = ("red", "marine", "gold")
+RANK_COLOR_HEX = ("#d62728", "#1f77b4", "#d9a400")
+REPORT_POSE_COLORS = {**dict(zip(RANK_COLORS, RANK_COLOR_HEX)), "magenta": "#b638a0"}
 LIGAND_COLORS = (*RANK_COLORS, "gray70", "green", "magenta")
+PAIRED_CONTACT_PALETTE = 'poseedit-v3'
+
+
+def paired_report_diagram_crop(scene, diagram, *, manifest=None):
+    """Return the retained artwork fraction only for the current shared style."""
+    from PIL import Image
+    from .poseedit_renderer import LAYOUT_REVISION
+
+    if not approved_interaction_diagram(diagram, manifest):
+        return None
+    try:
+        metadata = json.loads(Path(manifest or Path(diagram).with_suffix('.manifest.json')).read_text())
+        if metadata.get('layout_revision') != LAYOUT_REVISION or not metadata.get('plip_xml'):
+            return None
+        with Image.open(scene) as image:
+            if image.info.get('du_contact_palette') != PAIRED_CONTACT_PALETTE:
+                return None
+        crop = metadata.get('crop') or {}
+        artwork, height = crop.get('diagramOnlyHeight'), crop.get('height')
+        if isinstance(artwork, int) and isinstance(height, int) and 0 < artwork <= height:
+            return artwork / height
+    except (OSError, ValueError, TypeError, AttributeError):
+        pass
+    return None
 
 
 def approved_interaction_diagram(diagram, manifest=None):

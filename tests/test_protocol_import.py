@@ -102,6 +102,23 @@ class ProtocolImportTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'fresh study'):
             self.do_import(revision=result.revision, request_id='second')
 
+    def test_target_identity_can_come_from_the_verified_deposited_coordinates(self):
+        source = self.root / 'example.pdb'
+        source.write_text('HEADER    EXAMPLE'.ljust(62) + '1ABC\n'
+                          'COMPND    MOL_ID: 1; MOLECULE: EXAMPLE PROTEIN; CHAIN: A;\n'
+                          'ATOM      1  CA  GLY A   1       0.000   0.000   0.000  1.00 10.00           C\nEND\n')
+        protocol = self.root / 'protocol.json'
+        record = json.loads(protocol.read_text())
+        record.pop('target')
+        record['coordinate_source'] = {'structure': str(source),
+                                       'structure_sha256': hashlib.sha256(source.read_bytes()).hexdigest()}
+        protocol.write_text(json.dumps(record))
+        bundle = create_bundle(protocol, self.root, self.root / 'identified.duprotocol')
+        source.unlink()
+        preview = inspect_protocol_bundle(bundle)
+        self.assertEqual(preview['target'], '1ABC')
+        self.assertEqual(preview['target_identity']['proteins'][0]['name'], 'EXAMPLE PROTEIN')
+
     def test_stale_revision_creates_no_snapshot(self):
         with self.assertRaises(RevisionConflictError):
             self.do_import(revision=self.state.revision + 1)

@@ -40,9 +40,12 @@ boundary = max((path.vertices for path in paths), key=len)
 if np.linalg.norm(boundary[0] - boundary[-1]) < step * 2:
     boundary = boundary[:-1]
 
-# Resample uniformly before smoothing so the result is independent of grid
-# contour vertex density. Periodic filtering preserves a continuous perimeter.
-smooth_boundary = gaussian_filter1d(boundary, sigma=5.0, axis=0, mode='wrap')
+# Limit smoothing to a fraction of the clearance so it cannot shortcut
+# across a narrow turn in the ligand perimeter.
+smoothed = gaussian_filter1d(boundary, sigma=2.0, axis=0, mode='wrap')
+offsets = smoothed - boundary
+offset_lengths = np.linalg.norm(offsets, axis=1, keepdims=True)
+smooth_boundary = boundary + offsets * np.minimum(1.0, (margin / 4) / np.maximum(offset_lengths, 1e-9))
 
 segments = np.roll(boundary, -1, axis=0) - boundary
 seglen = np.linalg.norm(segments, axis=1)
@@ -95,7 +98,7 @@ annotations = []
 for spline_id, group in enumerate(groups):
     start = group[0][0] - 18
     end = group[-1][0] + 18
-    samples = np.arange(start, end + 0.1, 9.0)
+    samples = np.arange(start, end + 0.1, 4.5)
     if samples[-1] < end - 2:
         samples = np.append(samples, end)
     control_points = []

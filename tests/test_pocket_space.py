@@ -58,7 +58,7 @@ class PocketSpaceTests(unittest.TestCase):
             self.assertEqual(line['start'], (1, 2, 3))
             self.assertEqual(line['end'], (4, 5, 6))
             self.assertEqual(line['residue'], dict(name='ASP', chain='B', number='30'))
-            self.assertEqual(STYLES['hydrogen_bond'][1], '#5f92ff')
+            self.assertEqual(STYLES['hydrogen_bond'][1], '#477ec7')
             self.assertEqual(STYLES['hydrophobic_interaction'][1], '#009b49')
             xml.write_text('<report><bindingsite/><bindingsite/></report>')
             with self.assertRaises(ValueError):

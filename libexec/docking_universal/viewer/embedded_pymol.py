@@ -19,7 +19,7 @@ from uuid import uuid4
 from ..gui.qt import QtCore, QtWidgets
 from .pymol_adapter import RegisteredStructure
 from .selections import Selection
-from .scene_style import SELECTED_BOX_RADIUS, expand_scene_clipping
+from .scene_style import SELECTED_BOX_RADIUS, expand_scene_clipping, hide_pocket_objects, show_removed_residue_markers
 from ..pocket_metadata import POCKET_COLOR_RGB
 
 
@@ -91,6 +91,7 @@ def create_embedded_pymol_widget(parent=None):
 
     class EmbeddedPymolWidget(PyMOLGLWidget):
         residuePicked = QtCore.pyqtSignal(dict)
+        residueDoublePicked = QtCore.pyqtSignal(dict)
         inputMoleculePicked = QtCore.pyqtSignal(dict)
 
         def __init__(self, widget_parent=None):
@@ -99,12 +100,21 @@ def create_embedded_pymol_widget(parent=None):
             self._du_stopped = False
             self._du_full_interface = False
             self._du_interaction_review = False
+            self._du_review_picking = False
+            self._du_review_double_click = False
+            self._du_skip_left_release = False
+            self._du_pending_residue = None
+            self._du_review_click_age = QtCore.QElapsedTimer()
+            self._du_residue_timer = QtCore.QTimer(self)
+            self._du_residue_timer.setSingleShot(True)
+            self._du_residue_timer.setTimerType(QtCore.Qt.TimerType.PreciseTimer)
+            self._du_residue_timer.timeout.connect(self._du_deliver_review_pick)
             self._du_blocked_gesture = False
             self._du_right_press_pos = None
             self._du_right_dragging = False
             self.setAcceptDrops(False)
             self.setContextMenuPolicy(QtCore.Qt.ContextMenuPolicy.PreventContextMenu)
-            self.setMinimumSize(420, 300)
+            self.setMinimumSize(300, 260)
             self.setSizePolicy(
                 QtWidgets.QSizePolicy.Policy.Expanding,
                 QtWidgets.QSizePolicy.Policy.Expanding,
@@ -139,20 +149,45 @@ def create_embedded_pymol_widget(parent=None):
                 return super().event(event)
             # A double-click inside an embedded viewport must never escape to
             # PyMOL's application-level GUI machinery or a parent widget.  The
-            # first ordinary click has already performed any atom selection;
-            # consume the synthetic double-click event at this boundary.
+            # first ordinary click supplies the native atom pick for both gestures.
             if event.type() == QtCore.QEvent.Type.MouseButtonDblClick:
-                event.accept()
+                self.mouseDoubleClickEvent(event)
                 return True
             return super().event(event)
 
         def mouseDoubleClickEvent(self, event):
             if self._du_full_interface:
                 return super().mouseDoubleClickEvent(event)
-            # Kept explicit as a second guard for Qt/platform event variations.
             self._du_right_press_pos = None
             self._du_right_dragging = False
+            if self._du_review_picking and event.button() == QtCore.Qt.MouseButton.LeftButton:
+                self._du_skip_left_release = True
+                if not self._du_blocked_gesture and not event.modifiers():
+                    self._du_review_double_click = True
+                    self._du_deliver_review_pick()
             event.accept()
+
+        def _du_queue_review_pick(self, residue):
+            self._du_pending_residue = residue
+            age = self._du_review_click_age.elapsed() if self._du_review_click_age.isValid() else 0
+            remaining = QtWidgets.QApplication.doubleClickInterval() - age
+            if self._du_review_double_click or remaining <= 0:
+                self._du_deliver_review_pick()
+            else:
+                self._du_residue_timer.start(remaining)
+
+        def _du_deliver_review_pick(self):
+            self._du_residue_timer.stop()
+            residue, self._du_pending_residue = self._du_pending_residue, None
+            if residue is not None and self._du_review_picking and not self._du_full_interface:
+                signal = self.residueDoublePicked if self._du_review_double_click else self.residuePicked
+                signal.emit(residue)
+
+        def _du_cancel_review_pick(self):
+            self._du_residue_timer.stop()
+            self._du_pending_residue = None
+            self._du_review_double_click = False
+            self._du_review_click_age.invalidate()
 
         def contextMenuEvent(self, event):
             if self._du_full_interface:
@@ -162,6 +197,11 @@ def create_embedded_pymol_widget(parent=None):
         def mousePressEvent(self, event, state=0):
             if self._du_full_interface:
                 return super().mousePressEvent(event, state)
+            if state == 0 and self._du_review_picking and event.button() == QtCore.Qt.MouseButton.LeftButton:
+                self._du_skip_left_release = False
+                self._du_deliver_review_pick()
+                self._du_review_double_click = False
+                self._du_review_click_age.start()
             if (event.modifiers() &
                     (QtCore.Qt.KeyboardModifier.ShiftModifier | QtCore.Qt.KeyboardModifier.ControlModifier)):
                 self._du_blocked_gesture = True
@@ -202,6 +242,11 @@ def create_embedded_pymol_widget(parent=None):
                 super().mouseReleaseEvent(event)
                 self._du_expand_clipping()
                 return
+            if event.button() == QtCore.Qt.MouseButton.LeftButton and self._du_skip_left_release:
+                self._du_skip_left_release = False
+                self._du_blocked_gesture = False
+                event.accept()
+                return
             if self._du_blocked_gesture:
                 self._du_blocked_gesture = False
                 event.accept()
@@ -240,6 +285,7 @@ def create_embedded_pymol_widget(parent=None):
             if self._du_stopped:
                 return
             self._timer.stop()
+            self._du_cancel_review_pick()
             self.cmd.set_wizard()
             self.makeCurrent()
             try:
@@ -937,6 +983,18 @@ class EmbeddedPymolAdapter:
                 self.cmd.disable(name)
         self.widget.update()
 
+    def set_pockets_hidden(self, hidden):
+        self._temporarily_hidden_pockets = hide_pocket_objects(
+            self.cmd, hidden, getattr(self, '_temporarily_hidden_pockets', set()), self.pockets,
+        )
+        self.widget.update()
+
+    def show_removed_residue_markers(self, markers, *, labels_visible=True):
+        self._removed_marker_float_labels = show_removed_residue_markers(
+            self.cmd, markers, labels_visible=labels_visible,
+            previous_float_labels=getattr(self, '_removed_marker_float_labels', None))
+        self.widget.update()
+
     def set_site_review_visibility(self, *, has_selection, show_boxes):
         names = self.cmd.get_names("objects")
         if "du_box" in names:
@@ -1094,6 +1152,8 @@ class EmbeddedPymolAdapter:
         return rendered
 
     def end_interaction_review(self, snapshot):
+        self.disable_review_picking()
+        self._stop_site_pan()
         self.cmd.set_session(snapshot["session"])
         from .scene_style import apply_native_display_scale
         apply_native_display_scale(self.widget)
@@ -1140,11 +1200,7 @@ class EmbeddedPymolAdapter:
             centered[:9] = camera[:9]
             centered[11] = camera[11]
             centered[15:18] = camera[15:18]
-            previous = getattr(self, '_site_pan_timer', None)
-            if previous is not None:
-                previous.stop()
-                previous.deleteLater()
-                self._site_pan_timer = None
+            self._stop_site_pan()
             if animate:
                 # Native PyMOL view interpolation advances at ~30 positions/s
                 # even when the viewport renders faster. Advance using elapsed
@@ -1183,13 +1239,21 @@ class EmbeddedPymolAdapter:
             raise
         self.widget.update()
 
-    def center_contact_residue(self, residue):
+    def _stop_site_pan(self):
+        timer = getattr(self, '_site_pan_timer', None)
+        if timer is not None:
+            timer.stop()
+            timer.deleteLater()
+            self._site_pan_timer = None
+            self.widget._du_fast_animation = False
+
+    def center_contact_residue(self, residue, *, animate=False):
         matched = self._contact_residue_atoms(residue)
         temporary = "du_center_" + uuid4().hex
         try:
             self.cmd.select_list(temporary, "du_linked_receptor",
                                  sorted({int(a.index) for a in matched}), mode="index")
-            self._center_review_selection(temporary)
+            self._center_review_selection(temporary, animate=animate)
         finally:
             self.cmd.delete(temporary)
 
@@ -1268,29 +1332,43 @@ class EmbeddedPymolAdapter:
         self.widget.update()
 
     def enable_review_picking(self):
-        """Native picks label entire exact residues, without persistent pick marks."""
+        """Route native picks to the review's single and double click handlers."""
+        if getattr(self, '_review_pick_stack', None) is not None:
+            return
         from pymol.wizard import Wizard
         adapter = self
-        class ResidueLabelWizard(Wizard):
+        class ResidueReviewWizard(Wizard):
             def get_event_mask(self):
                 return Wizard.event_mask_pick
             def do_pick(self, bondFlag):
                 try:
                     indices = self.cmd.index('pk1')
-                    if len(indices) == 1:
+                    if (not bondFlag and len(indices) == 1
+                            and indices[0][0] in {'du_linked_receptor', 'du_review_pose'}):
                         model = self.cmd.get_model('pk1').atom
                         if model:
-                            self.cmd.center('pk1', animate=0)
-                            adapter.expand_scene_clipping()
                             atom = model[0]
-                            adapter.widget.residuePicked.emit(dict(
+                            adapter.widget._du_queue_review_pick(dict(
                                 object=indices[0][0], name=atom.resn, chain=atom.chain,
                                 number=atom.resi, segment=atom.segi))
                 finally:
                     self.cmd.unpick()
-        self.cmd.set_wizard(ResidueLabelWizard(_self=self.cmd))
+        self._review_pick_stack = self.cmd.get_wizard_stack()
+        self.cmd.set_wizard(ResidueReviewWizard(_self=self.cmd))
         self.cmd.button('single_left', 'none', 'pk1')
         self.widget._du_interaction_review = True
+        self.widget._du_review_picking = True
+
+    def disable_review_picking(self):
+        stack = getattr(self, '_review_pick_stack', None)
+        if stack is None:
+            return
+        self._review_pick_stack = None
+        self.widget._du_cancel_review_pick()
+        self.widget._du_review_picking = False
+        self.widget._du_interaction_review = False
+        self.cmd.set_wizard_stack(stack)
+        self.cmd.button('single_left', 'none', 'cent')
 
     def toggle_review_residue_label(self, residue):
         if residue.get('object', 'du_linked_receptor') != 'du_linked_receptor':
@@ -1405,19 +1483,8 @@ class EmbeddedPymolAdapter:
         if not ligands or any(not path.is_file() or path.suffix.lower() != ".pdb" for path in ligands):
             raise FileNotFoundError("Evidence comparison requires existing retained PDB ligands")
         self.sync_evidence_ligands(ligands)
-        self.frame_evidence_ligands(ligands)
         self.evidence_ligand = ligands[-1]
         return {"paths": [str(path) for path in ligands]}
-
-    def frame_evidence_ligands(self, paths):
-        names = [f"du_evidence_{hashlib.sha256(str(Path(path).resolve()).encode()).hexdigest()[:12]}"
-                 for path in paths]
-        if names:
-            selection = ' or '.join(names)
-            if self.cmd.count_atoms(selection):
-                self.cmd.zoom(selection, buffer=2, complete=0, animate=0)
-                self.expand_scene_clipping()
-                self.widget.update()
 
     def label_evidence_ligands(self, records, visible):
         """Label the selected retained ligand objects with their compound names."""

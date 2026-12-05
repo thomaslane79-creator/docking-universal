@@ -66,6 +66,7 @@ class CommandDispatcher:
 
     MUTATIONS = {
         "create_study", "remove_study", "start_pocket_review", "resolve_decision", "reopen_site_review",
+        "restart_study_setup", "discard_unsaved_study",
         "start_receptor_preparation", "retry_site_exploration", "retry_recorded_stage", "start_protocol_finalization", "start_screening",
         "start_control_validation",
         "prepare_reviewed_receptor",
@@ -357,6 +358,20 @@ class CommandDispatcher:
             if self.workflow_runner is None or not self.workflow_runner.cancel(command.study_id):
                 raise RuntimeError("No cancellable scientific job is active for this study")
             return Response(command.request_id, "applied", state.revision, {"cancellation_requested": True})
+        if command.operation in {'restart_study_setup', 'discard_unsaved_study'}:
+            if command.expected_revision is None:
+                raise RevisionConflictError('A state revision is required to change the unsaved study')
+            if command.payload:
+                raise ValueError('This command does not accept replacement inputs')
+            if self.workflow_runner and self.workflow_runner.has_live_worker(command.study_id):
+                raise RuntimeError('Finish or cancel the current calculation first.')
+            if command.operation == 'restart_study_setup':
+                state = self.controller.restart_study_setup(
+                    command.study_id, expected_revision=command.expected_revision, request_id=command.request_id)
+            else:
+                state = self.controller.discard_unsaved_study(
+                    command.study_id, expected_revision=command.expected_revision)
+            return Response(command.request_id, 'applied', state.revision, {})
         if command.operation == 'reopen_site_review':
             if command.expected_revision is None:
                 raise RevisionConflictError('A state revision is required to reopen site review')

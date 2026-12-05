@@ -24,6 +24,80 @@ RUN = load('synchronized_run','libexec/docking-universal-run.py')
 
 
 class ReportSynchronizationTests(unittest.TestCase):
+    def test_report_headings_keep_their_content_across_spacers(self):
+        from reportlab.platypus import PageBreak, Paragraph, Spacer
+        from reportlab.lib.styles import getSampleStyleSheet
+
+        styles = getSampleStyleSheet()
+        styles['Heading2'].keepWithNext = True
+        heading = Paragraph('Candidate pockets', styles['Heading2'])
+        content = Paragraph('Pocket scores and receptor overview', styles['BodyText'])
+        margin, gap, trailing = (Spacer(1, 5) for _ in range(3))
+        break_heading = Paragraph('New section', styles['Heading2'])
+        page_break = PageBreak()
+        REPORT.keep_report_headings([margin, heading, gap, content, break_heading, trailing, page_break])
+        self.assertTrue(heading.getKeepWithNext())
+        self.assertTrue(gap.getKeepWithNext())
+        self.assertFalse(margin.getKeepWithNext())
+        self.assertFalse(break_heading.getKeepWithNext())
+        self.assertFalse(trailing.getKeepWithNext())
+
+    def test_report_heading_moves_with_the_first_figure(self):
+        from io import BytesIO
+        from reportlab.graphics.shapes import Drawing
+        from reportlab.lib.styles import getSampleStyleSheet
+        from reportlab.platypus import KeepTogether, Paragraph, SimpleDocTemplate, Spacer
+
+        page_by_item = {}
+
+        class RecordingDoc(SimpleDocTemplate):
+            def afterFlowable(self, item):
+                if item is heading or item is figure or item is caption:
+                    page_by_item[item] = self.page
+
+        styles = getSampleStyleSheet()
+        styles['Heading2'].keepWithNext = True
+        heading = Paragraph('Docking site 2', styles['Heading2'])
+        figure = Drawing(100, 60)
+        caption = Paragraph('First figure for the site', styles['BodyText'])
+        doc = RecordingDoc(BytesIO(), pagesize=(220, 200), leftMargin=20,
+                           rightMargin=20, topMargin=20, bottomMargin=20)
+        doc.build(REPORT.keep_report_headings([
+            Spacer(1, 96), heading, Spacer(1, 4), KeepTogether([figure, caption]),
+        ]))
+        self.assertEqual(page_by_item, {heading: 2, figure: 2, caption: 2})
+
+    def test_public_region_labels_preserve_pocket_matches_and_ligand_only_ids(self):
+        from docking_universal.pocket_metadata import candidate_display_labels, region_display_labels
+
+        bound = {'box_label': 'B1', 'site_source': 'input_bound_ligand'}
+        group = {'members': [{'id': 'P1', 'label': 'P1', 'pocket_prediction': {'score': 12}},
+                             {'id': 'B1'}], 'member_ids': ['P1', 'B1']}
+        matched = dict(bound, site_group=group)
+        self.assertEqual(region_display_labels([bound]), {'B1': 'L1'})
+        self.assertEqual(region_display_labels([matched]), {'B1': 'P1'})
+        self.assertEqual(candidate_display_labels([{'id': 'B1'}]), {'B1': 'L1'})
+        self.assertEqual(candidate_display_labels([{'id': 'B1', 'evidence': {'site_group': group}}]), {'B1': 'P1'})
+        self.assertEqual(candidate_display_labels([{'id': 'B1'}, {'id': 'L1'}]), {'B1': 'L2', 'L1': 'L1'})
+        self.assertEqual(bound['box_label'], 'B1')
+
+    def test_screening_authority_comes_from_the_protocol_type(self):
+        for kind in ('site-guided-exploratory', 'ligand-guided-exploratory'):
+            with self.subTest(kind=kind):
+                text = REPORT.screening_protocol_scope({'protocol_type': kind}, kind, {},
+                                                       include_control_appendix=False)
+                self.assertIn('explicitly selected exploratory protocol', text)
+                self.assertIn('pose-recovery performance for this target was not evaluated', text)
+        text = REPORT.screening_protocol_scope(
+            {'control_status': 'approved', 'unknown_docking_allowed': True}, '', {},
+            include_control_appendix=False)
+        self.assertIn('approved target-matched protocol', text)
+        text = REPORT.screening_protocol_scope(
+            {'protocol_type': 'site-guided-exploratory'}, 'site-guided-exploratory',
+            {'tested_box_label': 'B1'}, include_control_appendix=False)
+        self.assertIn('known-ligand control covers only L1', text)
+        self.assertIn('other selected sites', text)
+
     def test_control_only_pdf_keeps_redocking_section_without_inventing_new_compounds(self):
         try:
             import reportlab.platypus
@@ -44,7 +118,12 @@ class ReportSynchronizationTests(unittest.TestCase):
                 'control_status': 'approved', 'unknown_docking_allowed': True,
                 'pocket_detection': {'engine': 'none'},
                 'docking_regions': [{'site_source': 'input_bound_ligand', 'geometry': {}}],
-                'parameters': {'seeds': [1, 2, 3, 4, 5]}}))
+                'parameters': {'seeds': [1, 2, 3, 4, 5]},
+                'pdb_pocket_evidence': {'status': 'partial', 'ligand_site_groups': [
+                    {'site_identity': {'canonical_label': 'L1'}, 'members': [
+                        {'entry': '1ABC', 'ligand': 'INH', 'evidence_class': 'exact_sequence_match'},
+                    ]},
+                ]}}))
             story = []
             with patch.object(sys, 'argv', ['pdf-report', str(root), '--control', str(control)]), \
                  patch.object(REPORT.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, '', '')), \
@@ -54,6 +133,9 @@ class ReportSynchronizationTests(unittest.TestCase):
                 REPORT.main()
             text = '\n'.join(item.getPlainText() for item in story if hasattr(item, 'getPlainText'))
             self.assertIn('Experimental control redocking results', text)
+            self.assertIn('Related-structure ligand evidence', text)
+            self.assertIn('Matching PDB structures', text)
+            self.assertTrue(any(str(getattr(item, '_cellvalues', '')).count('1ABC') for item in story))
             self.assertNotIn('No docking or interaction analysis was performed', text)
             self.assertNotIn('Ligand docking results', text)
             self.assertTrue(methods.call_args.args[2])
@@ -191,6 +273,28 @@ class ReportSynchronizationTests(unittest.TestCase):
                             if row['role'] == 'Pocket prediction')
             self.assertEqual(detector['software'], 'fpocket')
             self.assertEqual(detector['version'], 'legacy-version')
+
+    def test_protocol_only_report_recovers_related_control_interaction_versions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            protocol_root = root / 'protocol'
+            control_root = root / 'control'
+            interactions = control_root / 'reference' / 'interactions'
+            interactions.mkdir(parents=True)
+            (interactions / 'complex.pdb').write_text('AUTHOR    GENERATED BY OPEN BABEL 3.1.0\n')
+            (interactions / 'report.xml').write_text('<report><plipversion>2.3.1</plipversion></report>')
+            protocol = {'pocket_detection': {'engine': 'p2rank'}, 'software': {'p2rank': '2.5.1'}}
+            provenance = REPORT.reproducibility_record(protocol, protocol_root, control_root)
+            versions = {row['software']: row['version'] for row in provenance['software']}
+            self.assertEqual(versions['Open Babel'], '3.1.0')
+            self.assertEqual(versions['PLIP'], '2.3.1')
+
+            analysis = protocol_root / 'compounds' / 'test' / 'pose_analysis'
+            analysis.mkdir(parents=True)
+            (analysis / 'cluster_summary.csv').write_text('cluster_id\n1\n')
+            screened = REPORT.reproducibility_record(protocol, protocol_root, control_root)
+            versions = {row['software']: row['version'] for row in screened['software']}
+            self.assertNotEqual(versions['Open Babel'], '3.1.0')
 
     def test_reused_detector_version_comes_from_locked_protocol_not_screening_runtime(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -357,6 +461,100 @@ if __name__=='__main__':unittest.main()
 FIGURES = load('synchronized_figures', 'libexec/docking-universal-report-figures.py')
 
 class PocketFigureReceptorTests(unittest.TestCase):
+    def test_control_uses_pocket_diagnostics_next_to_its_locked_box(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            study = root / 'control'
+            report = study / 'report'
+            report.mkdir(parents=True)
+            cavity = root / 'preparation' / 'cavity'
+            cavity.mkdir(parents=True)
+            diagnostics = cavity / 'pocket_selection_diagnostics.tsv'
+            diagnostics.write_text('pocket_engine\np2rank\n')
+            box = cavity / 'input_ligand.conf'
+            box.touch()
+            (report / 'study_summary.json').write_text(json.dumps({
+                'workflow': 'control',
+                'selected_docking_regions': [{'box': str(box), 'box_label': 'B1'}],
+            }))
+            self.assertEqual(FIGURES.cavity_artifacts(study)[0], diagnostics)
+
+    def test_full_report_redocking_box_appears_only_for_different_search_regions(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            control = root / 'control'
+            control.mkdir()
+            screen_protocol = root / 'screen.json'
+            control_protocol = control / 'protocol.json'
+            locked = {'receptor_pdb_sha256': 'same-receptor'}
+            b1, p2 = {'box_sha256': 'control-box'}, {'box_sha256': 'second-box'}
+            control_protocol.write_text(json.dumps({'locked_inputs': locked, 'docking_regions': [b1]}))
+            summary = {'approved_protocol': str(screen_protocol)}
+            with patch.object(FIGURES, 'render_locked_screening_regions', return_value=True) as render:
+                screen_protocol.write_text(json.dumps({'locked_inputs': locked, 'docking_regions': [b1]}))
+                self.assertEqual(FIGURES.render_distinct_control_regions(summary, control, root, 'pymol'), [])
+                render.assert_not_called()
+                screen_protocol.write_text(json.dumps({'locked_inputs': locked, 'docking_regions': [b1, p2]}))
+                expected = root / 'control_tested_docking_regions.png'
+                self.assertEqual(FIGURES.render_distinct_control_regions(summary, control, root, 'pymol'), [str(expected)])
+                render.assert_called_once_with({'approved_protocol': str(control_protocol)}, expected, 'pymol',
+                                               skip_retained=False)
+
+    def test_screening_region_renders_from_verified_box_without_predictor(self):
+        import hashlib
+        import json
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            receptor = root / 'receptor.pdb'
+            receptor.write_text('END\n')
+            config = root / 'box.conf'
+            config.write_text('center_x=11\ncenter_y=2\ncenter_z=3\nsize_x=12\nsize_y=13\nsize_z=14\n')
+            protocol = root / 'protocol.json'
+            protocol.write_text(json.dumps({
+                'locked_inputs': {'receptor_pdb': receptor.name,
+                                  'receptor_pdb_sha256': hashlib.sha256(receptor.read_bytes()).hexdigest()},
+                'docking_regions': [{'box': config.name,
+                                     'box_sha256': hashlib.sha256(config.read_bytes()).hexdigest(),
+                                     'box_label': 'B1'}],
+                'pocket_detection': {'engine': 'none'},
+            }))
+            summary = {'approved_protocol': str(protocol)}
+            output = root / 'approved.png'
+            with mock.patch.object(FIGURES, 'render_ligand_only_selected_boxes', return_value=True) as render:
+                self.assertTrue(FIGURES.render_locked_screening_regions(summary, output, 'pymol'))
+                actual_receptor, regions, _, _ = render.call_args.args
+                self.assertEqual(actual_receptor, receptor)
+                self.assertEqual(regions[0]['geometry']['center_x'], 11)
+                self.assertEqual(regions[0]['geometry']['size_z'], 14)
+                config.write_text('center_x=99\n')
+                self.assertFalse(FIGURES.render_locked_screening_regions(summary, output, 'pymol'))
+                render.assert_called_once()
+
+    def test_reexport_rebuilds_pocket_layout_from_verified_panels(self):
+        from PIL import Image
+        from docking_universal.report_figure_layout import recompose_pocket_overview
+        from docking_universal.report_figure_style import POCKET_OVERVIEW_STYLE, read_figure_style
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            plot, structure, combined, refreshed = (root / name for name in (
+                'plot.png', 'structure.png', 'combined.png', 'refreshed.png'))
+            Image.new('RGB', (80, 60), 'red').save(plot)
+            Image.new('RGB', (80, 60), 'blue').save(structure)
+            FIGURES.combine_evidence_panels(plot, structure, combined, [], [1, 2], ligand_rings=True)
+            metadata = combined.with_suffix('.metadata.json')
+            combined.unlink()
+            self.assertTrue(recompose_pocket_overview(plot, structure, metadata, refreshed))
+            self.assertEqual(read_figure_style(refreshed, POCKET_OVERVIEW_STYLE)['visible_pockets'], [1, 2])
+            receipt = metadata.read_text()
+            metadata.write_text(receipt.replace(POCKET_OVERVIEW_STYLE, 'ligand_evidence_v3'))
+            self.assertFalse(recompose_pocket_overview(plot, structure, metadata, refreshed))
+            metadata.write_text(receipt)
+            Image.new('RGB', (80, 60), 'green').save(structure)
+            self.assertFalse(recompose_pocket_overview(plot, structure, metadata, refreshed))
+
     def test_pocket_panel_layout_uses_cropped_artwork_aspect_ratios(self):
         from PIL import Image, ImageDraw
         with tempfile.TemporaryDirectory() as directory:

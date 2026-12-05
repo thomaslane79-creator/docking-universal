@@ -5,6 +5,8 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
+from itertools import product
+from string import ascii_uppercase, digits
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -22,6 +24,7 @@ class NormalizedStructureInput:
     derived_for_legacy_engine: bool
     metadata_path: Path
     assemblies: tuple[dict[str, Any], ...] = ()
+    legacy_ligand_alias: str | None = None
 
     def record(self) -> dict[str, Any]:
         value = asdict(self)
@@ -32,7 +35,10 @@ class NormalizedStructureInput:
         return value
 
 
-def normalize_structure_input(path: Path | str, destination: Path | str) -> NormalizedStructureInput:
+def normalize_structure_input(
+    path: Path | str, destination: Path | str, *, receptor_projection: bool = False,
+    bound_reference: tuple[str, str, str] | None = None,
+) -> NormalizedStructureInput:
     """Validate a PDB/mmCIF input and create a PDB only when an engine needs it."""
     source = Path(path).expanduser().resolve()
     if not source.is_file() or source.suffix.lower() not in SUPPORTED_STRUCTURE_SUFFIXES:
@@ -42,6 +48,8 @@ def normalize_structure_input(path: Path | str, destination: Path | str) -> Norm
     digest = _sha256(source)
     source_format = "mmcif" if source.suffix.lower() in {".cif", ".mmcif"} else "pdb"
     assemblies: tuple[dict[str, Any], ...] = ()
+    withheld_components = []
+    alias = None
     if source_format == "mmcif":
         try:
             import gemmi
@@ -62,12 +70,59 @@ def normalize_structure_input(path: Path | str, destination: Path | str) -> Norm
         source = retained
         if len(structure) != 1:
             raise ValueError("Select one coordinate model before preparing this mmCIF structure")
+        linked = {
+            (partner.chain_name, partner.res_id.name, str(partner.res_id.seqid))
+            for connection in structure.connections
+            for partner in (connection.partner1, connection.partner2)
+        }
+        if bound_reference and len(bound_reference[0]) > 3:
+            name, chain_id, residue_id = bound_reference
+            matches = [
+                (chain, residue) for chain in structure[0] for residue in chain
+                if (residue.name, chain.name or "_", str(residue.seqid)) == bound_reference
+            ]
+            if len(matches) != 1:
+                raise ValueError("The long component ID must identify one exact mmCIF reference ligand")
+            chain, residue = matches[0]
+            if (residue.het_flag != "H" or residue.entity_type == gemmi.EntityType.Polymer
+                    or (chain.name, name, residue_id) in linked):
+                raise ValueError("Only an unlinked non-polymer reference can use a temporary PDB alias")
+            used = {r.name for c in structure[0] for r in c}
+            suffixes = product(ascii_uppercase + digits, repeat=2)
+            alias = next(("Z" + "".join(suffix) for suffix in suffixes
+                          if "Z" + "".join(suffix) not in used), None)
+            if alias is None:
+                raise ValueError("No unused temporary PDB reference ligand ID is available")
+            residue.name = alias
+            # Keep distinct projections of the same deposited file separate.
+            reference_key = hashlib.sha256(json.dumps(bound_reference).encode()).hexdigest()
+            directory = directory / ("reference-" + reference_key)
+            directory.mkdir(exist_ok=True)
         for chain in structure[0]:
+            withheld_indices = []
             if len(chain.name) > 1:
                 raise ValueError("This structure requires an explicit chain mapping for legacy PDB tools")
-            for residue in chain:
-                if len(residue.name) > 3 or not -999 <= residue.seqid.num <= 9999:
-                    raise ValueError("Residue identity cannot be represented losslessly by the legacy PDB tools")
+            for index, residue in enumerate(chain):
+                if len(residue.name) > 3:
+                    reason = f"component ID {residue.name!r} exceeds the three-character PDB limit"
+                elif not -999 <= residue.seqid.num <= 9999:
+                    reason = f"residue number {residue.seqid.num} exceeds the PDB range (-999 to 9999)"
+                else:
+                    continue
+                identity = (chain.name, residue.name, str(residue.seqid))
+                if (receptor_projection and residue.entity_type == gemmi.EntityType.NonPolymer
+                        and residue.het_flag == 'H' and len(residue) > 1 and identity not in linked):
+                    withheld_indices.append(index)
+                    withheld_components.append(dict(chain=chain.name, component_id=residue.name,
+                                                    residue_id=str(residue.seqid), atom_count=len(residue)))
+                    continue
+                raise ValueError(
+                    f"Cannot convert {source.name} to PDB without changing residue identity. "
+                    f"Chain {chain.name or '(blank)'}, residue {residue.name} {residue.seqid}: {reason}. "
+                    "The original mmCIF was retained."
+                )
+            for index in reversed(withheld_indices):
+                del chain[index]
         if sum(1 for chain in structure[0] for residue in chain for atom in residue) > 99999:
             raise ValueError("This structure exceeds the legacy engine atom limit")
         engine_pdb = directory / f"{source.stem}.pdb"
@@ -92,6 +147,11 @@ def normalize_structure_input(path: Path | str, destination: Path | str) -> Norm
         "engine_pdb_path": str(engine_pdb),
         "derived_for_legacy_engine": derived,
         "assemblies": list(assemblies),
+        "components_withheld_from_pdb": withheld_components,
+        "legacy_reference_alias": (
+            {"deposited_identity": list(bound_reference), "pdb_component_id": alias}
+            if alias else None
+        ),
         "deposited_metadata": _deposited_metadata(source) if source_format == "mmcif" else {},
         "interpretation_limit": (
             "Assembly annotations and ligand placement are deposited evidence; they do not "
@@ -100,7 +160,7 @@ def normalize_structure_input(path: Path | str, destination: Path | str) -> Norm
     }
     metadata_path.write_text(json.dumps(record, indent=2) + "\n")
     return NormalizedStructureInput(
-        source, engine_pdb, source_format, digest, derived, metadata_path, assemblies
+        source, engine_pdb, source_format, digest, derived, metadata_path, assemblies, alias
     )
 
 

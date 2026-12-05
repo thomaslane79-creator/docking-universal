@@ -56,7 +56,7 @@ const { pathToFileURL } = require('node:url');
   });
   fs.writeFileSync(`${outputFile}.collision-audit.json`, JSON.stringify(collisionAudit, null, 2) + '\n');
   const crop = await page.evaluate(() => {
-    const drawable = [...document.querySelectorAll('#draw-area path,#draw-area line,#draw-area polyline,#draw-area polygon,#draw-area circle,#draw-area text')]
+    const drawable = [...document.querySelectorAll('#draw-area path,#draw-area line,#draw-area polyline,#draw-area polygon,#draw-area circle,#draw-area rect.pose-residue-label,#draw-area text')]
       .filter(node => {
         const style = getComputedStyle(node);
         if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity) === 0) return false;
@@ -68,9 +68,9 @@ const { pathToFileURL } = require('node:url');
         return visiblePaint && box.width > 0 && box.height > 0;
       });
     const boxes = drawable.map(node => node.getBoundingClientRect());
+    const contentBottom = Math.max(...boxes.map(box => box.bottom));
     const legendNode = document.getElementById('legend');
     if (legendNode && boxes.length) {
-      const contentBottom = Math.max(...boxes.map(box => box.bottom));
       legendNode.style.bottom = 'auto';
       legendNode.style.top = `${Math.ceil(contentBottom + 12)}px`;
     }
@@ -82,7 +82,9 @@ const { pathToFileURL } = require('node:url');
     const top = Math.max(0, Math.floor(Math.min(...boxes.map(box => box.top)) - pad));
     const right = Math.min(viewport.width, Math.ceil(Math.max(...boxes.map(box => box.right)) + pad));
     const bottom = Math.min(viewport.height, Math.ceil(Math.max(...boxes.map(box => box.bottom)) + pad));
-    return {x:left,y:top,width:right-left,height:bottom-top,topWhitespace:top,bottomWhitespace:viewport.height-bottom};
+    return {x:left,y:top,width:right-left,height:bottom-top,
+            diagramOnlyHeight: legend ? Math.ceil(contentBottom + pad) - top : bottom-top,
+            topWhitespace:top,bottomWhitespace:viewport.height-bottom};
   });
   fs.writeFileSync(`${outputFile}.crop-audit.json`, JSON.stringify(crop, null, 2) + '\n');
   await page.screenshot({path: outputFile, clip:{x:crop.x,y:crop.y,width:crop.width,height:crop.height}});

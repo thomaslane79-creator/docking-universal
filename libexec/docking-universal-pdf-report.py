@@ -4,31 +4,38 @@ import argparse, csv, hashlib, json, re, subprocess, sys
 from importlib import metadata
 from pathlib import Path
 from html import escape
+from contextlib import ExitStack
+from tempfile import TemporaryDirectory
 
-from docking_universal_bundle import build_receptor_modification_warning
-from docking_universal.pose_visuals import approved_interaction_diagram
+from docking_universal_bundle import (CONTROL_VALIDATED, LIGAND_GUIDED_EXPLORATORY,
+                                      SITE_GUIDED_EXPLORATORY,
+                                      build_receptor_modification_warning, protocol_type)
+from docking_universal.pose_visuals import RANK_COLOR_HEX, approved_interaction_diagram
 from docking_universal.reporting import (engine_display_name, scoring_function_label,
     engine_parameter_rows, protocol_summary_rows, compound_overview_rows)
-from docking_universal.pocket_metadata import region_prediction, region_pocket_number, POCKET_COLORS
+from docking_universal.pocket_metadata import (
+    ligand_only_display_label, region_display_label, region_display_labels, region_prediction,
+    region_pocket_number, POCKET_COLORS,
+)
+from docking_universal.report_figure_style import (
+    CONTROL_CLUSTER_STYLE, POCKET_OVERVIEW_STYLE, SCREENING_CLUSTER_STYLE,
+    checked_cluster_figure, read_figure_style,
+)
 
-def region_display_label(region):
-    """Display a merged ligand/pocket site by its best-ranked pocket name."""
-    labels = []
-    for member in (region.get('site_group') or {}).get('members') or []:
-        label = str(member.get('label') or member.get('id') or '')
-        match = re.fullmatch(r'P(\d+)', label, re.I)
-        if match and member.get('pocket_prediction'):
-            labels.append((int(match.group(1)), label.upper()))
-    return min(labels)[1] if labels else str(region.get('box_label') or region.get('site_number') or 'unlabeled')
-
+from docking_universal.report_figure_layout import (
+    combine_paired_interaction, paired_contact_figure_note, paired_plip_contact_kinds,
+    keep_report_headings, recompose_pocket_overview, retained_control_pair,
+)
 
 def selected_box_legend(protocol):
     """Describe colors only when retained metadata establishes their meaning."""
     regions = protocol.get('docking_regions') or []
     no_detector = (protocol.get('pocket_detection') or {}).get('engine') == 'none'
     names = ('red', 'blue', 'gold', 'purple', 'cyan')
+    labels = region_display_labels(regions)
     entries = []
     for index, region in enumerate(regions, 1):
+        label = labels.get(str(region.get('box_label')), region_display_label(region))
         number = region_pocket_number(region)
         if number is not None:
             color_index = (number - 1) % len(POCKET_COLORS)
@@ -36,12 +43,8 @@ def selected_box_legend(protocol):
             color_index = (index - 1) % len(POCKET_COLORS)
         else:
             # Older mixed-site figures used orange for a ligand-only box.
-            entries.append(('orange', '#f28e2b', region_display_label(region)))
+            entries.append(('orange', '#f28e2b', label))
             continue
-        label = region_display_label(region)
-        recorded = str(region.get('box_label') or '')
-        if recorded and recorded != label:
-            label += f' (recorded as {recorded})'
         entries.append((names[color_index] if color_index < len(names) else f'pocket {number or index} color', POCKET_COLORS[color_index], label))
     return entries
 
@@ -59,23 +62,28 @@ def read_json(path, default=None):
         return default or {}
 
 
-def verified_related_control_diagrams(study):
-    """Use refreshed diagrams only when every retained image verifies."""
-    from docking_universal.poseedit_renderer import LAYOUT_REVISION
-    manifest = read_json(Path(study) / 'report' / 'related_control_diagrams.json')
-    if (manifest.get('schema') != 'docking-universal-related-control-diagrams-v3'
-            or manifest.get('layout_revision') != LAYOUT_REVISION):
-        return []
-    records = manifest.get('outputs') or []
-    if len(records) != 3:
-        return []
-    paths = []
-    for record in records:
-        path = Path(str(record.get('path') or ''))
-        if not approved_interaction_diagram(path) or sha256(path) != record.get('sha256'):
-            return []
-        paths.append(path)
-    return paths
+def report_version_label(software, version):
+    """Keep release dates out of visible version labels; retain raw provenance."""
+    value = str(version)
+    if software == "QuickVina-W":
+        value = re.sub(r"\s+\(\d{1,2} [A-Za-z]{3}, \d{4}\)", "", value)
+    return value
+
+
+def control_cluster_table_rows(clusters):
+    """List both independent minima for every retained control cluster."""
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.platypus import Paragraph
+
+    label_style = ParagraphStyle("ControlClusterCell", fontSize=8, leading=10)
+    rows = [["Cluster", "Lowest energy", "Lowest RMSD"]]
+    for row in clusters:
+        rank = int(row.get("energy_rank") or 0)
+        color = RANK_COLOR_HEX[rank - 1] if 1 <= rank <= 3 else "#4b5563"
+        label = Paragraph(f'<font color="{color}">Cluster {escape(str(row["cluster_id"]))}</font>', label_style)
+        rows.append([label, f"{float(row['best_energy_kcal_per_mol']):.2f} kcal/mol",
+                     f"{float(row['rmsd_angstrom']):.2f} Å"])
+    return rows
 
 
 def control_diagrams_share_cluster(clusters, measured):
@@ -94,9 +102,13 @@ def control_diagrams_share_cluster(clusters, measured):
 def report_target_identity(study, summary, protocol, protocol_path, receptor_source):
     """Prefer a portable snapshot; otherwise read only this target's input."""
     from docking_universal.services.protein_identity import read_protein_identity
+    retained_identity = {}
     for record in (protocol, summary):
-        if record.get("target_identity"):
-            return record["target_identity"]
+        identity = record.get("target_identity") or {}
+        if any(protein.get("name") for protein in identity.get("proteins") or []):
+            return identity
+        if identity.get("structure_title") and not retained_identity:
+            retained_identity = identity
     coordinate = protocol.get("coordinate_source") or {}
     evidence = coordinate.get("evidence") or {}
     candidates = []
@@ -109,8 +121,9 @@ def report_target_identity(study, summary, protocol, protocol_path, receptor_sou
         if path.is_file() and (not expected or sha256(path) == expected):
             candidates.append(path)
     if not candidates and not coordinate:
-        if summary.get("target_source"):
-            source_path = Path(summary["target_source"])
+        source_input = summary.get("target_source") or summary.get("experimental_complex")
+        if source_input:
+            source_path = Path(source_input)
             candidates.append(source_path if source_path.is_absolute() else study / source_path)
         if receptor_source:
             receptor = Path(receptor_source)
@@ -122,13 +135,53 @@ def report_target_identity(study, summary, protocol, protocol_path, receptor_sou
         # another protein or borrow identity from related-structure evidence.
     for path in candidates:
         identity = read_protein_identity(path, evidence=evidence)
-        if identity.get("proteins"):
+        if any(protein.get("name") for protein in identity.get("proteins") or []):
             return identity
-    return read_protein_identity(evidence=evidence)
+        if identity.get("structure_title") and not retained_identity:
+            retained_identity = identity
+    return retained_identity or read_protein_identity(evidence=evidence)
+
+def experimental_ligand_label(pair, protocol, protocol_path, control_ligand=None):
+    """Name the depicted ligand from its retained component metadata."""
+    diagram = Path(pair['diagram'])
+    diagram_metadata = read_json(Path(pair.get('diagram_manifest') or diagram.with_suffix('.manifest.json')))
+    ligand = diagram_metadata.get('ligand')
+    ligand_metadata = read_json(Path(ligand).with_suffix('.manifest.json')) if ligand else {}
+    code = str(ligand_metadata.get('ligand_id') or control_ligand or '').split(':', 1)[0].strip().upper()
+    if code == 'UNL' or not re.fullmatch(r'[A-Z0-9]{1,5}', code):
+        return ''
+    ccd = ligand_metadata.get('ccd') or {}
+    name = str(ccd.get('name') or '').strip() if str(ccd.get('id') or '').upper() == code else ''
+    coordinate = protocol.get('coordinate_source') or {}
+    source = coordinate.get('structure')
+    if not name and source:
+        source = Path(source)
+        if not source.is_absolute() and protocol_path:
+            source = protocol_path.parent / source
+        expected = coordinate.get('structure_sha256')
+        if source.suffix.lower() in {'.cif', '.mmcif'} and source.is_file() and expected:
+            try:
+                if sha256(source) == expected:
+                    import gemmi
+                    block = gemmi.cif.read_file(str(source)).sole_block()
+                    name = next((gemmi.cif.as_string(row[1]) for row in block.find('_chem_comp.', ['id', 'name'])
+                                 if gemmi.cif.as_string(row[0]).upper() == code), '')
+            except (ImportError, OSError, ValueError, RuntimeError):
+                pass
+    if len(name) > 4 and name.isalpha() and name.isupper():
+        name = name.capitalize()
+    return f'{name} ({code})' if name and name.upper() != code else code
+
 
 def control_landscape_description(panel, experimental_label):
     """Describe actual retained plot scope, including older cluster-only assets."""
     audit = read_json(Path(panel).with_suffix(".json")) if panel else {}
+    if str(audit.get("point_size", "")).startswith("30 + 160 * log16("):
+        count = audit["plotted_count"]
+        cutoff = audit.get("cluster_rmsd_angstrom")
+        method = f" at a {cutoff:g} Å clustering cutoff" if isinstance(cutoff, (int, float)) else ""
+        return (f"{count} control clusters{method}. Experimental {experimental_label} RMSD is calculated "
+                "in the receptor frame using symmetry-aware heavy-atom matching.")
     if audit.get("plot_scope") in {"all_retained_control_clusters_independent_minima",
                                    "top20_control_clusters_independent_minima",
                                    "top20_control_clusters_plus_global_lowest_rmsd_pose"}:
@@ -182,14 +235,17 @@ def sha256(path):
             digest.update(block)
     return digest.hexdigest()
 
+def control_ab_description(report, experimental_label):
+    description = control_landscape_description(report / "control_panel_A_cluster.png", experimental_label)
+    return ("(A) " + description + " (B) Lowest-energy pose from each highlighted cluster and the experimental ligand (magenta).")
+
+
 def control_overlay_description(panel):
     audit = read_json(Path(panel).with_suffix(".manifest.json")) if panel else {}
     if audit.get("poses"):
         if audit.get("selection", "").startswith("one lowest-energy representative"):
-            return ("Experimental ligand (magenta) and one lowest-energy representative for each of the "
-                    "three lowest-energy clusters (red, blue, gold), in the receptor frame. "
-                    "Receptor residues within 5 A of the displayed ligands are gray. The cluster table "
-                    "identifies the closest experimental pose within each cluster.")
+            return ("The experimental ligand and the lowest-energy pose from each highlighted cluster "
+                    "are shown with receptor residues within 5 Å.")
         return ("Experimental ligand (magenta), the three lowest-energy cluster representatives "
                 "(red, blue, gold), and the actual globally lowest-RMSD pose, superimposed "
                 "in the receptor frame. The closest pose keeps its cluster's top-three energy color, "
@@ -206,12 +262,6 @@ def package_version():
         except OSError:
             pass
     return "unknown"
-
-def docking_detail_section_break():
-    """Reserve a full detail panel without forcing a blank fresh page."""
-    from reportlab.lib.units import inch
-    from reportlab.platypus import CondPageBreak
-    return CondPageBreak(7.6 * inch)
 
 def read_key_value_tsv(path):
     data = {}
@@ -552,6 +602,27 @@ def site_control_statement(protocol):
     )
 
 
+def screening_protocol_scope(protocol, recorded_type, related_site_control, *, include_control_appendix):
+    """Describe the authority of the locked screening protocol."""
+    if related_site_control:
+        raw_label = str(related_site_control.get('tested_box_label') or 'its tested region')
+        labels = region_display_labels((protocol or {}).get('docking_regions') or [])
+        tested = escape(labels.get(raw_label, ligand_only_display_label(raw_label)))
+        return ('Docking used the selected exploratory protocol. The known-ligand control covers only '
+                + tested + '; other selected sites or changed settings are not validated by that control.')
+    kind = protocol_type(protocol or {}) or recorded_type
+    if kind == CONTROL_VALIDATED:
+        if include_control_appendix and protocol:
+            return 'Docking used the target-matched protocol established and approved by the control reported above.'
+        return 'Docking used the existing approved target-matched protocol shown above.'
+    if kind in {LIGAND_GUIDED_EXPLORATORY, SITE_GUIDED_EXPLORATORY}:
+        return ('Docking used the explicitly selected exploratory protocol identified above. '
+                'No target-specific bound-ligand pose-recovery control was supplied, so pose-recovery '
+                'performance for this target was not evaluated.')
+    return ('Docking used the configured protocol shown above. No target-specific bound-ligand control '
+            'was supplied, so pose-recovery performance for this target was not evaluated.')
+
+
 def protocol_conformational_evidence(protocol, protocol_path):
     """Load retained rotamer/accessibility evidence from source or bundle."""
     pocket_evidence = protocol.get("pdb_pocket_evidence") or {}
@@ -709,9 +780,92 @@ def unique_pdb_ligand_source_count(members):
     })
 
 
+PDB_EVIDENCE_AVAILABLE = {"completed", "available", "partial"}
+DIRECT_POCKET_MATCH_NOTE = (
+    "A direct match means the aligned ligand's contacts identify one predicted pocket "
+    "and all of its heavy atoms fit inside that pocket's docking box."
+)
+PROTEIN_MATCH_NOTE = (
+    "Protein match is assessed separately. Same protein identifier means the structures share a protein accession. "
+    "Exact sequence match requires at least 99.9% sequence identity and 95% query coverage. "
+    "A close structural homolog passes the similarity and alignment filters, has no shared accession, "
+    "and falls short of the exact-sequence requirements."
+)
+
+
+def retained_pdb_evidence(summary, protocol, study, protocol_path):
+    """Resolve the evidence attached to this run or to its approved protocol."""
+    run = summary.get("pdb_pocket_evidence") or {}
+    inherited = protocol.get("pdb_pocket_evidence") or {}
+    if ((run.get("status") not in PDB_EVIDENCE_AVAILABLE
+         or not (run.get("record") or run.get("ligand_site_groups")))
+            and inherited.get("status") in PDB_EVIDENCE_AVAILABLE):
+        run = inherited
+    record = run.get("record")
+    if not record:
+        return run
+    path = Path(record).expanduser()
+    bases = [protocol_path.parent, study] if protocol_path else [study]
+    for base in bases:
+        candidate = base / path
+        try:
+            content = candidate.read_bytes()
+            digest = run.get("record_sha256")
+            if digest and hashlib.sha256(content).hexdigest() != digest:
+                continue
+            retained = json.loads(content)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(retained, dict) or retained.get("schema_name") != "docking-universal-pocket-evidence":
+            continue
+        return {**retained, **run,
+                "status": "partial" if retained.get("status") == "partial" else run.get("status"),
+                "evidence": retained.get("evidence") or run.get("evidence") or [],
+                "ligand_site_groups": run.get("ligand_site_groups") or retained.get("ligand_site_groups") or []}
+    return run
+
+
+def pdb_structure_inventory(evidence):
+    """List every retained PDB/ligand match and its documented site assignments."""
+    from docking_universal.services.molecule_inspection import split_component_observations
+
+    observations = {}
+    categories = {
+        "same_protein": "Same protein identifier",
+        "exact_sequence_match": "Exact sequence match",
+        "close_structural_homolog": "Close structural homolog",
+        "identity_uncertain": "Uncertain match",
+    }
+
+    def add(member, site=None):
+        entry = str(member.get('entry') or '').upper()
+        ligand = str(member.get('ligand') or '').upper()
+        if not entry or not ligand or member.get('source') == 'input_structure':
+            return
+        match = categories.get(member.get('evidence_class'), 'Match category not recorded')
+        grouped, direct = observations.setdefault((entry, ligand, match), (set(), set()))
+        if site:
+            grouped.add(site)
+        pocket = str(member.get('matched_cavity') or '')
+        if pocket.isdecimal():
+            direct.add(f'P{pocket}')
+
+    for index, group in enumerate(evidence.get('ligand_site_groups') or [], 1):
+        site = evidence_candidate_label(group, index)
+        for member in group.get('members') or []:
+            add(member, site)
+    ligands, _ = split_component_observations(evidence.get('evidence') or [])
+    for member in ligands:
+        add(member)
+    return [[entry, ligand, match,
+             ', '.join(f"{site} (direct)" if site in direct else site
+                       for site in sorted(grouped | direct)) or 'Unassigned']
+            for (entry, ligand, match), (grouped, direct) in sorted(observations.items())]
+
+
 def evidence_candidate_label(group, index):
     """Use the candidate identifier shared by the figure and evidence table."""
-    pocket = (group.get('fpocket_recovery') or {}).get('best_matching_pocket')
+    pocket = (group.get('pocket_recovery') or group.get('fpocket_recovery') or {}).get('best_matching_pocket')
     if pocket:
         return f'P{pocket}'
     return (group.get('site_identity') or {}).get('canonical_label') or f"L{group.get('site_number', index)}"
@@ -722,10 +876,98 @@ def evidence_by_candidate(site_groups):
     candidates = {}
     for index, group in enumerate(site_groups, 1):
         label = evidence_candidate_label(group, index)
-        pocket = (group.get('fpocket_recovery') or {}).get('best_matching_pocket')
+        pocket = (group.get('pocket_recovery') or group.get('fpocket_recovery') or {}).get('best_matching_pocket')
         candidate = candidates.setdefault(label, {'pocket': pocket, 'members': []})
         candidate['members'].extend(group.get('members') or [])
     return candidates
+
+
+def input_ligands_by_region(regions):
+    """Use the deposited identities recorded for the input-bound regions."""
+    deposited = {}
+    for region in regions:
+        if region.get('site_source') != 'input_bound_ligand':
+            continue
+        label = region_display_label(region)
+        for ligand in (region.get('site_group') or {}).get('ligands') or []:
+            name = (ligand.get('observation') or {}).get('ligand')
+            if name:
+                deposited.setdefault(label, set()).add(str(name))
+    return deposited
+
+
+def docking_box_sizing_note(region, detection):
+    """Explain the retained sizing rule for an approved region."""
+    if region.get('site_source') == 'input_bound_ligand':
+        return 'Centered on the deposited ligand heavy atoms. Each axis starts at 26 Å and expands if required to include the ligand and its margin.'
+
+    sizing = (detection.get('box_sizing') or {}).get(region_display_label(region)) or {}
+    if sizing.get('basis') != 'p2rank_surface_atoms':
+        return ''
+    note = 'Centered on the P2Rank prediction and sized to cover the recorded pocket-lining atoms.'
+    policy = detection.get('box_policy') or {}
+    geometry = region.get('geometry') or {}
+    try:
+        minimum = float(policy['minimum_size_angstrom'])
+        margin = float(policy['surface_atom_margin_angstrom'])
+        sizes = [float(geometry[f'size_{axis}']) for axis in 'xyz']
+    except (TypeError, ValueError, KeyError):
+        return note
+    axes = [axis for axis, size in zip('XYZ', sizes) if size > minimum + .001]
+    note += f' The minimum is {minimum:g} Å per axis, with a target margin of {margin:g} Å on each side of the lining atoms.'
+    if axes:
+        label = ', '.join(axes)
+        note += f' Only the {label} axis exceeds the minimum.' if len(axes) == 1 else f' The {label} axes exceed the minimum.'
+    return note
+
+
+def pocket_evidence_table_data(evidence, regions):
+    """Summarize deposited input ligands and related PDB entries by region."""
+    from itertools import chain
+
+    from docking_universal.services.molecule_inspection import split_component_observations
+
+    def entry(member):
+        if member.get('source') == 'input_structure':
+            return ''
+        return str(member.get('entry') or '').upper()
+
+    direct, sources = {}, {}
+    deposited = input_ligands_by_region(regions)
+
+    def record_source(label, member):
+        pdb_id = entry(member)
+        if pdb_id:
+            ligands = sources.setdefault(label, {}).setdefault(pdb_id, set())
+            if member.get('ligand'):
+                ligands.add(str(member['ligand']).upper())
+
+    candidates = evidence_by_candidate(evidence.get('ligand_site_groups') or [])
+    for label, candidate in candidates.items():
+        for member in candidate['members']:
+            record_source(label, member)
+    observations, _ = split_component_observations(evidence.get('evidence') or [])
+    grouped_observations = (member for candidate in candidates.values() for member in candidate['members'])
+    for member in chain(observations, grouped_observations):
+        pocket = str(member.get('matched_cavity') or '')
+        if pocket.isdecimal() and entry(member):
+            label = f'P{pocket}'
+            direct.setdefault(label, set()).add(entry(member))
+            record_source(label, member)
+
+    single_sources = {}
+    for label, entries in sources.items():
+        if len(entries) == 1:
+            pdb_id, ligands = next(iter(entries.items()))
+            single_sources[label] = f"{pdb_id} / {', '.join(sorted(ligands))}" if ligands else pdb_id
+
+    labels = sources.keys() | deposited.keys()
+    return [{
+        'label': label, 'deposited': sorted(deposited.get(label, ())),
+        'direct': len(direct.get(label, ())), 'entry_count': len(sources.get(label, ())),
+        'single_source': single_sources.get(label),
+    } for label in sorted(labels, key=lambda label: (not label.startswith('P'),
+                                                     int(label[1:]) if label[1:].isdecimal() else 0, label))]
 
 
 def multi_site_source_pairs(site_groups):
@@ -744,9 +986,9 @@ def format_pdb_ligand_evidence(members, disambiguate_pairs=()):
     """Group PDB/ligand sources by their explicit target-match category."""
     disambiguate_pairs = set(disambiguate_pairs)
     match_labels = {
-        "same_protein": "Exact matches (same protein identifier)",
-        "exact_sequence_match": "Exact matches (100% sequence identity)",
-        "close_structural_homolog": "Partial matches (close structural homolog)",
+        "same_protein": "Same protein identifier",
+        "exact_sequence_match": "Exact sequence matches",
+        "close_structural_homolog": "Close structural homologs",
         "identity_uncertain": "Uncertain matches",
     }
     grouped = {}
@@ -1267,7 +1509,11 @@ def reproducibility_record(protocol, study, control):
     recorded = protocol.get("software", {}) if protocol else {}
     summary = read_json(study / "report" / "study_summary.json")
     figure_manifest = read_json(study / "report" / "report_figure_manifest.json")
-    clustering = read_json(first(study, ["compounds/*/pose_analysis/clustering_manifest.json", "**/clustering_manifest.json"]))
+    cluster_manifest = first(study, ["compounds/*/pose_analysis/clustering_manifest.json",
+                                     "compounds/*/site_*/pose_analysis/clustering_manifest.json"])
+    if cluster_manifest is None and control:
+        cluster_manifest = first(control, ["report/control_pose_analysis/clustering_manifest.json"])
+    clustering = read_json(cluster_manifest or first(study, ["**/clustering_manifest.json"]))
     docking_manifest = read_key_value_tsv(first(study, ["compounds/*/seed_*/docking/run_manifest.tsv", "**/docking/run_manifest.tsv"]))
     from docking_universal.reproducibility import retained_runtime_context
     execution_context = retained_runtime_context(docking_manifest, summary.get('scientific_software'), recorded)
@@ -1287,6 +1533,10 @@ def reproducibility_record(protocol, study, control):
         elif "PDBFixer" in retained_preparation_summary:
             receptor_preparation["pdbfixer_used"] = True
     run_versions = retained_scientific_versions(study, summary, docking_manifest)
+    if control and not has_retained_docking_results(study):
+        # A protocol-only report can summarize an independently retained control.
+        # Attribute its interactions to the tool versions in that control's output.
+        run_versions.update(retained_artifact_versions(control))
     report_runtime = {
         "docking_universal": package_version(),
         "python": sys.version.split()[0],
@@ -1414,7 +1664,7 @@ def reproducibility_record(protocol, study, control):
             "docking_scores_and_poses": docking_engine_name,
             "interaction_detection": "PLIP rule-based calls; retained PLIP XML is authoritative",
             "interaction_diagram": figure_manifest.get("interaction_diagram_renderer", "native SDF plus PLIP XML"),
-            "rmsd_and_clustering": clustering.get("method", "RDKit symmetry-aware heavy-atom CalcRMS without fitting; Butina clustering"),
+            "rmsd_and_clustering": clustering.get("method", "RDKit symmetry-aware heavy-atom CalcRMS without fitting; clustering method unrecorded"),
             "cluster_cutoff_angstrom": clustering.get("cluster_rmsd_angstrom"),
             "single_cluster_policy": "Use the lowest-energy member as the sole representative",
             "receptor_preparation": receptor_preparation["path"],
@@ -1503,7 +1753,9 @@ def retain_used_report_methods(provenance, cavity, has_docking):
             return bool(preparation.get("protonation_audit")) and (preparation.get("protonation") or {}).get("status") in {"compatible", "review_required"}
         if "CCTBX reduce2:" in citation:
             return bool(preparation.get("reduce2_audit")) and (preparation.get("reduce2") or {}).get("status") == "compatible"
-        if any(name in citation for name in ("PLIP:", "Butina D.", "Open Babel")):
+        if "Butina D." in citation:
+            return has_docking and "Butina" in provenance.get("methods", {}).get("rmsd_and_clustering", "")
+        if any(name in citation for name in ("PLIP:", "Open Babel")):
             return has_docking
         if "RDKit:" in citation:
             return has_docking or pocket_evidence_used
@@ -1568,11 +1820,14 @@ def reproducibility_summary(provenance, cavity, has_docking):
     if has_docking:
         cutoff = provenance["methods"]["cluster_cutoff_angstrom"]
         clustering_text = f"at a {cutoff} A cutoff" if cutoff is not None else "with an unrecorded cutoff"
+        method = provenance["methods"].get("rmsd_and_clustering", "")
+        clustering = ("assignment to the lowest-energy representatives" if "lowest-energy representatives" in method
+                      else "Butina clustering" if "Butina" in method else "clustering")
         sentences.append(
             f"{provenance['methods']['docking_scores_and_poses']} produced docking scores and poses. PLIP supplied rule-based "
             "protein-ligand interaction calls, with retained PLIP XML as the authoritative "
             "interaction record. RDKit supplied symmetry-aware heavy-atom RMSD calculations "
-            f"and Butina clustering {clustering_text}. PyMOL produced the molecular "
+            f"and {clustering} {clustering_text}. PyMOL produced the molecular "
             "panels, and ReportLab assembled this PDF."
         )
     else:
@@ -1621,98 +1876,6 @@ def report_image(path, width_points, height_points, *, quality="compressed"):
     return item
 
 
-def combine_paired_interaction(pair, output):
-    """Place one verified 3D scene and its matching 2D diagram together."""
-    from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
-    scene, diagram = Path(pair['scene']), Path(pair['diagram'])
-    if not scene.is_file() or not diagram.is_file():
-        return False
-    panels = []
-    for source in (scene, diagram):
-        with Image.open(source) as original:
-            picture = original.convert('RGB')
-        bounds = ImageChops.difference(picture, Image.new('RGB', picture.size, 'white')).getbbox()
-        if bounds:
-            picture = picture.crop((max(0, bounds[0]-20), max(0, bounds[1]-20),
-                                    min(picture.width, bounds[2]+20), min(picture.height, bounds[3]+20)))
-        panels.append(ImageOps.contain(picture, (1125, 810), Image.Resampling.LANCZOS))
-    panel_height = max(picture.height for picture in panels)
-    legend_y = 170 + panel_height + 43
-    height = legend_y + 48
-    canvas = Image.new('RGB', (2400, height), 'white')
-    draw = ImageDraw.Draw(canvas)
-    color = pair['color']
-    draw.rounded_rectangle((15, 15, 2385, height - 15), radius=38, outline=color, width=10)
-    font_path = Path('/System/Library/Fonts/Helvetica.ttc')
-    def font(size):
-        return ImageFont.truetype(str(font_path), size) if font_path.is_file() else ImageFont.load_default()
-    rank = int(pair['energy_rank'])
-    draw.rounded_rectangle((65, 42, 125, 102), radius=9, fill=color)
-    draw.text((95, 72), 'ABC'[rank-1], fill='white', font=font(42), anchor='mm')
-    heading = pair.get('heading') or f"Energy rank {rank}  ·  Cluster {pair['cluster_id']}  ·  {pair.get('score') or 'N/A'} kcal/mol"
-    draw.text((150, 42), heading, fill='#1c2b38', font=font(52))
-    draw.text((65, 120), '3D · pose and contacting residues', fill='#334a5a', font=font(38))
-    draw.text((1250, 120), '2D · PLIP interactions', fill='#334a5a', font=font(38))
-    for picture, left in zip(panels, (55, 1220)):
-        canvas.paste(picture, (left + (1125 - picture.width)//2, 170 + (panel_height - picture.height)//2))
-    draw.text((70, legend_y), '3D residue colors:', fill='#243744', font=font(32), anchor='lm')
-    draw.rectangle((375, legend_y - 15, 405, legend_y + 15), fill='#4d4dff')
-    draw.text((415, legend_y), 'PLIP contact', fill='#243744', font=font(32), anchor='lm')
-    draw.rectangle((710, legend_y - 15, 740, legend_y + 15), fill='#0080ff')
-    draw.text((750, legend_y), 'Other displayed binding-site residue', fill='#243744', font=font(32), anchor='lm')
-    output.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(output, dpi=(220, 220))
-    return True
-
-
-def combine_horizontal_diagrams(diagrams, output):
-    """Make the compact horizontal A/B/C interaction panel used in reports."""
-    from PIL import Image, ImageChops, ImageDraw, ImageFont
-
-    images = []
-    trim_padding = 24
-    for _, path in diagrams[:3]:
-        source = Image.open(path).convert("RGB")
-        difference = ImageChops.difference(source, Image.new("RGB", source.size, "white"))
-        content_bbox = difference.getbbox()
-        if content_bbox:
-            left, top, right, bottom = content_bbox
-            source = source.crop((
-                max(0, left - trim_padding),
-                max(0, top - trim_padding),
-                min(source.width, right + trim_padding),
-                min(source.height, bottom + trim_padding),
-            ))
-        images.append(source)
-    if not images:
-        return False
-    width = 2400
-    side_margin, gap = 35, 22
-    top_margin, bottom_margin, label_height = 10, 18, 46
-    slot_width = (width - 2 * side_margin - gap * (len(images) - 1)) // len(images)
-    font_path = Path("/System/Library/Fonts/Helvetica.ttc")
-    font = ImageFont.truetype(str(font_path), 42) if font_path.is_file() else ImageFont.load_default()
-    resized = []
-    for source in images:
-        ratio = min(1.0, slot_width / source.width)
-        resized.append(source.resize(
-            (max(1, int(source.width * ratio)), max(1, int(source.height * ratio))),
-            Image.Resampling.LANCZOS,
-        ))
-    panel_height = max(source.height for source in resized)
-    height = top_margin + label_height + panel_height + bottom_margin
-    canvas = Image.new("RGB", (width, height), "white")
-    draw = ImageDraw.Draw(canvas)
-    for index, source in enumerate(resized):
-        x = side_margin + index * (slot_width + gap) + (slot_width - source.width) // 2
-        y = top_margin + label_height + (panel_height - source.height) // 2
-        canvas.paste(source, (x, y))
-        draw.text((x + 4, top_margin), "ABC"[index], fill="black", font=font)
-    output.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(output, dpi=(220, 220))
-    return True
-
-
 def has_retained_docking_results(study):
     """Return true only when a study retains a non-empty pose-cluster result."""
     return any(
@@ -1748,6 +1911,11 @@ def discover_exploratory_protocol(study):
     return None
 
 def main():
+    with ExitStack() as resources:
+        return build_report(resources)
+
+
+def build_report(resources):
     """Assemble the scenario-specific scientific PDF from retained artifacts."""
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("study", type=Path)
@@ -1756,8 +1924,8 @@ def main():
     ap.add_argument("--report-assets-output", type=Path, help=argparse.SUPPRESS)
     ap.add_argument("--pdf-quality", choices=("compressed", "high-resolution"), default="compressed",
                     help="Limit embedded figures to 300 DPI or keep their original pixels")
-    ap.add_argument('--reuse-figures', action='store_true', help='reuse retained figures when regenerating text-only report metadata')
-    ap.add_argument("--include-control-appendix", action="store_true", help="include detailed control interactions and protocol provenance")
+    ap.add_argument('--reuse-figures', action='store_true', help='reuse current figures and update older layouts from retained inputs')
+    ap.add_argument("--include-control-appendix", action="store_true", help="include the full experimental control analysis and protocol provenance")
     args = ap.parse_args()
 
     args.study = args.study.expanduser().resolve()
@@ -1768,6 +1936,8 @@ def main():
         args.control = discover_control(args.study)
 
     summary = read_json(args.study / "report" / "study_summary.json")
+    if summary.get("workflow") == "control":
+        args.include_control_appendix = True
     workflow_is_exploratory = summary.get("workflow") == "exploratory"
     review_only = summary.get("report_purpose") == "pocket-review"
     summary_protocol_type = str(summary.get("protocol_type", "")).strip().lower()
@@ -1790,7 +1960,26 @@ def main():
     figure_command = [sys.executable, str(figure_script), str(args.study)]
     if args.control:
         figure_command += ["--control", str(args.control)]
-    if not args.reuse_figures:
+    if args.include_control_appendix:
+        figure_command.append('--include-control-pairs')
+    cluster_figure_root = args.study / 'report'
+    if args.reuse_figures:
+        cluster_figure_root = Path(resources.enter_context(TemporaryDirectory(prefix='du-report-figures-')))
+        if ((args.study / "compounds").is_dir() or args.control or summary.get("related_site_control")
+                or (args.study / "report" / "cavity_panels_AB.png").is_file()):
+            refresh_command = [sys.executable, str(figure_script), str(args.study),
+                               '--refresh-docking-figures', str(cluster_figure_root)]
+            if args.control:
+                refresh_command.extend(('--control', str(args.control)))
+            if args.include_control_appendix:
+                refresh_command.append('--include-control-pairs')
+            result = subprocess.run(
+                refresh_command, capture_output=True, text=True,
+            )
+            if result.returncode:
+                detail = result.stderr.strip() or result.stdout.strip() or f"exit status {result.returncode}"
+                raise SystemExit(f"Docking figure refresh failed: {detail}")
+    else:
         figure_result = subprocess.run(figure_command, capture_output=True, text=True)
         if figure_result.returncode != 0:
             detail = figure_result.stderr.strip() or figure_result.stdout.strip() or f"exit status {figure_result.returncode}"
@@ -1805,11 +1994,6 @@ def main():
     from reportlab.lib.units import inch
     from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, PageBreak, KeepTogether
 
-    # A standalone control report is the run that established the protocol and
-    # therefore carries the full control evidence automatically.  The same
-    # conditional detail break used by combined reports prevents blank pages.
-    if summary.get("workflow") == "control":
-        args.include_control_appendix = True
     compounds = summary.get("compounds", [])
     styles = getSampleStyleSheet()
     # One spacing system is shared by every report scenario.  Scenario logic
@@ -1831,6 +2015,7 @@ def main():
     styles["BodyText"].leading = 13
     styles["BodyText"].spaceBefore = 0
     styles["BodyText"].spaceAfter = 0
+    styles.add(ParagraphStyle(name="SectionLeadDU", parent=styles["BodyText"], keepWithNext=True))
     styles.add(ParagraphStyle(name="SmallDU", parent=styles["BodyText"], fontSize=8, leading=10, spaceBefore=0, spaceAfter=0))
     # References remain legible but compact enough to avoid a nearly blank
     # spill page in evidence-rich protocol reports.
@@ -1839,19 +2024,20 @@ def main():
     styles.add(ParagraphStyle(name="ReferenceDU", parent=styles["BodyText"], fontSize=6.8, leading=7.1, spaceBefore=0, spaceAfter=0))
     styles.add(ParagraphStyle(name="FigureHeadingDU", parent=styles["BodyText"],
                               fontName="Helvetica-Bold", fontSize=9, leading=12,
-                              textColor=colors.HexColor("#17212b"), spaceAfter=4))
-    styles.add(ParagraphStyle(name="CaptionDU", parent=styles["Heading2"], alignment=TA_CENTER, fontSize=11, leading=14, spaceBefore=8, spaceAfter=5))
+                              textColor=colors.HexColor("#17212b"), spaceAfter=4, keepWithNext=True))
+    styles.add(ParagraphStyle(name="CaptionDU", parent=styles["Heading2"], alignment=TA_CENTER, fontSize=11, leading=14, spaceBefore=8, spaceAfter=5, keepWithNext=False))
 
-    def image(path, width=7.0, height=4.5):
-        return report_image(path, width * inch, height * inch, quality=args.pdf_quality)
-    def table(rows, widths, compact=False):
+    def image(path, *, single_structure=False):
+        width = 5.0 if single_structure else 7.0
+        return report_image(path, width * inch, 3.6 * inch, quality=args.pdf_quality)
+    def table(rows, widths, compact=False, *, split_rows=False):
         body = ParagraphStyle('TableBodyDU', fontName='Helvetica', fontSize=7 if compact else 8,
                               leading=8 if compact else 10)
         heading = ParagraphStyle('TableHeaderDU', parent=body, fontName='Helvetica-Bold')
         wrapped = [[Paragraph(escape(str(cell)).replace('\n','<br/>'), heading if index==0 else body)
                     if isinstance(cell,(str,int,float)) else cell for cell in row]
                    for index,row in enumerate(rows)]
-        item = Table(wrapped, colWidths=widths, repeatRows=1, hAlign="CENTER")
+        item = Table(wrapped, colWidths=widths, repeatRows=1, hAlign="CENTER", splitInRow=int(split_rows))
         item.setStyle(TableStyle([
             ("BACKGROUND",(0,0),(-1,0),colors.HexColor("#d9e2f3")),
             ("FONTNAME",(0,0),(-1,0),"Helvetica-Bold"),
@@ -1866,16 +2052,21 @@ def main():
     # A screen that reuses an exploratory protocol still begins with protocol
     # provenance, not a newly performed cavity-search section. Only a direct
     # raw exploratory workflow owns the cavity results in this study folder.
-    protocol_path = choose_protocol(args.control) if args.control and not workflow_is_exploratory else None
-    if not protocol_path and not workflow_is_exploratory:
-        recorded_protocol = Path(str(summary.get("approved_protocol", ""))).expanduser()
-        protocol_path = recorded_protocol.resolve() if recorded_protocol.is_file() else None
+    recorded_protocol = Path(str(summary.get("approved_protocol", ""))).expanduser()
+    protocol_path = recorded_protocol.resolve() if recorded_protocol.is_file() else None
+    if not protocol_path and args.control and not workflow_is_exploratory:
+        protocol_path = choose_protocol(args.control)
     if not protocol_path and workflow_is_exploratory:
         # Exploratory studies retain their approved protocol beside the report.
         # Load it here so source-format and deposited mmCIF evidence are not
         # silently omitted from the human-readable report.
         protocol_path = discover_exploratory_protocol(args.study)
     protocol = read_json(protocol_path)
+    recorded_regions = protocol.get('docking_regions') or summary.get('selected_docking_regions') or []
+    public_region_labels = region_display_labels(recorded_regions)
+
+    def display_region(label):
+        return public_region_labels.get(str(label), ligand_only_display_label(label))
 
     # Build a human-readable report heading from run metadata. Directory-style
     # study identifiers remain machine metadata and are not used as titles.
@@ -1956,12 +2147,60 @@ def main():
     # docking.  Require retained pose-cluster results before adding docking
     # sections to a preparation-only report.
     has_docking = has_retained_docking_results(args.study)
-    has_control_docking = bool(protocol) and has_retained_control_results(args.control)
+    related_record = (summary.get("related_site_control") or {}).get("record")
+    related_control = Path(related_record).parent / "control" / "control" if related_record else None
+    control_source = related_control if has_retained_control_results(related_control) else args.control
+    has_control_docking = bool(protocol) and has_retained_control_results(control_source)
     has_any_docking = has_docking or has_control_docking
+    full_study = has_docking and args.include_control_appendix
+    supporting_tables = []
+    control_summary = []
+    section_lead = styles["SectionLeadDU"] if full_study else styles["BodyText"]
+    show_control_landscape = not has_docking or args.include_control_appendix
+    pdb_evidence = retained_pdb_evidence(summary, protocol, args.study, protocol_path)
+    from docking_universal.services.molecule_inspection import split_ligand_site_groups
+    ligand_groups, _ = split_ligand_site_groups(pdb_evidence.get('ligand_site_groups') or [])
+    pdb_evidence = {**pdb_evidence, 'ligand_site_groups': ligand_groups}
+    pdb_inventory = (pdb_structure_inventory(pdb_evidence)
+                     if pdb_evidence.get("status") in PDB_EVIDENCE_AVAILABLE else [])
+
+    evidence_regions = recorded_regions + [
+        region for region in (summary.get("selectable_docking_boxes") or protocol.get("selectable_docking_boxes") or [])
+        if region.get("site_source") == "input_bound_ligand"
+    ]
+    input_id = str(identity.get("structure_id") or "").strip().upper()
+    input_id = input_id if re.fullmatch(r"[0-9][A-Z0-9]{3}|PDB_[A-Z0-9]{8}", input_id) else ""
+    input_inventory = [
+        [input_id or "—", ligand, "Current input", label]
+        for label, ligands in input_ligands_by_region(evidence_regions).items()
+        for ligand in sorted(ligands)
+    ]
+
+    def pdb_inventory_section():
+        if not (pdb_inventory or input_inventory):
+            return []
+        entry_count = len({row[0] for row in pdb_inventory})
+        scope = "The search was partial. " if pdb_evidence.get("status") == "partial" else ""
+        inventory_title = "Matching PDB structures" if pdb_inventory else "Deposited ligand evidence"
+        intro = []
+        if pdb_inventory:
+            intro = [Paragraph(f"{scope}{entry_count} related PDB entries have retained ligand matches. "
+                               f"{DIRECT_POCKET_MATCH_NOTE} {PROTEIN_MATCH_NOTE}",
+                               styles["SectionLeadDU"]), Spacer(1, 6)]
+        return [
+            Paragraph('<a name="matching-pdb-structures"/>' + inventory_title, styles["Heading2"]),
+            *intro,
+            table([["PDB entry", "Ligand", "Protein match or source", "Candidate region"]]
+                  + [row[:3] + [Paragraph(escape(row[3]), styles["SmallDU"])]
+                     for row in input_inventory + pdb_inventory],
+                  [1.05*inch, 1.1*inch, 2.65*inch, 1.9*inch], compact=True), Spacer(1, 8),
+        ]
+
     no_pocket_prediction = bool(cavity and cavity.get("pocket_engine") == "none")
     retained_control_statement = site_control_statement(protocol)
     report_title = (
         "Docking Universal - Preliminary Pocket-Review Report (Not a Protocol)" if review_only
+        else "Docking Universal - Full Study Report" if full_study
         else "Docking Universal - Docking Study Report" if no_pocket_prediction or retained_control_statement
         else "Docking Universal - Reusable Exploratory Protocol Report" if cavity and summary_protocol_type in {
             "site-guided-exploratory", "ligand-guided-exploratory"
@@ -1987,6 +2226,7 @@ def main():
             story.append(Paragraph(escape_coordinate_text(line), styles["BodyText"]))
     related_site_control = (protocol or {}).get("related_site_control") or summary.get("related_site_control") or {}
     control_site_scope = (protocol or {}).get("control_site_scope") or summary.get("control_site_scope") or {}
+    measured_control_site = related_site_control
     measured_control = related_site_control.get('result_summary') or {}
     if has_docking and not measured_control and (protocol or {}).get('control_status') == 'approved':
         top = protocol.get('global_top_ranked_pose') or {}
@@ -1996,7 +2236,7 @@ def main():
             'lowest_energy_pose_rmsd_angstrom': top.get('top_score_rmsd_angstrom'),
             'lowest_rmsd_angstrom': closest.get('best_rmsd_angstrom'),
             'acceptance': protocol.get('acceptance') or {}}
-        related_site_control = {'status': 'approved', 'tested_box_label': (control_site_scope or {}).get('tested_box_label', 'control-tested region')}
+        measured_control_site = {'status': 'approved', 'tested_box_label': control_site_scope.get('tested_box_label') or 'control-tested region'}
 
     def verified_reference(key):
         entry = ((protocol or {}).get('report_reference_figures') or {}).get(key) or {}
@@ -2010,25 +2250,10 @@ def main():
         except OSError:
             return None
 
-    if has_docking and protocol and not review_only and not cavity:
-        box_figure = verified_reference('selected_docking_boxes')
-        if box_figure:
-            entries = selected_box_legend(protocol)
-            key = '; '.join(f'<font color="{color}">{escape(name)}</font> = {escape(label)}'
-                            for name, color, label in entries)
-            explanation = ('Selected docking boxes and associated pocket surfaces. '
-                           + ('Site colors: ' + key + '. ' if key else 'Site-color identities were not retained. ')
-                           + 'Green sticks, when shown, are ligand evidence; gray ribbons are the receptor.')
-            story += [Paragraph('Docking-region reference', styles['Heading2']),
-                      KeepTogether([image(box_figure, 6.7, 3.7),
-                          Paragraph(f'<b>Figure {figure_number}. Docking-region reference.</b> ' + explanation, styles['SmallDU'])]),
-                      Spacer(1, 8)]
-            figure_number += 1
-        else:
-            story += [Paragraph('Docking-region reference image was not retained in this protocol.', styles['SmallDU']), Spacer(1, 6)]
+    generated_box = first(cluster_figure_root, ['screening_docking_regions.png'])
     if measured_control and not review_only:
-        tested = str(related_site_control.get('tested_box_label') or 'recorded site')
-        untested = ', '.join(related_site_control.get('untested_box_labels') or [])
+        tested = display_region(measured_control_site.get('tested_box_label') or 'recorded site')
+        untested = ', '.join(display_region(label) for label in measured_control_site.get('untested_box_labels') or [])
         def metric(key, unit):
             value = measured_control.get(key)
             return f'{value} {unit}' if value is not None else 'Not recorded'
@@ -2036,7 +2261,7 @@ def main():
             ['Known-ligand control', 'Recorded result'],
             ['Tested region', tested],
             ['Ligand', measured_control.get('ligand') or 'Not recorded'],
-            ['Control result', 'Passed' if related_site_control.get('status') == 'approved' else str(related_site_control.get('status') or 'Not recorded')],
+            ['Control result', 'Passed' if measured_control_site.get('status') == 'approved' else str(measured_control_site.get('status') or 'Not recorded')],
             ['Lowest docking energy', metric('lowest_energy_kcal_per_mol', 'kcal/mol')],
             ['RMSD of lowest-energy pose', metric('lowest_energy_pose_rmsd_angstrom', 'Å')],
             ['Lowest experimental RMSD', metric('lowest_rmsd_angstrom', 'Å')],
@@ -2046,30 +2271,13 @@ def main():
             control_rows.append(['Pose-recovery threshold', str(acceptance['threshold_angstrom']) + ' Å'])
         if acceptance.get('independent_seed_count') is not None:
             control_rows.append(['Independent control seeds', str(acceptance['independent_seed_count'])])
-        story += [Paragraph('Known-ligand control result', styles['Heading2']),
+        control_summary = [Paragraph('Known-ligand control result', styles['Heading2']),
                   Paragraph('The lowest-energy and closest-to-experiment values can describe different poses. '
                             + (f'The control tested {tested}; {untested} remains exploratory. ' if untested else '')
                             + 'A passing control does not establish prospective accuracy or binding affinity.', styles['BodyText']),
                   Spacer(1, 5), table(control_rows, [2.55*inch, 4.15*inch], compact=True), Spacer(1, 8)]
-        if has_docking:
-            control_2d, control_3d = verified_reference('control_top_2d'), verified_reference('control_top_3d')
-            control_2d_metadata = verified_reference('control_top_2d_metadata')
-            if control_3d and control_2d_metadata and approved_interaction_diagram(control_2d, control_2d_metadata):
-                paired = Table([[Paragraph('<b>A. 2D interactions</b>', styles['SmallDU']),
-                                 Paragraph('<b>B. 3D interactions</b>', styles['SmallDU'])],
-                                [image(control_2d, 3.2, 2.8), image(control_3d, 3.2, 2.8)]],
-                               colWidths=[3.35*inch, 3.35*inch])
-                caption = (f'<b>Figure {figure_number}. Known-ligand control interactions.</b> '
-                           '(A) 2D interaction diagram; its key identifies the contact types. '
-                           '(B) 3D view of the same lowest-energy control pose. In 3D, gray dashes indicate '
-                           'hydrophobic contacts, yellow hydrogen bonds, green pi stacking, and magenta '
-                           'metal contacts when present; blue sticks are receptor residues. '
-                           'These are control interactions, not interactions of the newly docked compound.')
-                story += [KeepTogether([Paragraph('Control pose interaction reference', styles['Heading2']),
-                                       paired, Paragraph(caption, styles['SmallDU'])]), Spacer(1, 8)]
-                figure_number += 1
-            else:
-                story += [Paragraph('Paired 2D and 3D control interaction images were not retained in this protocol.', styles['SmallDU']), Spacer(1, 6)]
+        if not full_study:
+            story += control_summary
         # The complete cluster table belongs in a protocol/control report,
         # while a downstream docking report keeps only the concise summary.
         clusters = measured_control.get('clusters') or []
@@ -2098,113 +2306,61 @@ def main():
                         f"{result_text('sampling_pass')} / {result_text('ranking_pass')}"])
                 story += [Paragraph('Control repeat results', styles['Heading2']),
                           table(seed_rows, [1.15*inch, 1.2*inch, 1.45*inch, 1.25*inch, 1.65*inch], compact=True), Spacer(1, 8)]
-            cluster_rows = [['Rank / cluster', 'Lowest energy', 'Energy pose', 'Lowest RMSD', 'RMSD pose']]
-            for row in clusters:
-                cluster_rows.append([f"{row.get('energy_rank', '?')} / C{row.get('cluster_id', '?')}",
-                    f"{float(row['best_energy_kcal_per_mol']):.2f} kcal/mol", f"#{row['lowest_energy_pose_id']}",
-                    f"{float(row['rmsd_angstrom']):.2f} Å", f"#{row['lowest_rmsd_pose_id']}"])
-            control_table = Table(cluster_rows, repeatRows=1, hAlign='LEFT')
+            control_table = Table(control_cluster_table_rows(clusters), repeatRows=1, hAlign='LEFT')
             control_table.setStyle([('BACKGROUND',(0,0),(-1,0),colors.HexColor('#e8edf1')),
                 ('GRID',(0,0),(-1,-1),.3,colors.HexColor('#b8c0c8')),('FONTSIZE',(0,0),(-1,-1),8)])
-            story += [Paragraph('Control cluster results', styles['Heading2']),
-                      Paragraph('One row per cluster; the two minima can come from different poses.', styles['SmallDU']),
-                      control_table, Spacer(1, 8)]
+            story += [Paragraph('Control cluster results', styles['Heading2']), control_table, Spacer(1, 8)]
             record_path = related_site_control.get('record')
             control_dir = Path(record_path).parent / 'control' / 'control' if record_path else None
             if control_dir:
-                for filename, title in [('control_panels_AB.png', 'Control pose-recovery landscape and 3D overlay'),
-                                        ('control_interactions_ABC.png', 'Control ligand interaction diagrams')]:
-                    figure = control_dir / 'report' / filename
-                    refreshed = []
-                    same_cluster = False
-                    if filename == 'control_interactions_ABC.png':
-                        refreshed = verified_related_control_diagrams(args.study)
-                        if refreshed:
-                            top = min(clusters, key=lambda row: float(row['best_energy_kcal_per_mol']))
-                            best = min(clusters, key=lambda row: float(row['rmsd_angstrom']))
-                            global_rmsd = measured_control.get('lowest_rmsd_angstrom')
-                            same_cluster = control_diagrams_share_cluster(clusters, measured_control)
-                            shown = refreshed[:2] if same_cluster else refreshed
-                            figure = shown[0]
-                        else:
-                            # A retained legacy composite may contain duplicate
-                            # panels or an obsolete interaction style.
-                            continue
-                    if figure.is_file():
-                        if filename == 'control_panels_AB.png':
-                            detail = (control_landscape_description(control_dir / 'report' / 'control_panel_A_cluster.png', measured_control.get('ligand') or 'control ligand')
-                                      + ' ' + control_overlay_description(control_dir / 'report' / 'control_panel_B_overlay.png'))
-                        else:
-                            detail = ('A is the experimental ligand. B is the lowest-energy control pose; '
-                                      'C is the control pose closest to the experimental structure. '
-                                      'The table records the two minima separately for each cluster.')
-                            if refreshed:
-                                top = min(clusters, key=lambda row: float(row['best_energy_kcal_per_mol']))
-                                best = min(clusters, key=lambda row: float(row['rmsd_angstrom']))
-                                metrics = [('B', top, top.get('best_energy_kcal_per_mol'), top.get('lowest_energy_pose_rmsd_angstrom'))]
-                                # The retained table can be truncated; do not label a
-                                # cluster minimum as the global minimum without a match.
-                                global_rmsd = measured_control.get('lowest_rmsd_angstrom')
-                                if global_rmsd is not None and abs(float(best['rmsd_angstrom']) - float(global_rmsd)) < .001:
-                                    metrics.append(('C', best, best.get('lowest_rmsd_pose_energy_kcal_per_mol'), best.get('rmsd_angstrom')))
-                                    if str(top.get('cluster_id')) == str(best.get('cluster_id')):
-                                        if str(top.get('lowest_energy_pose_id')) == str(best.get('lowest_rmsd_pose_id')):
-                                            detail += ' B and C show the same pose in the same cluster.'
-                                        else:
-                                            detail += ' B and C are different poses in the same cluster.'
-                                for panel_letter, cluster, energy, rmsd in metrics:
-                                    if energy is not None and rmsd is not None:
-                                        detail += (f' {panel_letter}: cluster {cluster.get("cluster_id", "?")}, '
-                                                   f'energy {float(energy):.2f} kcal/mol, '
-                                                   f'experimental RMSD {float(rmsd):.2f} Å for the displayed pose.')
-                            if not refreshed:
-                                detail = ('Retained legacy diagrams are shown; consult the original control report for their pose identities. '
-                                          'These diagrams may use different explicit-hydrogen display conventions.')
-                        if filename == 'control_interactions_ABC.png' and refreshed and same_cluster:
-                            same_pose = str(top.get('lowest_energy_pose_id')) == str(best.get('lowest_rmsd_pose_id'))
-                            detail = ('A is the experimental ligand. B is the lowest-energy pose from cluster '
-                                      f'{top.get("cluster_id", "?")} (energy {float(top["best_energy_kcal_per_mol"]):.2f} kcal/mol; '
-                                      f'experimental RMSD {float(top["lowest_energy_pose_rmsd_angstrom"]):.2f} Å). '
-                                      + ('It is also the lowest-RMSD pose.' if same_pose else
-                                         f'The lowest-RMSD pose is a different pose in the same cluster '
-                                         f'(energy {float(best["lowest_rmsd_pose_energy_kcal_per_mol"]):.2f} kcal/mol; '
-                                         f'RMSD {float(best["rmsd_angstrom"]):.2f} Å) and is not shown separately.'))
-                        if filename == 'control_interactions_ABC.png' and refreshed:
-                            detail += ' Ligand drawings share the experimental ligand’s 2D orientation; this does not alter the 3D poses.'
-                        emitted_pairs = False
-                        if filename == 'control_interactions_ABC.png' and refreshed:
-                            record = read_json(args.study / 'report' / 'related_control_3d.json')
-                            entries = record.get('outputs') or []
-                            if record.get('schema') in {'docking-universal-control-comparison-3d-v1', 'docking-universal-control-comparison-3d-v2'} and len(entries) == 3:
-                                paths = [Path(str(item.get('path') or '')) for item in entries]
-                                if all(path.is_file() and sha256(path) == item.get('sha256') for path, item in zip(paths, entries)):
-                                    shown_3d = paths[:2] if same_cluster else paths
-                                    if record.get('schema') == 'docking-universal-control-comparison-3d-v2':
-                                        from docking_universal.pose_visuals import read_pose_view
-                                        roles = ('experimental', 'energy_rank_1', 'lowest_rmsd')
-                                        labels = ('Experimental reference', 'Lowest-energy control pose', 'Lowest-RMSD control pose')
-                                        palette = {'magenta': '#b638a0', 'red': '#d62728', 'marine': '#1f77b4', 'gold': '#d9a400'}
-                                        generated = []
-                                        for index, (scene, diagram) in enumerate(zip(shown_3d, shown), 1):
-                                            view = read_pose_view(control_dir / 'report' / f'control_{roles[index-1]}_plip2d.png')
-                                            if not view:
-                                                generated = []
-                                                break
-                                            pair = {'scene': str(scene), 'diagram': str(diagram), 'energy_rank': index,
-                                                    'heading': labels[index-1], 'color': palette.get(view['ligand_color'], '#777777')}
-                                            output = assets_output / f'related_control_pair_{index}.png'
-                                            if not combine_paired_interaction(pair, output):
-                                                generated = []
-                                                break
-                                            generated.append((output, labels[index-1], detail + ' Purple-blue residues are PLIP contacts; blue residues are other displayed binding-site residues.'))
-                                        if generated:
-                                            deferred_control_figures.extend(generated)
-                                            emitted_pairs = True
-                        if not emitted_pairs and filename == 'control_panels_AB.png':
-                            deferred_control_figures.append((figure, title, detail))
+                figure = cluster_figure_root / 'control_panels_AB.png'
+                if figure.is_file():
+                    checked_cluster_figure(figure, CONTROL_CLUSTER_STYLE)
+                    detail = control_ab_description(cluster_figure_root, measured_control.get('ligand') or 'control ligand')
+                    deferred_control_figures.append((figure, 'Control pose recovery', detail))
+                pair = retained_control_pair(cluster_figure_root, 'lowest_rmsd')
+                if pair:
+                    output = assets_output / 'related_control_pair_lowest_rmsd.png'
+                    if not combine_paired_interaction(pair, output, screening_control_reference=has_docking):
+                        raise SystemExit(f"Current shared-legend figure unavailable for {pair['heading']}.")
+                    deferred_control_figures.append((output, pair['heading'], paired_contact_figure_note(pair['diagram'])))
+    experimental_in_opening = False
+    predicted_control = (summary.get("workflow") == "control" and cavity
+                         and cavity.get("pocket_engine") in {"p2rank", "fpocket"})
+    if not review_only and (has_docking or predicted_control):
+        pair = retained_control_pair(cluster_figure_root, 'experimental')
+        if pair is None and control_source:
+            pair = retained_control_pair(control_source / 'report', 'experimental')
+        if pair is None:
+            references = {key: verified_reference('control_experimental_' + name) for key, name in (
+                ('diagram', '2d'), ('scene', '3d'), ('diagram_manifest', '2d_metadata'), ('plip_xml', 'plip_xml'),
+            )}
+            if all(references.values()):
+                pair = {**references, 'heading': 'Experimental reference'}
+        output = assets_output / 'control_pose_reference.png'
+        ligand_label = ''
+        if pair:
+            ligand_label = experimental_ligand_label(pair, protocol, protocol_path, measured_control.get('ligand') or control_title_name)
+            if ligand_label and len(ligand_label) <= 60:
+                pair = {**pair, 'heading': f'Experimental reference · {ligand_label}'}
+        if pair and combine_paired_interaction(pair, output, screening_control_reference=True):
+            note = paired_contact_figure_note(pair['diagram'], manifest=pair.get('diagram_manifest'),
+                                              plip_xml=pair.get('plip_xml'))
+            deposited_pose = f'the deposited pose of {escape(ligand_label)}' if ligand_label else 'the deposited ligand pose'
+            caption = (f'<b>Figure {figure_number}. Experimental ligand interactions.</b> '
+                       f'Both views show {deposited_pose}. PLIP assigns the contacts from the experimental coordinates. '
+                       + note)
+            heading = ('1. Experimental ligand interactions' if full_study else 'Experimental ligand interactions')
+            story += [KeepTogether([Paragraph(heading, styles['Heading1' if full_study else 'Heading2']),
+                                   image(output), Paragraph(caption, styles['SmallDU'])]), Spacer(1, 8)]
+            experimental_in_opening = True
+            figure_number += 1
+        elif measured_control or has_control_docking:
+            story += [Paragraph('A verified experimental ligand interaction figure was unavailable.',
+                                styles['SmallDU']), Spacer(1, 6)]
     if control_site_scope.get("untested_box_labels") or control_site_scope.get("untested_receptor_states"):
         story += [Paragraph(
-            "Control scope: only " + escape(str(control_site_scope.get("tested_box_label", "the tested site")))
+            "Control scope: only " + escape(display_region(control_site_scope.get("tested_box_label", "the tested site")))
             + " was tested. Additional selected sites or receptor states remain exploratory and are not authorized by this control.",
             styles["BodyText"]), Spacer(1,8)]
     if cavity:
@@ -2216,12 +2372,13 @@ def main():
         if related_site_control and not review_only:
             status_text = (
                 "Interpretive status: exploratory selected-site protocol. A separate control concerns only "
-                + str(related_site_control["tested_box_label"])
+                + display_region(related_site_control["tested_box_label"])
                 + "; it does not validate all selected sites or receptor states."
             )
         elif retained_control_statement and not review_only:
             status_text = "Interpretive status: " + retained_control_statement
-        story += [Paragraph(status_text, styles["BodyText"]), Spacer(1,8)]
+        if not full_study:
+            story += [Paragraph(status_text, styles["BodyText"]), Spacer(1,8)]
     # An exploratory report begins with the pocket configuration and its A/B
     # cavity figure.  A docking-at-a-glance table before that figure implies
     # an approved protocol and reverses the actual workflow order.
@@ -2240,12 +2397,117 @@ def main():
                 "Each row is the best retained result for that ligand. Docking scores are "
                 "ranking estimates and are not cross-ligand binding-affinity measurements."
             )
-    section_number = 1
+    section_number = 2 if full_study and experimental_in_opening else 1
+
+    def append_control_results(control_section_number):
+        nonlocal story, figure_number
+        control_ligand_sdf = first(control_source, ["00_inputs/*_experimental.sdf", "**/crystal_ligand.sdf"]) if control_source else None
+        control_ligand_name = (
+            control_ligand_sdf.stem.removesuffix("_experimental")
+            if control_ligand_sdf
+            else protocol.get("control_evidence", {}).get("compound", "unspecified ligand")
+        )
+        if args.include_control_appendix:
+            if not full_study:
+                story.append(PageBreak())
+            story += [
+              Paragraph(f"{control_section_number}. Experimental control redocking results: {control_ligand_name}", styles["Heading1"]),
+              Paragraph(f"The control tests whether redocking recovers the deposited {control_ligand_name} pose across independent seeds. Passing requires both sampling and ranking.", styles["BodyText"]), Spacer(1,6),
+            ]
+        if has_docking and args.include_control_appendix:
+            tested_region_figure = first(cluster_figure_root, ['control_tested_docking_regions.png'])
+            if tested_region_figure:
+                tested_label = measured_control_site.get('tested_box_label') or control_site_scope.get('tested_box_label')
+                label = f' ({escape(display_region(tested_label))})' if tested_label else ''
+                story += [KeepTogether([
+                    Paragraph('Redocking search box', styles['FigureHeadingDU']),
+                    image(tested_region_figure, single_structure=True), Spacer(1, 5),
+                    Paragraph(f'<b>Figure {figure_number}. Redocking search box{label}.</b> '
+                              'This is the search geometry used to redock the experimental ligand.',
+                              styles['SmallDU']),
+                ]), Spacer(1, 8)]
+                figure_number += 1
+        if full_study:
+            story += control_summary
+        control_report_root = cluster_figure_root if args.reuse_figures or has_docking else (
+            args.control / "report" if args.control else None)
+        control_chart = checked_cluster_figure(
+            first(control_report_root, ["control_panels_AB.png"])
+            if show_control_landscape and control_report_root else None,
+            CONTROL_CLUSTER_STYLE,
+        )
+        if control_chart:
+            detail = control_ab_description(control_report_root, control_ligand_name)
+            if not args.include_control_appendix:
+                story.append(Paragraph("Control pose-recovery results", styles["Heading2"]))
+            story += [KeepTogether([
+                image(control_chart),
+                Paragraph(f"<b>Figure {figure_number}. Control pose recovery.</b> " + detail, styles["SmallDU"]),
+            ]), Spacer(1, 8)]
+            if not args.include_control_appendix:
+                story.append(PageBreak())
+            figure_number += 1
+        cluster_csv = control_report_root / "control_panel_A_cluster.csv" if control_report_root else None
+        cluster_rows = []
+        if cluster_csv and args.include_control_appendix and cluster_csv.is_file():
+            with cluster_csv.open(newline="") as handle:
+                cluster_rows = list(csv.DictReader(handle))
+        if cluster_rows:
+            cluster_table = Table(control_cluster_table_rows(cluster_rows), repeatRows=1, hAlign="LEFT")
+            cluster_table.setStyle([('BACKGROUND', (0,0), (-1,0), colors.HexColor('#e8edf1')),
+                            ('GRID', (0,0), (-1,-1), .3, colors.HexColor('#b8c0c8')),
+                            ('FONTSIZE', (0,0), (-1,-1), 8), ('VALIGN', (0,0), (-1,-1), 'TOP')])
+            (supporting_tables if full_study else story).extend(
+                [Paragraph("Control cluster results", styles["Heading2"]), cluster_table, Spacer(1,8)]
+            )
+        if control_source and args.include_control_appendix:
+            pair_root = cluster_figure_root if args.reuse_figures or has_docking else control_source / 'report'
+            roles = [] if experimental_in_opening else ['experimental']
+            if not full_study:
+                roles.append('energy_rank_1')
+            roles.append('lowest_rmsd')
+            for role in roles:
+                pair = retained_control_pair(pair_root, role)
+                if not pair:
+                    continue
+                output = assets_output / f'control_paired_{role}_figure.png'
+                if not combine_paired_interaction(pair, output, screening_control_reference=has_docking):
+                    raise SystemExit(f"Current shared-legend figure unavailable for {pair['heading']}.")
+                story += [KeepTogether([
+                    Paragraph('Paired control interactions', styles['Heading2']), image(output),
+                    Paragraph(f"<b>Figure {figure_number}. {escape(pair['heading'])}.</b> "
+                              + paired_contact_figure_note(pair['diagram']), styles['SmallDU']),
+                ]), Spacer(1, 6)]
+                figure_number += 1
+            if not full_study:
+                story.append(PageBreak())
+
+    if full_study and protocol and (has_control_docking or measured_control):
+        append_control_results(section_number)
+        section_number += 1
+
+    if has_docking and protocol and not review_only and not cavity:
+        box_figure = verified_reference('selected_docking_boxes') or generated_box
+        if box_figure:
+            entries = selected_box_legend(protocol)
+            key = '; '.join(f'<font color="{color}">{escape(name)}</font> = {escape(label)}'
+                            for name, color, label in entries)
+            explanation = (('Selected docking boxes on the receptor. ' if box_figure == generated_box
+                            else 'Selected docking boxes and associated pocket surfaces. ')
+                           + ('Site colors: ' + key + '. ' if key else 'Site-color identities were not retained. ')
+                           + 'Green sticks, when shown, are ligand evidence; gray ribbons are the receptor.')
+            story += [Paragraph('Docking-region reference', styles['Heading2']),
+                      KeepTogether([image(box_figure, single_structure=True),
+                          Paragraph(f'<b>Figure {figure_number}. Docking-region reference.</b> ' + explanation, styles['SmallDU'])]),
+                      Spacer(1, 8)]
+            figure_number += 1
+        else:
+            story += [Paragraph('Docking-region reference image was not retained in this protocol.', styles['SmallDU']), Spacer(1, 6)]
 
     # Every workflow begins by recording the actual docking configuration.
     # Exploratory studies have no approved control protocol, but their
     # configured Vina inputs are still the first scientific record.
-    if workflow_is_exploratory and not review_only:
+    if workflow_is_exploratory and not review_only and not (full_study and protocol):
         manifest_path = first(args.study,["compounds/*/seed_*/docking/run_manifest.tsv","**/docking/run_manifest.tsv"])
         manifest = read_key_value_tsv(manifest_path)
         configured = summary.get("configured_docking_parameters", {})
@@ -2298,12 +2560,12 @@ def main():
                 if definition_origin == "same-protein-ligands"
                 else "user-approved same-protein, exact-sequence, and homolog ligand evidence"
             )
-            selected_region_text = f"{region_display_label(selected_region)} ({origin_text})"
+            selected_region_text = f"{display_region(selected_region.get('box_label') or region_display_label(selected_region))} ({origin_text})"
             selected_center = ", ".join(str(selected_geometry.get(f"center_{axis}", "NA")) for axis in "xyz")
             selected_dimensions = " x ".join(str(selected_geometry.get(f"size_{axis}", "NA")) for axis in "xyz")
         else:
             box_label = selected_region.get("box_label")
-            selected_region_text = f"Box {box_label}" if box_label else cavity["selected_file"] or "Not resolved"
+            selected_region_text = f"Box {display_region(box_label)}" if box_label else display_region(cavity["selected_file"] or "Not resolved")
             selected_center = ", ".join(str(selected_geometry.get(key, selected.get(key, "NA"))) for key in ("center_x", "center_y", "center_z"))
             box_dimensions = cavity["box_dimensions"]
             selected_dimensions = (" x ".join(str(selected_geometry[f"size_{axis}"]) for axis in "xyz")
@@ -2319,8 +2581,7 @@ def main():
         )
         if related_site_control and not review_only:
             cavity_explanation = (
-                "Site selection and related-structure ligand evidence were reviewed before redocking. "
-                "A separate control concerns only " + str(related_site_control["tested_box_label"])
+                "A separate control concerns only " + display_region(related_site_control["tested_box_label"])
                 + " (recorded result: " + str(related_site_control.get("status", "not recorded")) + "). "
                 "This protocol retains the user's selected regions as explicitly exploratory; the control "
                 "does not validate additional sites, receptor states, or changed settings."
@@ -2328,7 +2589,7 @@ def main():
         elif retained_control_statement and not review_only:
             cavity_heading = "Docking-region configuration"
             cavity_explanation = (
-                "Site selection preceded the pose-recovery control. " + retained_control_statement
+                retained_control_statement
                 + " Predicted pockets, when requested, are site hypotheses rather than binding validation."
             )
         if no_pocket_prediction:
@@ -2342,6 +2603,20 @@ def main():
                 + (cavity_explanation if related_site_control and not review_only else
                    retained_control_statement or "No bound-ligand pose-recovery control was performed.")
             )
+        if predicted_control:
+            cavity_heading = "Pocket prediction context"
+        if full_study:
+            cavity_heading = "Screening regions"
+            if no_pocket_prediction:
+                cavity_explanation = (
+                    "The screening protocol used the approved search regions shown below. "
+                    "Pocket prediction was disabled."
+                )
+            else:
+                cavity_explanation = (
+                    f"{pocket_engine} ranked candidate pockets for screening. The selected search boxes are shown "
+                    "separately from the candidate pocket surfaces."
+                )
         cavity_threshold = summary.get("cavity_score_threshold_used", "not recorded")
         try:
             threshold_value = float(cavity_threshold)
@@ -2353,6 +2628,7 @@ def main():
                 "0.10 (standard pass)" if threshold_value == 0.10 else
                 f"{threshold_value:g}"
             )
+        pocket_detection = summary.get("pocket_detection") or protocol.get("pocket_detection") or {}
         configuration_rows = [
             ["Pocket configuration", "Recorded value"],
             ["Interpretive status", "Pocket review only; not a protocol" if review_only else
@@ -2363,7 +2639,7 @@ def main():
         prediction_rows = pocket_prediction_rows(cavity, review_only=review_only,
                                   threshold_text=threshold_text, descriptor=descriptor)
         if not review_only and len(selected_regions) > 1:
-            first_label = str(selected_region.get('box_label') or selected_region.get('site_number') or 'first region')
+            first_label = display_region(selected_region.get('box_label') or selected_region.get('site_number') or 'first region')
             for row in prediction_rows:
                 if str(row[0]).startswith('Selected '):
                     row[0] = f"{first_label}: " + str(row[0])[len('Selected '):]
@@ -2371,15 +2647,19 @@ def main():
         if not review_only and len(selected_regions) > 1:
             tested_label = str(related_site_control.get('tested_box_label') or '')
             control_status = str(related_site_control.get('status') or '')
-            configuration_rows.append(['Selected docking regions', ', '.join(str(r.get('box_label') or r.get('site_number')) for r in selected_regions)])
+            configuration_rows.append(['Selected docking regions', ', '.join(display_region(region.get('box_label') or region.get('site_number')) for region in selected_regions)])
             for region in selected_regions:
-                label = str(region.get('box_label') or region.get('site_number'))
+                recorded_label = str(region.get('box_label') or region.get('site_number'))
+                label = display_region(recorded_label)
                 geometry = region.get('geometry') or {}
                 center = ', '.join(str(geometry.get(f'center_{axis}', 'NA')) for axis in 'xyz')
                 size = ' x '.join(str(geometry.get(f'size_{axis}', 'NA')) for axis in 'xyz')
                 scope = (('Known-ligand pose recovery passed' if control_status == 'approved' else 'Known-ligand control: ' + control_status)
-                         if label == tested_label else 'Not tested by this control; exploratory') if tested_label else 'No site-specific control recorded'
+                         if recorded_label == tested_label else 'Not tested by this control; exploratory') if tested_label else 'No site-specific control recorded'
                 configuration_rows.extend([[f'{label}: control scope', scope], [f'{label}: box center (A)', center], [f'{label}: box dimensions (A)', size]])
+                sizing_note = docking_box_sizing_note(region, pocket_detection)
+                if sizing_note:
+                    configuration_rows.append([f'{label}: box sizing basis', Paragraph(escape(sizing_note), styles["SmallDU"])])
                 grid = region.get('ad4_grid') or {}
                 if grid:
                     configuration_rows.append([f'{label}: actual AD4 grid dimensions (A)', ' x '.join(str(v) for v in grid.get('actual_size', []))])
@@ -2402,24 +2682,58 @@ def main():
                         configuration_rows[-1][1] += '; actual AD4 grid: ' + dimensions
                     else:
                         configuration_rows.append([f"Site {index}: actual AD4 grid dimensions (A)",dimensions])
+                sizing_note = docking_box_sizing_note(region, pocket_detection)
+                if sizing_note:
+                    configuration_rows.append(["Box sizing basis", Paragraph(escape(sizing_note), styles["SmallDU"])])
         story += [
             Paragraph(f"{section_number}. {cavity_heading}", styles["Heading1"]),
             Paragraph(
                 cavity_explanation,
-                styles["BodyText"],
+                section_lead,
             ), Spacer(1,6),
-            table(configuration_rows, [2.55*inch, 4.15*inch], compact=True), Spacer(1,8),
         ]
-        pdb_evidence = summary.get("pdb_pocket_evidence") or {}
-        protocol_evidence = protocol.get("pdb_pocket_evidence") or {}
-        if pdb_evidence.get("status") in {None, "not_requested"} and protocol_evidence.get("status") == "completed":
-            pdb_evidence = protocol_evidence
-        from docking_universal.services.molecule_inspection import split_ligand_site_groups
-        ligand_groups, _ = split_ligand_site_groups(pdb_evidence.get('ligand_site_groups') or [])
-        pdb_evidence = {**pdb_evidence, 'ligand_site_groups': ligand_groups}
+        configuration_table = table(configuration_rows, [2.55*inch, 4.15*inch], compact=True)
+        if full_study:
+            supporting_tables += [Paragraph("Docking-region details", styles["Heading2"]),
+                                  configuration_table, Spacer(1,8)]
+        else:
+            story += [configuration_table, Spacer(1,8)]
         evidence_summary = pdb_evidence.get("summary") or {}
         repeated_site_sources = set()
-        if pdb_evidence.get("status") == "completed":
+        evidence_available = pdb_evidence.get("status") in PDB_EVIDENCE_AVAILABLE
+        evidence_rows = pocket_evidence_table_data(pdb_evidence if evidence_available else {}, evidence_regions)
+        if evidence_rows:
+            group_rows = [["Region", "Ligand evidence"]]
+            for row in evidence_rows:
+                details = [f"{input_id + ' / ' if input_id else ''}{ligand} (current input)"
+                           for ligand in row["deposited"]]
+                if evidence_available:
+                    source = row["single_source"]
+                    direct, entries = row["direct"], row["entry_count"]
+                    if source:
+                        related = f'{source} (direct match)' if direct else source
+                    elif row["label"].startswith("P"):
+                        related = (f'{direct} of {entries} PDB entries matched directly' if entries > direct
+                                   else f'{direct} direct related PDB matches')
+                    else:
+                        related = f'{entries} PDB entries'
+                    details.append(related)
+                group_rows.append([
+                    row["label"],
+                    Paragraph("<br/>".join(escape(line) for line in details) or "—", styles["SmallDU"]),
+                ])
+            notes = []
+            if evidence_available and any(row["label"].startswith("P") for row in evidence_rows):
+                notes.append(DIRECT_POCKET_MATCH_NOTE)
+            if pdb_inventory:
+                notes.append('See <link href="#matching-pdb-structures" color="#244a71">Matching PDB structures</link> for the individual entries.')
+            evidence_heading = "Related-structure ligand evidence" if evidence_available else "Deposited ligand evidence"
+            story += [Paragraph(evidence_heading, styles["Heading2"])]
+            if notes:
+                story += [Paragraph(" ".join(notes), styles["BodyText"]), Spacer(1, 4)]
+            story += [table(group_rows, [1.05*inch, 5.65*inch],
+                            compact=True, split_rows=True), Spacer(1, 6)]
+        if evidence_available:
             criteria = pdb_evidence.get("criteria") or {}
             site_groups = pdb_evidence.get("ligand_site_groups") or []
             repeated_site_sources = multi_site_source_pairs(site_groups)
@@ -2427,39 +2741,9 @@ def main():
             if site_groups:
                 grouping_audit = pdb_evidence.get("site_grouping_audit") or {}
                 excluded_chain_ids = grouping_audit.get("ambiguous_chain_assignments_excluded") or []
-                group_rows = [["Candidate region", "What the deposited structures show"]]
-                for site_label, candidate in evidence_by_candidate(site_groups).items():
-                    members = candidate['members']
-                    matching_pocket = candidate['pocket']
-                    if matching_pocket:
-                        direct = [member for member in members
-                                  if str(member.get('matched_cavity')) == str(matching_pocket)]
-                        other = [member for member in members
-                                 if str(member.get('matched_cavity')) != str(matching_pocket)]
-                        description = (f"Aligned ligands matched to {site_label}: "
-                                       f"{format_pdb_ligand_evidence(direct, repeated_site_sources)}.")
-                        if other:
-                            description += (" Other ligand observations assigned to this site: "
-                                            f"{format_pdb_ligand_evidence(other, repeated_site_sources)}.")
-                    else:
-                        source_count = unique_pdb_ligand_source_count(members)
-                        description = (f"{len(members)} aligned ligand observations from {source_count} unique PDB/ligand sources. "
-                                       f"Sources: {format_pdb_ligand_evidence(members, repeated_site_sources)}.")
-                    group_rows.append([site_label, Paragraph(description, styles["SmallDU"])])
-                story += [
-                    Paragraph("Related-structure ligand evidence", styles["Heading2"]),
-                    Paragraph(
-                        "Ligand-bound structures provide experimental evidence about where this protein family has accommodated ligands. "
-                        "The structures were aligned to the current receptor so their ligand locations could be compared with the predicted pockets. "
-                        "Exact protein matches and close structural homologs are identified separately in the source lists. "
-                        "Agreement supports the location of a candidate site, but does not by itself prove that the site is biologically relevant or that a docking pose is correct. "
-                        "Detailed alignment thresholds, excluded ambiguous matches, and complete source records remain available in the retained evidence JSON."
-                        + (f" Excluded ambiguous chain assignments: {', '.join(excluded_chain_ids)}."
-                           if excluded_chain_ids else ""),
-                        styles["BodyText"],
-                    ), Spacer(1, 4),
-                    table(group_rows, [1.35*inch, 5.35*inch], compact=True), Spacer(1, 6),
-                ]
+                if excluded_chain_ids:
+                    chains = escape(", ".join(excluded_chain_ids))
+                    story += [Paragraph(f"Excluded ambiguous chain assignments: {chains}.", styles["SmallDU"]), Spacer(1, 6)]
                 conformational = protocol_conformational_evidence(protocol, protocol_path)
                 accessibility = conformational.get("rigid_docking_site_assessment") or {}
                 if str(accessibility.get("status", "")).startswith("conformationally_incompatible"):
@@ -2488,7 +2772,7 @@ def main():
                     "fpocket pass": "The pocket-detection pass supplied the retained candidates.",
                 }.get(recovery_value, f"{pocket_engine} candidates and deposited-ligand evidence were retained for user review.")
                 selected_labels = [
-                    f"Box {label}" for label in evidence_decision.get("selected_box_labels", [])
+                    f"Box {display_region(label)}" for label in evidence_decision.get("selected_box_labels", [])
                 ]
                 if review_only:
                     selection_text = "No docking box was selected in this preliminary report."
@@ -2498,7 +2782,7 @@ def main():
                     selection_text = f"Selected for the protocol: {selected_region_text}."
                 if not review_only and evidence_decision.get("choice") == "automatic-fpocket-selection":
                     selection_text += f" Selected automatically by {pocket_engine} rank."
-                    supported = {f"P{(group.get('fpocket_recovery') or {}).get('best_matching_pocket')}" for group in site_groups}
+                    supported = {f"P{(group.get('pocket_recovery') or group.get('fpocket_recovery') or {}).get('best_matching_pocket')}" for group in site_groups}
                     chosen = set(evidence_decision.get("selected_box_labels") or [])
                     if site_groups and not chosen.intersection(supported):
                         selection_text += " The selected box has no direct correspondence to the retained related-structure ligand evidence."
@@ -2517,43 +2801,64 @@ def main():
                     f"{recovery_text} {selection_text} {homolog_text}",
                     styles["BodyText"],
                 ), Spacer(1, 6)]
+        elif (has_any_docking or summary.get("workflow") == "control") and pdb_evidence.get("status") in {
+                "not_requested", "disabled_by_user"}:
+            story += [Paragraph("Related-structure ligand evidence", styles["Heading2"]),
+                      Paragraph("The related-PDB search was skipped. This report has no related PDB IDs to list.",
+                                styles["BodyText"]), Spacer(1,6)]
         elif pdb_evidence.get("status") == "failed":
             story += [Paragraph(
                 f"Related-structure evidence search was requested but unavailable; {pocket_engine} ranking and explicit user review remained the basis of selection.",
                 styles["BodyText"],
             ), Spacer(1, 6)]
-        cavity_ab = args.study / "report" / "cavity_panels_AB.png"
-        # A portable screen retains the protocol's verified paired figure.
-        inherited_candidate = verified_reference('candidate_site_overview') if has_docking else None
+        cavity_ab = (first(cluster_figure_root, ["cavity_panels_AB.png"])
+                     or args.study / "report" / "cavity_panels_AB.png")
+        inherited_candidate = verified_reference('candidate_site_overview')
         inherited_metadata = verified_reference('candidate_site_overview_metadata') if inherited_candidate else None
-        figure_metadata = read_json(cavity_ab.with_name('cavity_panels_AB.metadata.json'))
-        if not (cavity_ab.is_file() and figure_metadata.get('sha256') == sha256(cavity_ab)):
-            inherited_figure_metadata = read_json(inherited_metadata)
-            if inherited_candidate and inherited_figure_metadata.get('figure_style') == 'ligand_evidence_v3':
+        if args.reuse_figures:
+            refreshed = cluster_figure_root / cavity_ab.name
+            source = cavity_ab.parent
+            if (recompose_pocket_overview(source / 'cavity_panel_A_selection.png',
+                                          source / 'cavity_panel_B_structure.png',
+                                          cavity_ab.with_suffix('.metadata.json'), refreshed)
+                    or recompose_pocket_overview(verified_reference('candidate_site_plot'),
+                                                 verified_reference('docking_box_overview'),
+                                                 inherited_metadata, refreshed)):
+                cavity_ab = refreshed
+        figure_metadata = read_figure_style(cavity_ab, POCKET_OVERVIEW_STYLE)
+        if not figure_metadata and inherited_candidate and inherited_metadata:
+            figure_metadata = read_figure_style(inherited_candidate, POCKET_OVERVIEW_STYLE, inherited_metadata)
+            if figure_metadata:
                 cavity_ab = inherited_candidate
-                figure_metadata = inherited_figure_metadata
-        inherited_box = verified_reference('selected_docking_boxes') if has_docking else None
-        cavity_overview = inherited_box or args.study / "report" / "cavity_selected_box.png"
-        if (cavity_ab.is_file() and figure_metadata.get('figure_style') == 'ligand_evidence_v3'
-                and figure_metadata.get('sha256') == sha256(cavity_ab)):
+        if not figure_metadata and (cavity_ab.is_file() or inherited_candidate):
+            raise SystemExit("Saved pocket overview uses an outdated or unverified layout. "
+                             "Regenerate the report from the original pocket review.")
+        inherited_box = verified_reference('selected_docking_boxes')
+        local_box = (first(cluster_figure_root, ["cavity_selected_box.png"])
+                     or args.study / "report" / "cavity_selected_box.png")
+        cavity_overview = inherited_box or (local_box if local_box.is_file() else generated_box or local_box)
+        if figure_metadata and (not no_pocket_prediction or review_only):
+            selected_labels = []
+            for region in selected_regions:
+                label = display_region(region.get('box_label') or region_display_label(region))
+                selected_labels.append(escape(label))
             decision_sentence = (
                 "No docking region has been selected."
-                if review_only else ("Selected docking regions: " + ', '.join(region_display_label(r) for r in selected_regions) + "." if len(selected_regions) > 1 else f"The selected docking region is {selected_region_text}.")
+                if review_only else ("Selected docking regions: " + ', '.join(selected_labels) + "."
+                                     if len(selected_labels) > 1 else f"The selected docking region is {selected_labels[0]}."
+                                     if selected_labels else f"The selected docking region is {escape(selected_region_text)}.")
             )
             if pocket_engine == 'none':
                 figure_description = "(A) No scored pocket predictions are available. (B) Receptor overview. "
             else:
                 figure_description = (
                     f"(A) Top {pocket_engine} candidates, plus selected or ligand-supported pockets, ordered by prediction rank. "
-                    + ("Green rings indicate retained ligand evidence. " if figure_metadata.get('ligand_rings') else "")
                     + "(B) Colored pocket surfaces. "
                 )
-            if figure_metadata.get('ligand_markers'):
-                figure_description += "Green sticks show aligned ligand evidence. "
             if pdb_evidence.get('status') == 'not_requested':
                 figure_description += "The optional search for related structures was skipped for this run. "
             story += [KeepTogether([
-                image(cavity_ab, 7.0, 4.15),
+                image(cavity_ab),
                 Spacer(1,5),
                 Paragraph(
                     f"<b>Figure {figure_number}. Candidate pockets and docking-region selection.</b> "
@@ -2630,7 +2935,7 @@ def main():
                     Spacer(1, 8),
                 ]
             figure_number += 1
-        else:
+        elif not no_pocket_prediction:
             story += [Paragraph("The paired pocket overview is unavailable for this report.", styles["SmallDU"]), Spacer(1, 6)]
         if cavity_overview.is_file():
             selected_region_count = len(summary.get("selected_docking_regions") or [])
@@ -2653,14 +2958,24 @@ def main():
                 f" Green sticks show directly corresponding deposited-ligand evidence: {format_pdb_ligand_evidence(direct_evidence, repeated_site_sources)}."
                 if direct_evidence else ""
             )
+            if cavity_overview == generated_box:
+                box_description = "The approved search geometry is shown on the receptor."
+                if pocket_engine == 'none':
+                    box_description += " Pocket prediction was disabled."
+            else:
+                box_description = (
+                    "All regions selected for docking are shown together on the receptor. "
+                    "Each predicted-pocket surface and its box use the same color as the preceding pocket-analysis figure."
+                    + (" Ligand-defined boxes with merged predictions use the color of their first displayed source pocket."
+                       if any(r.get('site_source') == 'input_bound_ligand' for r in selected_regions) else "")
+                    + evidence_sentence
+                )
             story += [KeepTogether([
                 Paragraph(f"Selected docking {region_word}", styles["FigureHeadingDU"]),
-                image(cavity_overview, 4.4, 2.4 if not pdb_evidence.get("ligand_site_groups") else 3.35),
+                image(cavity_overview, single_structure=True),
                 Spacer(1,5),
                 Paragraph(
-                    f"<b>Figure {figure_number}. Selected docking {region_word} and {box_word}.</b> All regions selected for docking are shown together on the receptor. Each predicted-pocket surface and its box use the same color as the preceding pocket-analysis figure."
-                    + (" Ligand-defined boxes with merged predictions use the color of their first displayed source pocket; sites without a matched pocket use a separate box color." if any(r.get('site_source') == 'input_bound_ligand' for r in selected_regions) else "")
-                    + f"{evidence_sentence} This records the regions chosen to proceed; it does not establish that the pockets are biologically correct.",
+                    f"<b>Figure {figure_number}. Selected docking {region_word} and {box_word}.</b> " + box_description,
                     styles["SmallDU"],
                 ),
             ]), Spacer(1,8)]
@@ -2671,12 +2986,13 @@ def main():
     # The pocket overview and selected boxes lead the protocol report. Control
     # figures follow them so their figure numbers match the order on the page.
     for figure, title, detail in deferred_control_figures:
-        story += [KeepTogether([Paragraph(title, styles['Heading2']), image(figure, 6.8, 3.4),
+        story += [KeepTogether([Paragraph(title, styles['Heading2']), image(figure),
                                 Paragraph(f'<b>Figure {figure_number}. {escape(title)}.</b> ' + detail, styles['SmallDU'])]),
                   Spacer(1, 6)]
         figure_number += 1
 
     if cavity and not has_any_docking:
+        story += pdb_inventory_section()
         provenance = retain_used_report_methods(
             reproducibility_record(protocol, args.study, args.control), cavity, has_docking
         )
@@ -2686,7 +3002,7 @@ def main():
         (assets_output / "software_versions_and_references.json").write_text(json.dumps(provenance, indent=2) + "\n")
         provenance_rows = [["Result element", "Software", "Version used"]]
         for item in software:
-            provenance_rows.append([Paragraph(item["role"], styles["SmallDU"]), Paragraph(item["software"], styles["SmallDU"]), Paragraph(str(item["version"]), styles["SmallDU"])])
+            provenance_rows.append([Paragraph(item["role"], styles["SmallDU"]), Paragraph(item["software"], styles["SmallDU"]), Paragraph(report_version_label(item["software"], item["version"]), styles["SmallDU"])])
         story += [
             # A receptor-only report has no docking-results section, so the
             # reproducibility record follows the two preparation sections.
@@ -2705,128 +3021,23 @@ def main():
             Spacer(1,10),
         ]
         story += scientific_reference_section(references, styles)
-        SimpleDocTemplate(str(out),pagesize=letter,leftMargin=.65*inch,rightMargin=.65*inch,topMargin=.6*inch,bottomMargin=.6*inch,title="Docking Universal ligand-free cavity report").build(story)
+        SimpleDocTemplate(str(out),pagesize=letter,leftMargin=.65*inch,rightMargin=.65*inch,topMargin=.6*inch,bottomMargin=.6*inch,title="Docking Universal ligand-free cavity report").build(keep_report_headings(story))
         print(f"PDF report: {out}")
         return
 
     if protocol:
-        p=protocol.get("parameters",{}); g=protocol.get("global_top_ranked_pose",{}); b=protocol.get("global_best_sampled_pose",{})
-        locked_inputs = protocol.get("locked_inputs", {})
-        control_ligand_sdf = first(args.control, ["00_inputs/*_experimental.sdf", "**/crystal_ligand.sdf"]) if args.control else None
-        control_ligand_name = (
-            control_ligand_sdf.stem.removesuffix("_experimental")
-            if control_ligand_sdf
-            else protocol.get("control_evidence", {}).get("compound", "unspecified ligand")
-        )
-        rows=protocol_summary_rows(protocol.get('engine'), {}, p)
+        rows=protocol_summary_rows(protocol.get('engine'), {}, protocol.get("parameters") or {})
         story += [
-          Paragraph(f"{section_number}. Configured docking protocol", styles["Heading1"]),
-          Paragraph("Key settings from the selected target-matched protocol.", styles["BodyText"]), Spacer(1,6),
+          Paragraph(f"{section_number}. " + ("Screening protocol" if full_study else "Configured docking protocol"),
+                    styles["Heading1"]),
+          Paragraph("Key settings from the selected target-matched protocol.", section_lead), Spacer(1,6),
           table(rows,[2.55*inch,4.15*inch], compact=True),
           Spacer(1,8),
         ]
-        if args.include_control_appendix:
-            story += [PageBreak(),
-              Paragraph(f"{section_number + 1}. Experimental control redocking results: {control_ligand_name}", styles["Heading1"]),
-              Paragraph(f"This retrospective control tests whether the protocol reproducibly recovers the experimental pose of {control_ligand_name}. PASS requires sampling, ranking, and independent-seed criteria to pass. It supports use of the selected protocol for this target, but does not establish affinity or prospective pose accuracy.", styles["BodyText"]), Spacer(1,6),
-            ]
-        control_ab=first(args.control,["report/control_panels_AB.png","**/control_panels_AB.png"]) if args.control else None
-        control_a=first(args.control,["report/control_panel_A*.png","**/control_panel_A*.png"]) if args.control else None
-        control_b=first(args.control,["report/control_panel_B_overlay.png","report/control_panel_B*.png","**/control_panel_B*.png"]) if args.control else None
-        experimental_reference=first(args.control,["00_inputs/*_experimental.sdf","**/crystal_ligand.sdf"]) if args.control else None
-        experimental_label=experimental_reference.stem.removesuffix("_experimental") if experimental_reference else "experimental ligand"
-        control_landscape=control_landscape_description(control_a, experimental_label)
-        control_overlay=control_overlay_description(control_b)
-        # A continued screen carries the control result as compact provenance.
-        # Repeating its figures is reserved for an explicitly requested appendix.
-        if args.include_control_appendix and control_ab:
-            story += [KeepTogether([image(control_ab,7.0,4.1),Paragraph(f"<b>Figure {figure_number}. Retrospective control performance and pose recovery.</b> (A) {control_landscape} (B) {control_overlay}",styles["SmallDU"])]),Spacer(1,8)]
-            figure_number += 1
-        elif control_ab:
-            # Reused protocols retain the single approved A/B control figure
-            # as validation evidence, without repeating the detailed control
-            # PLIP interaction diagrams.
-            story += [KeepTogether([
-                Paragraph("Control pose-recovery results", styles["Heading2"]),
-                image(control_ab,7.0,3.6),
-                Paragraph(f"<b>Figure {figure_number}. Retrospective control performance and pose recovery.</b> (A) {control_landscape} (B) {control_overlay}",styles["SmallDU"]),
-            ]), PageBreak()]
-            figure_number += 1
-        elif args.include_control_appendix:
-            if control_a: story += [Paragraph("Control Panel A - score and RMSD landscape",styles["CaptionDU"]),image(control_a),Paragraph(control_landscape,styles["SmallDU"]),Spacer(1,5)]
-            if control_b: story += [KeepTogether([Paragraph("Control Panel B - superimposed experimental and redocked poses",styles["CaptionDU"]),image(control_b,7.0,3.8),Paragraph(control_overlay,styles["SmallDU"])]),Spacer(1,5)]
-            if not control_a and not control_b:
-                top_ranked_control = first(args.control, ["**/selected_visuals/top_ranked.png", "**/evidence/top_ranked.png"])
-                best_sampled_control = first(args.control, ["**/selected_visuals/best_sampled.png", "**/evidence/best_sampled.png"])
-                if top_ranked_control:
-                    story += [image(top_ranked_control, 6.5, 3.8), Paragraph(f"<b>Figure {figure_number}. Top-ranked retained control pose.</b> This is the globally lowest-energy redocked control pose retained by the approved protocol.", styles["SmallDU"]), Spacer(1,8)]
-                    figure_number += 1
-                if best_sampled_control:
-                    story += [image(best_sampled_control, 6.5, 3.8), Paragraph(f"<b>Figure {figure_number}. Best-sampled retained control pose.</b> This is the globally lowest-RMSD redocked control pose retained by the approved protocol.", styles["SmallDU"]), Spacer(1,8)]
-                    figure_number += 1
-        cluster_csv = args.control / "report" / "control_panel_A_cluster.csv" if args.control else None
-        cluster_rows = []
-        # The complete per-cluster table belongs to the standalone control
-        # report, even when a later docking report includes a control appendix.
-        if cluster_csv and cluster_csv.is_file() and summary.get("workflow") == "control":
-            with cluster_csv.open(newline="") as handle:
-                cluster_rows = list(csv.DictReader(handle))
-        if cluster_rows:
-            table_rows = [["Rank / cluster", "Lowest energy", "Energy pose", "Lowest RMSD", "RMSD pose"]]
-            for row in cluster_rows:
-                table_rows.append([f"{row['energy_rank']} / C{row['cluster_id']}",
-                    f"{float(row['best_energy_kcal_per_mol']):.2f} kcal/mol", f"#{row['lowest_energy_pose_id']}",
-                    f"{float(row['rmsd_angstrom']):.2f} Å", f"#{row['lowest_rmsd_pose_id']}"])
-            cluster_table = Table(table_rows, repeatRows=1, hAlign="LEFT")
-            cluster_table.setStyle([('BACKGROUND', (0,0), (-1,0), colors.HexColor('#e8edf1')),
-                            ('GRID', (0,0), (-1,-1), .3, colors.HexColor('#b8c0c8')),
-                            ('FONTSIZE', (0,0), (-1,-1), 8), ('VALIGN', (0,0), (-1,-1), 'TOP')])
-            story += [Paragraph("Control cluster results", styles["Heading2"]),
-                      Paragraph("One row per cluster. The lowest-energy and closest experimental poses may be different members of the same cluster. Pose numbers identify the retained poses.", styles["SmallDU"]), cluster_table, Spacer(1,8)]
-        control_diagrams = []
-        if args.control and args.include_control_appendix:
-            control_diagrams = [(first(args.control,["report/control_experimental_plip2d.png"]), "Experimental reference"),
-                                (args.control / "report" / "control_energy_rank_1_plip2d.png", "Lowest-energy control pose")]
-            global_best = (protocol.get('global_best_sampled_pose') or {}).get('best_rmsd_angstrom')
-            same_cluster = control_diagrams_share_cluster(cluster_rows, {'lowest_rmsd_angstrom': global_best})
-            if not same_cluster:
-                control_diagrams.append((args.control / "report" / "control_lowest_rmsd_plip2d.png", "Lowest-RMSD control pose"))
-            # Never relabel a later image as A or B when a required image is
-            # missing, or silently mix an older fallback rendering into the figure.
-            if not all(approved_interaction_diagram(path) for path, _ in control_diagrams[:2]):
-                control_diagrams = []
-            else:
-                control_diagrams = control_diagrams[:2] + [(path, text) for path, text in control_diagrams[2:] if approved_interaction_diagram(path)]
-        control_diagrams = [(path, description) for path, description in control_diagrams if path]
-        control_pairs = []
-        if control_diagrams:
-            receipt = read_json(args.control / 'report' / 'control_paired_interactions.json')
-            records = {item.get('role'): item for item in receipt.get('pairs', [])} if receipt.get('schema') == 'docking-universal-paired-control-v1' else {}
-            required = ['experimental', 'energy_rank_1'] + ([] if same_cluster or len(control_diagrams) < 3 else ['lowest_rmsd'])
-            for role in required:
-                pair = records.get(role) or {}
-                scene, diagram = Path(str(pair.get('scene') or '')), Path(str(pair.get('diagram') or ''))
-                if (not scene.is_file() or not approved_interaction_diagram(diagram)
-                        or sha256(scene) != pair.get('scene_sha256') or sha256(diagram) != pair.get('diagram_sha256')):
-                    control_pairs = []
-                    break
-                output = assets_output / f'control_paired_{role}_figure.png'
-                if not combine_paired_interaction(pair, output):
-                    control_pairs = []
-                    break
-                control_pairs.append((pair, output))
-        if control_pairs:
-            for pair, output in control_pairs:
-                story += [KeepTogether([Paragraph('Paired control interactions', styles['Heading2']),
-                    image(output, 6.8, 4.1),
-                    Paragraph(f"<b>Figure {figure_number}. {escape(pair['heading'])}.</b> The 3D and 2D views use the same verified ligand coordinates. Purple-blue residues are PLIP contacts; blue residues are other displayed binding-site residues. The 2D legend identifies interaction types.", styles['SmallDU'])]), Spacer(1, 6)]
-                figure_number += 1
-            story.append(PageBreak())
-        elif control_diagrams:
-            story += [Paragraph("Paired control interaction figures are unavailable.", styles["SmallDU"]), Spacer(1, 6)]
-            story.append(PageBreak())
-        elif args.include_control_appendix:
-            story.append(PageBreak())
+        if full_study:
+            section_number += 1
+        else:
+            append_control_results(section_number + 1)
     elif not workflow_is_exploratory:
         manifest_path = first(args.study,["compounds/*/seed_*/docking/run_manifest.tsv","**/docking/run_manifest.tsv"])
         manifest = read_key_value_tsv(manifest_path)
@@ -2842,14 +3053,19 @@ def main():
         configured_rows = protocol_summary_rows(engine,manifest,configured,seed_count=seed_count or "not recorded")
         story += [Paragraph(f"{section_number}. Configured docking protocol",styles["Heading1"]),
           Paragraph("Key settings selected for this study.",styles["BodyText"]),Spacer(1,6),
-          table(configured_rows, [2.55*inch,4.15*inch], compact=True),PageBreak()]
+          table(configured_rows, [2.55*inch,4.15*inch], compact=True),Spacer(1,8)]
+        if full_study:
+            section_number += 1
+        else:
+            story.append(PageBreak())
 
     # A control-only or protocol-only study has no prospective ligand result.
     # Do not synthesize one from the study-directory name: that creates an
     # empty, scientifically misleading "Ligand docking results" page.
     if not has_docking:
+        story += pdb_inventory_section()
         provenance = retain_used_report_methods(
-            reproducibility_record(protocol, args.study, args.control), cavity, has_any_docking
+            reproducibility_record(protocol, args.study, control_source), cavity, has_any_docking
         )
         require_complete_used_versions(provenance)
         (assets_output / "software_versions_and_references.json").write_text(
@@ -2867,7 +3083,7 @@ def main():
             provenance_rows.append([
                 Paragraph(item["role"], styles["SmallDU"]),
                 Paragraph(item["software"], styles["SmallDU"]),
-                Paragraph(str(item["version"]), styles["SmallDU"]),
+                Paragraph(report_version_label(item["software"], item["version"]), styles["SmallDU"]),
             ])
         next_section = section_number + (2 if protocol and args.include_control_appendix else 1)
         story += [
@@ -2895,7 +3111,7 @@ def main():
                 Paragraph(f"<b>{verdict_text}</b>", styles["BodyText"]),
             ]
             comparison_rows = [["Software", "Protocol" if protocol.get('control_status')=='not_performed' else "Control", "New run", "Result"]]
-            comparison_rows += [[entry["software"], entry["control_version"], entry["new_run_version"], entry["status"]] for entry in version_check["entries"]]
+            comparison_rows += [[entry["software"], report_version_label(entry["software"], entry["control_version"]), report_version_label(entry["software"], entry["new_run_version"]), entry["status"]] for entry in version_check["entries"]]
             story += [Spacer(1, 6), table(comparison_rows, [1.65*inch, 2.15*inch, 2.15*inch, 1.25*inch], compact=True), Spacer(1, 10)]
         story += [
             Paragraph("Additional software used for analysis and reporting", styles["Heading2"]),
@@ -2905,14 +3121,38 @@ def main():
         story += scientific_reference_section(provenance["references"], styles)
         SimpleDocTemplate(str(out), pagesize=letter, leftMargin=.65*inch, rightMargin=.65*inch,
                           topMargin=.6*inch, bottomMargin=.6*inch,
-                          title="Docking Universal report").build(story)
+                          title="Docking Universal report").build(keep_report_headings(story))
         print(f"PDF report: {out}")
         return
 
-    result_number = section_number if workflow_is_exploratory else section_number + (2 if protocol and args.include_control_appendix else 1)
+    result_number = (section_number if full_study or workflow_is_exploratory else
+                     section_number + (2 if protocol and args.include_control_appendix else 1))
     result_heading = "Ligand docking results"
     story += [Paragraph(f"{result_number}. {result_heading}",styles["Heading1"])]
-    if at_a_glance:
+    if full_study:
+        scope = screening_protocol_scope(
+            protocol, summary_protocol_type, related_site_control, include_control_appendix=True)
+        story += [Paragraph(scope, section_lead), Spacer(1,6)]
+    regions_by_number = {
+        str(region.get('site_number', index)): display_region(region.get('box_label'))
+        for index, region in enumerate(protocol.get('docking_regions') or summary.get('selected_docking_regions') or [], 1)
+    }
+    compare_sites = full_study and any(len(result['sites']) > 1 for result in compound_results)
+    if compare_sites:
+        comparison_rows = [['Ligand', 'Search region', 'Best score (kcal/mol)', 'Top cluster', 'Poses in top cluster', 'Total clusters']]
+        for result in compound_results:
+            for position, site in enumerate(result['sites'], 1):
+                site_key = str(site['site'] or '').removeprefix('site_') or str(position)
+                region_label = regions_by_number.get(site_key) or f'Site {site_key}'
+                comparison_rows.append([result['name'], region_label, site['best_energy_kcal_per_mol'], site['top_cluster'],
+                                        site['top_cluster_population'], site['cluster_count'] or 'Unavailable'])
+        story += [Paragraph("Screening results by region", styles["Heading2"]),
+                  table(comparison_rows, [1.3*inch, 1.05*inch, 1.2*inch, .8*inch, 1.15*inch, 1.2*inch], compact=True),
+                  Spacer(1,4), Paragraph(
+                      f"Scoring function is {escape(scoring_function_label(score_engine))}. "
+                      "More negative scores rank higher within the recorded search.",
+                      styles["SmallDU"]), Spacer(1,8)]
+    if at_a_glance and not (compare_sites and len(compound_results) == 1):
         story += [
             Paragraph("Summary of docking results", styles["Heading2"]),
             table(at_a_glance, at_a_glance_widths, compact=len(compounds) > 1),
@@ -2920,7 +3160,6 @@ def main():
         if at_a_glance_note:
             story += [Spacer(1,4), Paragraph(at_a_glance_note, styles["SmallDU"])]
         story += [Spacer(1,10)]
-    shared_panel = first(args.study,["report/study_panels_AB.png"]) if len(compounds) == 1 else None
     inventory = read_json(args.study / "inputs" / "compound_library_inventory.json")
     inventory_rows = inventory.get("compounds", inventory.get("entries", []))
     inventory_by_id = {str(x.get("compound_id")): x for x in inventory_rows}
@@ -2957,30 +3196,16 @@ def main():
         site_number = compound.get("_site_number")
         site_suffix = f" | Docking site {site_number}" if site_number else ""
         caption_subject = f"{name}, docking site {site_number}" if site_number else name
-        summary_protocol_type = summary.get("protocol_type")
-        if related_site_control:
-            scope_text = ('Docking used the selected exploratory protocol. The known-ligand control covers only '
-                          + str(related_site_control.get('tested_box_label') or 'its tested region')
-                          + '; other selected sites or changed settings are not validated by that control.')
-        elif protocol:
-            scope_text = (
-                "Docking used the target-matched protocol established and approved by the control reported above."
-                if args.include_control_appendix
-                else "Docking used the existing approved target-matched protocol shown above."
-            )
-        elif summary_protocol_type == "control-validated":
-            scope_text = "Docking used the control-validated target-matched protocol identified above."
-        elif summary_protocol_type in {"ligand-guided-exploratory", "site-guided-exploratory"}:
-            scope_text = (
-                "Docking used the explicitly selected exploratory protocol identified above. "
-                "No target-specific bound-ligand pose-recovery control was supplied, so pose-recovery performance for this target was not evaluated."
-            )
-        else:
-            scope_text = "Docking used the configured protocol shown above. No target-specific bound-ligand control was supplied, so pose-recovery performance for this target was not evaluated."
-        result_subject = f"Ligand: {name}{site_suffix}"
-        story += [Paragraph(escape(result_subject),styles["Heading2"]),Paragraph(scope_text + " More favorable docking scores are more negative; RMSD and cluster population are separate measures.",styles["BodyText"]),Spacer(1,6)]
+        scope_text = screening_protocol_scope(
+            protocol, summary_protocol_type, related_site_control,
+            include_control_appendix=args.include_control_appendix)
+        region_label = regions_by_number.get(str(site_number)) if site_number else None
+        result_subject = f"Ligand: {name}{site_suffix}" + (f" ({region_label})" if region_label else "")
+        story.append(Paragraph(escape(result_subject), styles["Heading2"]))
+        if not full_study:
+            story += [Paragraph(scope_text + " More favorable docking scores are more negative; RMSD and cluster population are separate measures.", styles["BodyText"]), Spacer(1,6)]
         site_result = compound.get("_site_result")
-        if site_number or (len(report_compounds) > 1 and cid in compound_results_by_id):
+        if not compare_sites and (site_number or (len(report_compounds) > 1 and cid in compound_results_by_id)):
             ligand_result = dict(compound_results_by_id[cid])
             if site_number and site_result:
                 ligand_result.update(site_result)
@@ -2997,37 +3222,31 @@ def main():
             ]
         compound_root = args.study / "compounds" / cid
         analysis_root = Path(compound.get("_analysis_root", compound_root / "pose_analysis"))
-        panel = first(args.study,[f"report/{asset_id}_panels_AB.png",f"report/{asset_id}_panel_AB.png",f"report/compound_{asset_id}_panels_AB.png",f"report/{asset_id}_panel_A_clusters.png"])
-        if not panel:
-            panel = first(analysis_root,["*panels_AB*.png","*panel_AB*.png"])
-        if not panel:
-            panel = shared_panel
+        panel = checked_cluster_figure(first(cluster_figure_root, [f"{asset_id}_panels_AB.png"]),
+                                       SCREENING_CLUSTER_STYLE)
+        plotted_cluster_path = cluster_figure_root / f"{asset_id}_panel_A_clusters.csv"
         cluster_figure_number = None
         if panel:
             cluster_figure_number = figure_number
-            is_cluster_plot = panel.name.endswith("_panel_A_clusters.png")
-            caption = (
-                f"<b>Figure {figure_number}. Docking pose-cluster analysis for {caption_subject}.</b> "
-                "Docking score versus symmetry-aware, no-fit heavy-atom RMSD from the lowest-energy cluster representative in the receptor coordinate frame; point size denotes cluster population."
-                if is_cluster_plot else
-                f"<b>Figure {figure_number}. Docking pose-cluster analysis for {caption_subject}.</b> (A) Docking score versus symmetry-aware, no-fit heavy-atom RMSD from the lowest-energy cluster representative in the receptor coordinate frame; point size denotes cluster population. (B) Representative structures from the highlighted clusters, using matching cluster colors. Gray protein residues are the residues within 5 A of the displayed representative ligands."
-            )
-            plot_data = args.study / 'report' / f'{asset_id}_panel_A_clusters.csv'
-            if plot_data.is_file():
-                with plot_data.open(newline='') as handle:
+            caption = (f"<b>Figure {figure_number}. Docking pose-cluster analysis for {caption_subject}.</b> "
+                       "(A) Docking score versus symmetry-aware, no-fit heavy-atom RMSD from the lowest-energy "
+                       "cluster representative in the receptor coordinate frame. Point area shows cluster population "
+                       "on a logarithmic scale. (B) Representative structures from the highlighted clusters, using "
+                       "matching cluster colors. Gray protein residues are within 5 Å of the displayed ligands.")
+            if plotted_cluster_path.is_file():
+                with plotted_cluster_path.open(newline='') as handle:
                     unavailable = [r for r in csv.DictReader(handle) if r.get('rmsd_status') == 'unavailable']
                 if unavailable:
                     caption += (f" {len(unavailable)} representatives have no evaluable RMSD and appear "
                                 "in the separate N/A strip, retaining their global energy ranks and colors. "
                                 "N/A is not zero RMSD; different chemical states may lack a compatible atom mapping.")
-            story += [KeepTogether([image(panel,7.0,4.15),Spacer(1,5),Paragraph(caption,styles["SmallDU"])]),Spacer(1,4)]
+            story += [KeepTogether([image(panel),Spacer(1,5),Paragraph(caption,styles["SmallDU"])]),Spacer(1,4)]
             figure_number += 1
         # This table is deliberately read from Panel A's exported data, not
         # re-derived from a different summary.  It therefore lists the same
         # maximum 20 clusters, scores, RMSDs, and population values as the plot.
         rows=[["Rank","Cluster","Docking score","RMSD (A)","Population"]]
-        cluster_colors={1:"#d62728",2:"#1f77b4",3:"#d9a400"}
-        plotted_cluster_path = args.study / "report" / f"{asset_id}_panel_A_clusters.csv"
+        cluster_colors = dict(enumerate(RANK_COLOR_HEX, 1))
         if plotted_cluster_path.is_file():
             records=list(csv.DictReader(plotted_cluster_path.open(newline="")))
             records.sort(key=lambda r: int(r.get("energy_rank",999999)))
@@ -3038,31 +3257,32 @@ def main():
                     label=Paragraph(f'<font color="{cluster_colors[rank]}"><b>{label}</b></font>',styles["SmallDU"])
                 rows.append([rank,label,row.get("best_energy_kcal_per_mol","NA"),row.get("rmsd_angstrom","NA"),row.get("pose_count","NA")])
         if len(rows) > 1:
-            if protocol and args.include_control_appendix:
-                # The preceding summary panel can end exactly at a page
-                # boundary.  An unconditional PageBreak would then consume
-                # the newly opened page and leave it blank.  Reserve enough
-                # space for the cluster table and snapshot panel, but do
-                # nothing when ReportLab has already advanced to a fresh page.
-                story.append(docking_detail_section_break())
-            story += [Paragraph("Clusters represented in the docking plot",styles["Heading2"]),table(rows,[.6*inch,1.65*inch,1.45*inch,1.45*inch,1.35*inch],compact=True),Spacer(1,8)]
+            if full_study:
+                table_heading = f"{caption_subject} · clusters in Figure {cluster_figure_number}" if cluster_figure_number else f"{caption_subject} · plotted clusters"
+                supporting_tables.append(Paragraph(escape(table_heading), styles["Heading2"]))
+            else:
+                story.append(Paragraph("Clusters represented in the docking plot", styles["Heading2"]))
+            (supporting_tables if full_study else story).extend(
+                [table(rows, [.6*inch, 1.65*inch, 1.45*inch, 1.45*inch, 1.35*inch], compact=True), Spacer(1,8)]
+            )
         cluster_path = analysis_root / "cluster_summary.csv"
-        paired_manifest = read_json(args.study / 'report' / f'{asset_id}_paired_interactions.json')
+        paired_manifest = read_json(cluster_figure_root / f'{asset_id}_paired_interactions.json')
         pairs = paired_manifest.get('pairs', []) if paired_manifest.get('schema') == 'docking-universal-paired-interactions-v1' else []
         paired_images = []
         for pair in pairs:
             output = assets_output / f"{asset_id}_paired_{int(pair['energy_rank']):03d}.png"
-            diagram = Path(str(pair.get('diagram') or ''))
-            if approved_interaction_diagram(diagram) and combine_paired_interaction(pair, output):
-                paired_images.append((pair, output))
+            if not combine_paired_interaction(pair, output):
+                raise SystemExit(f"Current shared-legend interaction figure unavailable for {caption_subject}, cluster {pair['cluster_id']}.")
+            paired_images.append((pair, output))
         paired_complete = bool(pairs) and len(paired_images) == len(pairs)
         if paired_complete:
             for pair, paired_image in paired_images:
                 story += [KeepTogether([
                     Paragraph('Paired 3D and 2D interactions', styles['Heading2']),
-                    image(paired_image, 6.8, 4.1),
+                    image(paired_image),
                     Paragraph(f"<b>Figure {figure_number}. Cluster {pair['cluster_id']} representative for {caption_subject}.</b> "
-                              'The 3D and 2D views use the same retained representative. The ligand carbon color and border match the cluster; purple-blue residues are PLIP contacts and blue residues are other displayed binding-site residues. Lines show contacts; the 2D legend identifies interaction types.', styles['SmallDU']),
+                              'Both views show the same representative pose. The 3D ligand and border match the cluster color. '
+                              + paired_contact_figure_note(pair['diagram']), styles['SmallDU']),
                     Spacer(1, 6)])]
                 figure_number += 1
             if paired_manifest.get('missing_clusters'):
@@ -3071,9 +3291,21 @@ def main():
         if not paired_complete:
             story += [Paragraph("Paired interaction figures are unavailable for one or more representatives.",
                                 styles["SmallDU"]), Spacer(1, 6)]
-        story += [Paragraph("<b>Interpretation and limitations</b><br/>Docking scores are ranking estimates, not measured binding free energies. Rigid-receptor docking does not model induced fit. Cluster population and seed support describe computational convergence, not biological correctness. Protonation, tautomer, receptor preparation, and box choices can affect results. Experimental validation remains necessary.",styles["SmallDU"])]
-        if compound_index < len(report_items)-1:
-            story.append(PageBreak())
+        if not full_study:
+            story += [Paragraph("<b>Interpretation and limitations</b><br/>Docking scores are ranking estimates, not measured binding free energies. Rigid-receptor docking does not model induced fit. Cluster population and seed support describe computational convergence, not biological correctness. Protonation, tautomer, receptor preparation, and box choices can affect results. Experimental validation remains necessary.", styles["SmallDU"])]
+            if compound_index < len(report_items) - 1:
+                story.append(PageBreak())
+
+    if full_study:
+        story += [Paragraph("Interpretation and limitations", styles["Heading2"]),
+                  Paragraph("Docking scores rank poses under the recorded conditions. Experimental validation is needed to establish binding affinity. "
+                            "Cluster population and seed support describe convergence of the search. "
+                            "Rigid-receptor docking holds the receptor fixed, and results can depend on protonation, tautomer selection, receptor preparation, and the search box.",
+                            styles["BodyText"]), Spacer(1,8)]
+    supporting_tables = pdb_inventory_section() + supporting_tables
+    if supporting_tables:
+        story += [Paragraph(f"{result_number + 1}. Supporting tables", styles["Heading1"]), *supporting_tables]
+    methods_number = result_number + (2 if supporting_tables else 1)
 
     provenance = retain_used_report_methods(
         reproducibility_record(protocol, args.study, args.control), cavity, has_docking
@@ -3094,10 +3326,11 @@ def main():
         provenance_rows.append([
             Paragraph(item["role"], styles["SmallDU"]),
             Paragraph(item["software"], styles["SmallDU"]),
-            Paragraph(str(item["version"]), styles["SmallDU"]),
+            Paragraph(report_version_label(item["software"], item["version"]), styles["SmallDU"]),
         ])
     story += [
-        PageBreak(), Paragraph(f"{result_number + 1}. Reproducibility, software, and references", styles["Heading1"]),
+        *([] if full_study else [PageBreak()]),
+        Paragraph(f"{methods_number}. Reproducibility, software, and references", styles["Heading1"]),
         Paragraph(reproducibility_summary(provenance, cavity, has_docking), styles["BodyText"]),
         Spacer(1,8),
     ]
@@ -3121,7 +3354,7 @@ def main():
             Paragraph(f"<b>{verdict_text}</b>", styles["BodyText"]),
         ]
         comparison_rows = [["Software", "Protocol" if protocol.get('control_status')=='not_performed' else "Control", "New run", "Result"]]
-        comparison_rows += [[entry["software"], entry["control_version"], entry["new_run_version"], entry["status"]] for entry in version_check["entries"]]
+        comparison_rows += [[entry["software"], report_version_label(entry["software"], entry["control_version"]), report_version_label(entry["software"], entry["new_run_version"]), entry["status"]] for entry in version_check["entries"]]
         story += [Spacer(1,6), table(comparison_rows, [1.65*inch, 2.15*inch, 2.15*inch, 1.25*inch], compact=True), Spacer(1,10)]
     story += [
         Paragraph("Additional software used for analysis and reporting", styles["Heading2"]),
@@ -3130,7 +3363,7 @@ def main():
     ]
     story += scientific_reference_section(provenance["references"], styles)
 
-    SimpleDocTemplate(str(out),pagesize=letter,leftMargin=.65*inch,rightMargin=.65*inch,topMargin=.6*inch,bottomMargin=.6*inch,title="Docking Universal report").build(story)
+    SimpleDocTemplate(str(out),pagesize=letter,leftMargin=.65*inch,rightMargin=.65*inch,topMargin=.6*inch,bottomMargin=.6*inch,title="Docking Universal report").build(keep_report_headings(story))
     print(f"PDF report: {out}")
 
 if __name__ == "__main__": main()

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import tempfile
 import threading
 from contextlib import contextmanager
@@ -212,6 +213,7 @@ class JsonStudyStore:
         mutation: Callable[[StudyState], T],
         *,
         expected_revision: int | None = None,
+        archive_previous_setup: bool = False,
     ) -> tuple[StudyState, T]:
         """Atomically load, validate, mutate, and replace a study record."""
         with self._lock(study_id):
@@ -223,6 +225,17 @@ class JsonStudyStore:
                     f"Study {study_id} changed from revision {expected_revision} to {state.revision}"
                 )
             result = mutation(state)
+            if archive_previous_setup:
+                source = self.path_for(study_id)
+                archive = source.parent / "previous-setup-attempts" / f"revision-{state.revision}.json"
+                archive.parent.mkdir(exist_ok=True)
+                with tempfile.NamedTemporaryFile(dir=archive.parent, delete=False) as output:
+                    temporary = Path(output.name)
+                try:
+                    shutil.copyfile(source, temporary)
+                    os.replace(temporary, archive)
+                finally:
+                    temporary.unlink(missing_ok=True)
             state.revision += 1
             self._write_unlocked(state)
             return state, result

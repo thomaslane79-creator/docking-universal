@@ -15,6 +15,88 @@ SPEC.loader.exec_module(FIGURES)
 
 
 class MultiSiteReportFigureTests(unittest.TestCase):
+    def test_paired_screening_uses_highest_ranked_stereochemical_match(self):
+        from rdkit import Chem
+        from docking_universal.sdf_io import sdf_writer
+
+        with tempfile.TemporaryDirectory() as temporary:
+            analysis = Path(temporary)
+            (analysis / "cluster_summary.csv").write_text(
+                "energy_rank,cluster_id\n1,7\n2,4\n3,9\n"
+            )
+            paths = {}
+            for cluster_id, smiles in ((7, "C[C@H](O)F"), (4, "C[C@@H](O)F"), (9, "C[C@H](O)F")):
+                ligand = analysis / f"cluster_{cluster_id:03d}" / "representative.sdf"
+                ligand.parent.mkdir()
+                with sdf_writer(ligand) as writer:
+                    writer.write(Chem.MolFromSmiles(smiles))
+                paths[cluster_id] = ligand
+            self.assertEqual(FIGURES.docking_pair_paths(analysis, 4), (paths[4].parent, paths[4]))
+            self.assertEqual(FIGURES.docking_pair_paths(analysis, 9), (paths[9].parent, paths[7]))
+
+    def test_shared_cluster_compositor_checks_its_layout_and_saved_artwork(self):
+        from PIL import Image
+        from docking_universal.report_figure_style import (
+            CONTROL_CLUSTER_STYLE, SCREENING_CLUSTER_STYLE, checked_cluster_figure,
+        )
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            plot, overlay, output = (root / name for name in ("plot.png", "overlay.png", "combined.png"))
+            for path in (plot, overlay):
+                Image.new("RGB", (80, 60), "#f5f5f5").save(path)
+            plot.with_suffix(".csv").write_text(
+                "energy_rank,cluster_id,pose_count,best_energy_kcal_per_mol,rmsd_angstrom\n"
+                "1,5,15,-8.00,0.38\n"
+            )
+            output.write_bytes(b"legacy composite")
+            with self.assertRaisesRegex(SystemExit, "outdated or unverified layout"):
+                checked_cluster_figure(output, CONTROL_CLUSTER_STYLE)
+
+            FIGURES.combine_docking_cluster_panels(plot, overlay, output)
+            self.assertEqual(checked_cluster_figure(output, SCREENING_CLUSTER_STYLE), output)
+            with self.assertRaisesRegex(SystemExit, "outdated or unverified layout"):
+                checked_cluster_figure(output, CONTROL_CLUSTER_STYLE)
+            output.write_bytes(b"replaced artwork")
+            with self.assertRaisesRegex(SystemExit, "outdated or unverified layout"):
+                checked_cluster_figure(output, SCREENING_CLUSTER_STYLE)
+
+    def test_control_energy_tie_uses_the_chart_pose_interactions(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            control = Path(temporary)
+            analysis = control / "analysis"
+            report = control / "report"
+            reference = control / "ligand_experimental.sdf"
+            chart_pose = report / "control_overlay_pose_0001.sdf"
+            top_pose = control / "top_score_pose.sdf"
+            interactions = control / "top_ranked_interactions"
+            interactions.mkdir()
+            (interactions / "report.xml").touch()
+
+            def plot_clusters(analysis_root, panel, **options):
+                panel.with_suffix(".csv").write_text("cluster_id,lowest_energy_pose_id\n5,1\n")
+                return True
+
+            with (
+                mock.patch.object(FIGURES, "ensure_control_clusters", return_value=analysis),
+                mock.patch.object(FIGURES, "first", return_value=reference),
+                mock.patch.object(FIGURES, "plot_clusters", side_effect=plot_clusters),
+                mock.patch.object(FIGURES, "control_overlay_poses", return_value=([], [], {})),
+                mock.patch.object(FIGURES, "ensure_control_interactions",
+                                  return_value=[("top_ranked", interactions, top_pose, "UNL:Z:1")]),
+                mock.patch.object(FIGURES, "same_retained_pose",
+                                  side_effect=lambda first, second: (first, second) == (top_pose, chart_pose)),
+                mock.patch.object(FIGURES, "render_poseedit_plip2d", return_value=True) as render,
+                mock.patch.object(FIGURES, "write_pose_view") as write_view,
+                mock.patch.object(FIGURES, "build_control_paired_views", return_value=[]),
+            ):
+                FIGURES.build_control_figures(control, control / "protocol.json", None, None)
+
+            diagram = report / "control_energy_rank_1_plip2d.png"
+            render.assert_called_once_with(interactions, chart_pose, diagram, ligand_id="UNL:Z:1")
+            self.assertEqual(write_view.call_args.args[:2], (diagram, chart_pose))
+            self.assertEqual(write_view.call_args.kwargs["pose_id"], 1)
+
     def test_sparse_high_rank_pockets_keep_shared_unique_colors(self):
         from docking_universal.pocket_metadata import POCKET_COLORS, POCKET_COLOR_RGB, POCKET_COLOR_NAMES
         rows = [{'pocket_file': f'pocket{i}_atm.pdb', 'decision': 'selected', 'rank_order': str(i)}
@@ -38,7 +120,7 @@ class MultiSiteReportFigureTests(unittest.TestCase):
         self.assertNotEqual(colors['pocket12_atm.pdb'], colors['pocket1_atm.pdb'])
         self.assertNotEqual(colors['pocket12_atm.pdb'], FIGURES.EVIDENCE_GREEN)
 
-    def test_ligand_evidence_uses_pocket_name_or_unscored_b_name(self):
+    def test_ligand_evidence_uses_pocket_or_ligand_region_name(self):
         with tempfile.TemporaryDirectory() as temporary:
             cavity = Path(temporary)
             diagnostics = cavity / 'pockets.tsv'
@@ -53,7 +135,7 @@ class MultiSiteReportFigureTests(unittest.TestCase):
             groups = [{'site_identity': {'canonical_label': 'L1'}, 'pocket_recovery': {},
                        'representative_ligand': {'ligand': 'ABC', 'entry': '1ABC'}}]
             sites = FIGURES.overview_evidence(diagnostics, retained, groups, selected)
-            self.assertEqual([site['label'] for site in sites], ['P2', 'B1'])
+            self.assertEqual([site['label'] for site in sites], ['P2', 'L1'])
             self.assertEqual(sites[0]['member_numbers'], [2])
             self.assertTrue(FIGURES.plot_evidence_overview(diagnostics, retained, sites, cavity / 'plot.png'))
 
@@ -61,14 +143,28 @@ class MultiSiteReportFigureTests(unittest.TestCase):
         import matplotlib.pyplot as plt
         with tempfile.TemporaryDirectory() as temporary, mock.patch.object(plt, 'close'):
             cavity = Path(temporary)
-            sites = [{'label': 'B1', 'observations': [], 'member_numbers': []}]
+            sites = [{'label': 'L1', 'observations': [], 'member_numbers': []}]
             self.assertTrue(FIGURES.plot_evidence_overview(cavity / 'empty.tsv', [], sites, cavity / 'plot.png'))
             axis = plt.gcf().axes[0]
             self.assertEqual(len(axis.collections), 0)
             self.assertEqual([tick.get_text() for tick in axis.get_xticklabels()], [])
-            self.assertIn('Unscored ligand-only sites are shown in panel B',
-                          [text.get_text() for text in axis.texts])
+            self.assertEqual([text.get_text() for text in axis.texts],
+                             ['No scored pocket predictions'])
         plt.close('all')
+
+    def test_pocket_overview_uses_one_drawable_example_per_displayed_pocket(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            ligand = Path(temporary) / 'ligand.pdb'
+            ligand.touch()
+            examples = [{'path': ligand, 'description': description}
+                        for description in ('Deposited', 'Additional P1 match', 'P2 match', 'P3 match', 'Other ligand site')]
+            sites = [{'label': 'P1', 'observations': examples[:2]},
+                     {'label': 'P2', 'observations': [examples[2]]},
+                     {'label': 'P3', 'observations': [examples[3]]},
+                     {'label': 'L3', 'observations': [examples[4]]}]
+            regions = [{'box_label': 'P1'}, {'box_label': 'P2'}]
+            self.assertEqual(FIGURES.representative_overview_ligands(sites, regions, [1, 2, 3]),
+                             {'P1': examples[0], 'P2': examples[2], 'P3': examples[3]})
 
     def test_ligand_defined_region_preserves_merged_prediction_labels(self):
         note = FIGURES.approved_region_plot_note([{'box_label': 'B1',
@@ -426,7 +522,7 @@ class MultiSiteReportFigureTests(unittest.TestCase):
             with mock.patch.object(FIGURES, "plot_clusters", side_effect=plot), \
                     mock.patch.object(FIGURES, "materialize_cluster_representatives", return_value=[]), \
                     mock.patch.object(FIGURES, "render_overlay", side_effect=overlay), \
-                    mock.patch.object(FIGURES, "combine_panels", side_effect=combine), \
+                    mock.patch.object(FIGURES, "combine_docking_cluster_panels", side_effect=combine), \
                     mock.patch.object(FIGURES, "combine_cluster_snapshots", return_value=False), \
                     mock.patch.object(FIGURES, "render_poseedit_plip2d", return_value=False):
                 outputs = FIGURES.build_compound_figures(study, "pymol")
@@ -441,6 +537,34 @@ class MultiSiteReportFigureTests(unittest.TestCase):
             self.assertTrue(all(
                 colors == ("red", "marine", "gold") for colors in overlay_colors
             ))
+
+    def test_control_reexport_rejects_legacy_composite_without_retained_clusters(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            control = Path(temporary)
+            report = control / "report"
+            report.mkdir()
+            (report / "control_panels_AB.png").write_bytes(b"old composite")
+
+            with self.assertRaisesRegex(ValueError, "retained pose clusters are missing"):
+                FIGURES.refresh_control_landscape(control, control / "export")
+
+    def test_reexport_rejects_legacy_composite_without_retained_3d_panel(self):
+        with tempfile.TemporaryDirectory() as directory:
+            study = Path(directory)
+            analysis = study / 'compounds' / 'ligand' / 'pose_analysis'
+            analysis.mkdir(parents=True)
+            (analysis / 'cluster_summary.csv').write_text(
+                'energy_rank,cluster_id,best_energy_kcal_per_mol,pose_count\n1,1,-7.0,1\n'
+            )
+            report = study / 'report'
+            report.mkdir()
+            old = report / 'ligand_panels_AB.png'
+            old.write_bytes(b'previous composite')
+            with mock.patch.object(FIGURES, 'plot_clusters', return_value=True):
+                with self.assertRaisesRegex(ValueError, 'Retained 3D cluster representatives are missing'):
+                    FIGURES.refresh_docking_report_figures(study, study / 'export')
+            self.assertEqual(old.read_bytes(), b'previous composite')
+            self.assertFalse((study / 'export' / old.name).exists())
 
 
 if __name__ == "__main__":

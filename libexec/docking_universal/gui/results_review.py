@@ -5,6 +5,7 @@ from __future__ import annotations
 try:
     from .qt import QtCore, QtWidgets
     from .explanations import ExplanationLabel
+    from .navigation_table import NumericTableItem, enable_table_sorting
 except ImportError as exc:  # pragma: no cover - diagnosed by desktop runtime inventory
     QtCore = QtWidgets = None
     QT_IMPORT_ERROR = exc
@@ -13,13 +14,6 @@ else:
 
 
 if QtWidgets is not None:
-    class NumericTableItem(QtWidgets.QTableWidgetItem):
-        def __lt__(self, other):
-            try:
-                return float(self.data(QtCore.Qt.ItemDataRole.UserRole + 1)) < float(other.data(QtCore.Qt.ItemDataRole.UserRole + 1))
-            except (TypeError, ValueError):
-                return super().__lt__(other)
-
     class InteractionDiagramLabel(QtWidgets.QLabel):
         """Clickable PLIP diagram surface for 2D-to-3D pose synchronization."""
 
@@ -76,6 +70,7 @@ if QtWidgets is not None:
                 QtWidgets.QHeaderView.ResizeMode.ResizeToContents
             )
             screening_header.setStretchLastSection(True)
+            enable_table_sorting(self.screening_results)
 
             self.cluster_comparison = QtWidgets.QTableWidget(0, 9)
             self.cluster_comparison.setObjectName('cluster_comparison_table')
@@ -83,7 +78,7 @@ if QtWidgets is not None:
             self.cluster_comparison.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
             self.cluster_comparison.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
             self.cluster_comparison.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
-            self.cluster_comparison.setSortingEnabled(True)
+            enable_table_sorting(self.cluster_comparison)
             self.cluster_comparison.sortItems(0, QtCore.Qt.SortOrder.AscendingOrder)
             self.cluster_comparison.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
             self.cluster_comparison.horizontalHeader().setStretchLastSection(True)
@@ -195,7 +190,7 @@ if QtWidgets is not None:
 
             self.pose_results = QtWidgets.QTableWidget(0, 8)
             self.pose_results.setObjectName("expanded_pose_results")
-            self.pose_results.setSortingEnabled(True)
+            enable_table_sorting(self.pose_results)
             self.pose_results.sortItems(0, QtCore.Qt.SortOrder.AscendingOrder)
             self.pose_results.setHorizontalHeaderLabels((
                 "Pose", "Cluster", "Energy", "Representative", "Seed", "Conformer", "Model", "PLIP",

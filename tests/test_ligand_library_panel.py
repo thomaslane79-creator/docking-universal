@@ -158,6 +158,29 @@ class LigandLibraryPanelTests(unittest.TestCase):
         self.assertEqual(panel.selection()['record_ids'], [])
         panel.close()
 
+    def test_header_sorts_the_whole_library_and_keeps_checked_records(self):
+        from PyQt6.QtTest import QTest
+
+        panel = LigandLibraryPanel()
+        panel.set_library(self._library(123))
+        panel.resize(1000, 640)
+        panel.show()
+        QTest.qWait(10)
+        panel.table.item(3, 0).setCheckState(QtCore.Qt.CheckState.Checked)
+        panel.next_button.click()
+        header = panel.table.horizontalHeader()
+        position = QtCore.QPoint(header.sectionViewportPosition(2) + 5, header.height() // 2)
+        QTest.mouseClick(header.viewport(), QtCore.Qt.MouseButton.LeftButton, pos=position)
+        self.assertEqual(panel.page_number.value(), 1)
+        self.assertEqual(header.sortIndicatorSection(), 2)
+        if header.sortIndicatorOrder() == QtCore.Qt.SortOrder.AscendingOrder:
+            QTest.mouseClick(header.viewport(), QtCore.Qt.MouseButton.LeftButton, pos=position)
+        self.assertEqual(panel.table.item(0, 0).data(QtCore.Qt.ItemDataRole.UserRole), '122')
+        panel.next_button.click()
+        self.assertEqual(panel.table.item(0, 0).data(QtCore.Qt.ItemDataRole.UserRole), '72')
+        self.assertEqual(panel.selection()['record_ids'], ['3'])
+        panel.close()
+
     def test_ten_thousand_records_create_only_one_page_of_widgets(self):
         panel = LigandLibraryPanel()
         panel.set_library(self._library(10000))

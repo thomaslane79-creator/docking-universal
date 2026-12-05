@@ -88,7 +88,8 @@ def run_reviewed_control(args, *, libexec=None, runner=None):
     record = read_reviewed_control_inputs(args.reviewed_inputs, complex_path=args.complex,
         ligand_id=args.ligand_id, engine=args.engine, expected_sha256=args.reviewed_inputs_sha256)
     source = Path(record['assets']['source_pdb']['path'])
-    selected = selected_ligand_lines(source, args.ligand_id)
+    pdb_ligand_id = record.get("pdb_ligand_id", args.ligand_id)
+    selected = selected_ligand_lines(source, pdb_ligand_id)
     root = args.out.resolve()
     if root.exists():
         raise FileExistsError('Native control requires a fresh output directory; partial/completed work is retained')
@@ -134,7 +135,7 @@ def run_reviewed_control(args, *, libexec=None, runner=None):
     complex_path.write_text('\n'.join(protein + selected) + '\nEND\n', encoding='utf-8')
     if not args.no_visuals:
         runner([cli, 'depict2d', reference, '--out-dir', experimental / 'ligand_2d'])
-        resname, chain, position = args.ligand_id.split(':')
+        resname, chain, position = pdb_ligand_id.split(':')
         contacts = experimental / 'interactions'
         runner([cli, 'interactions', complex_path, '--out-dir', contacts,
                 '--plip-command', args.plip_command, '--skip-native-visuals', '--typed-ligand-sdf', reference,

@@ -116,6 +116,37 @@ class SiteFirstWorkflowTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'not parameterized'):
             request_from_study(state, FinalizationSettings(), self.root / 'final', exploratory_use_approved=True)
 
+    def test_related_ligands_can_define_sites_without_a_detector_or_bound_ligand(self):
+        from unittest.mock import patch
+
+        def retain_evidence(study_id, plan):
+            directory = plan.output_root / 'cavity' / 'pdb_site_evidence'
+            directory.mkdir()
+            box = {f'center_{axis}': 0 for axis in 'xyz'} | {f'size_{axis}': 22 for axis in 'xyz'}
+            observation = {'entry': '1ABC', 'ligand': 'BEN', 'evidence_class': 'same_protein'}
+            (directory / 'pdb_ligand_site_evidence.json').write_text(json.dumps({
+                'status': 'partial', 'ligand_site_groups': [
+                    {'site_number': 1, 'members': [observation], 'box': box,
+                     'site_identity': {'canonical_label': 'P2'},
+                     'pocket_recovery': {'best_matching_pocket': 2}},
+                ],
+            }))
+
+        with patch.object(self.runner, '_collect_pdb_pocket_evidence', side_effect=retain_evidence):
+            self.runner.start_preparation('test', {
+                'input_pdb': str(self.source), 'working_directory': str(self.root / 'work'),
+                'site_mode': 'related_ligands', 'pdb_pocket_evidence': 'related-structures',
+                'explore_sites_first': True,
+            }, request_id='related-only', expected_revision=self.store.load('test').revision)
+            state = self.wait(lambda s: bool(s.pending_decisions))
+        root = Path(state.workflow_data['site_exploration_root'])
+        self.assertEqual(read_exploration(root)['engine'], 'none')
+        provenance = json.loads((root / 'cavity/pocket_detection_provenance.json').read_text())
+        self.assertEqual(provenance['site_definition'], 'related_pdb_ligands')
+        self.assertEqual([candidate['id'] for candidate in state.workflow_data['pocket_candidates']], ['L1'])
+        self.assertFalse(any(item.kind == 'bound_ligand' for item in state.artifacts))
+        self.assertFalse(state.selected_pocket_ids)
+
     def test_new_study_can_reuse_a_folder_with_retained_site_review(self):
         old_review = self.root / 'work/Target_receptor_prep-site-review'
         old_review.mkdir(parents=True)
@@ -186,6 +217,60 @@ class SiteFirstWorkflowTests(unittest.TestCase):
                 'test', request_id='slow-start', expected_revision=state.revision)
         done = self.wait(lambda s: s.workflow_data.get('receptor_parameterization_status') == 'completed')
         self.assertEqual(done.jobs[-1].id, result['job_id'])
+
+    def test_visual_review_caches_can_finish_during_parameterization(self):
+        from unittest.mock import patch
+        from docking_universal.services.evidence_interactions import INPUT_CACHE_DIRECTORY, RELATED_CACHE_DIRECTORY
+        from docking_universal.services.pocket_space import CACHE_DIRECTORY
+        from docking_universal.services.preparation import ReceptorPreparationService
+
+        state = self.approve(self.explore())
+        cavity = Path(state.workflow_data['site_exploration_root']) / 'cavity'
+        caches = [Path(CACHE_DIRECTORY), Path(INPUT_CACHE_DIRECTORY),
+                  Path('pdb_site_evidence') / RELATED_CACHE_DIRECTORY]
+        logs = [cavity / cache / 'worker.log' for cache in caches]
+        for log in logs:
+            log.parent.mkdir(parents=True)
+            log.write_text('generating visualization')
+        run = ReceptorPreparationService.run
+
+        def finish_preview(service, *args, **kwargs):
+            for log in logs:
+                log.write_text('visualization complete')
+            return run(service, *args, **kwargs)
+
+        with patch.object(ReceptorPreparationService, 'run', finish_preview):
+            self.runner.prepare_reviewed_receptor(
+                'test', request_id='parameterize-with-preview', expected_revision=state.revision)
+            done = self.wait(lambda s: s.workflow_data.get('receptor_parameterization_status')
+                             in {'completed', 'failed'})
+
+        self.assertEqual(done.workflow_data['receptor_parameterization_status'], 'completed')
+        self.assertEqual(done.selected_pocket_ids, state.selected_pocket_ids)
+        self.assertEqual([log.read_text() for log in logs], ['visualization complete'] * len(logs))
+        for cache in caches:
+            self.assertFalse((Path(done.workflow_data['preparation_root']) / 'cavity' / cache).exists())
+
+    def test_changed_reviewed_box_still_fails_parameterization(self):
+        from unittest.mock import patch
+        from docking_universal.services.preparation import ReceptorPreparationService
+
+        state = self.approve(self.explore())
+        box = Path(next(artifact.path for artifact in state.artifacts if artifact.kind == 'docking_box'))
+        run = ReceptorPreparationService.run
+
+        def edit_box(service, *args, **kwargs):
+            box.write_text(box.read_text() + '\n# changed after approval\n')
+            return run(service, *args, **kwargs)
+
+        with patch.object(ReceptorPreparationService, 'run', edit_box):
+            self.runner.prepare_reviewed_receptor(
+                'test', request_id='parameterize-changed-box', expected_revision=state.revision)
+            done = self.wait(lambda s: s.workflow_data.get('receptor_parameterization_status')
+                             in {'completed', 'failed'})
+
+        self.assertEqual(done.workflow_data['receptor_parameterization_status'], 'failed')
+        self.assertIn('Reviewed site evidence changed during preparation', done.jobs[-1].error)
 
     def test_failure_keeps_box_review_without_automatic_retry(self):
         self.engine.write_text('#!/bin/sh\nmkdir -p Target_receptor_prep/receptor\n'

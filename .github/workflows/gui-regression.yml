@@ -29,4 +29,34 @@ jobs:
         shell: bash -el {0}
         env:
           QT_QPA_PLATFORM: offscreen
-        run: python validation/gui_regression.py
+        run: python -u validation/gui_regression.py
+
+  review_gate:
+    name: GUI regression review gate
+    needs: interactions
+    if: ${{ always() }}
+    runs-on: ubuntu-22.04
+    timeout-minutes: 5
+    steps:
+      - name: Report whether regression review is required
+        env:
+          MATRIX_RESULT: ${{ needs.interactions.result }}
+        shell: bash
+        run: |
+          if [[ "$MATRIX_RESULT" == success ]]; then
+            echo "All offscreen Qt platform jobs passed." >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          {
+            echo "## GUI regression review required"
+            echo
+            echo "The offscreen Qt matrix ended with status **$MATRIX_RESULT**."
+            echo
+            echo "Review the affected platform job logs for failed tests, setup errors, or timeouts."
+            echo "Record the cause and resolution on the pull request, then rerun the affected jobs."
+            echo "If a test expectation needs to change, review that change in the pull request."
+            echo "A successful matrix run clears this check."
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::error::The GUI matrix did not pass. Review the affected jobs and rerun."
+          exit 1

@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from ..runtime_inventory import discover_poseedit_runtime
+from ..application import setup_restart_blocker
 from ..state import JsonStudyStore, StudyState
 
 try:
@@ -29,7 +30,7 @@ try:
     from .application_host_controller import ApplicationHostController
     from .pocket_evidence import PocketEvidencePanel, conformation_summary
     from .pocket_plot import PocketScorePlot
-    from .navigation_table import NavigationTable
+    from .navigation_table import NavigationTable, enable_table_sorting, numeric_cell
     from .decision_dialog import DecisionDialog
     from .linked_pose_review import LinkedPosePanel, pose_view, control_view, write_comparison_report
     from .cluster_contacts import ClusterContactControls
@@ -142,6 +143,12 @@ if QtWidgets is not None:
             if self.session.study_id != study_id:
                 raise ValueError("ActiveStudySession study does not match this window")
             self.settings = settings or QtCore.QSettings("DockingUniversal", "Desktop")
+            self._full_resolution_pdf = QtGui.QAction("Full resolution", self)
+            self._full_resolution_pdf.setCheckable(True)
+            self._full_resolution_pdf.setChecked(self.settings.value("reports/full_resolution", False, type=bool))
+            self._full_resolution_pdf.toggled.connect(
+                lambda enabled: self.settings.setValue("reports/full_resolution", enabled)
+            )
             self.host_client = host_client
             self.host_controller = ApplicationHostController(
                 study_id, lambda: self.host_client,
@@ -183,7 +190,6 @@ if QtWidgets is not None:
             self.session.selectionChanged.connect(self._apply_session_selection)
             self.session.studyChanged.connect(self._schedule_session_refresh)
             self.session.viewerChanged.connect(self._apply_session_viewer_state)
-            self.session.detailChanged.connect(self._apply_session_detail)
             self.refresh()
             self.workspace_controller.restore_layout()
             # The review panel starts in the right-hand stack. A saved dock
@@ -206,6 +212,7 @@ if QtWidgets is not None:
             """Do not offer unaccepted Windows methods as if they were usable."""
             runtime = getattr(self.host_client, "runtime", {}) or {}
             self.study_setup_panel._coordinate_review_supported = bool(runtime.get('coordinate_site_review_supported'))
+            self.study_setup_panel._coordinate_p2rank_available = runtime.get('coordinate_p2rank_available', True)
             self.study_setup_panel._update_mode()
             self._refresh_input_preview_button()
             if not runtime.get("native_scientific_preview"):
@@ -227,26 +234,62 @@ if QtWidgets is not None:
             panel.set_native_capabilities(runtime)
 
         def _show_runtime_identity(self) -> None:
-            gui_version = QtCore.qVersion()
-            host_runtime = getattr(self.host_client, "runtime", {}) or {}
-            host_version = host_runtime.get("python_version", "unavailable")
-            host_environment = host_runtime.get("conda_environment") or "explicit interpreter"
-            viewer = self._viewer_runtime_label()
-            self.runtime_status = QtWidgets.QLabel(
-                f"GUI Qt {gui_version} · scientific host Python {host_version} "
-                f"({host_environment}) · {viewer}"
-            )
+            self.runtime_status = QtWidgets.QLabel()
             self.runtime_status.setObjectName("runtime_identity_status")
-            self.runtime_status.setToolTip(
-                "The scientific host remains isolated from the GUI. The structural viewer "
-                "may be embedded or use the companion fallback."
-            )
+            self.runtime_brand = QtWidgets.QWidget()
+            self.runtime_brand.setObjectName("docking_universal_status_brand")
+            self.runtime_brand.setAccessibleName("Docking Universal runtime details")
+            brand_layout = QtWidgets.QHBoxLayout(self.runtime_brand)
+            brand_layout.setContentsMargins(8, 3, 8, 3)
+            brand_layout.setSpacing(6)
+            self.runtime_logo = QtWidgets.QLabel(self.runtime_brand)
+            self.runtime_logo.setObjectName("docking_universal_status_logo")
+            brand_name = QtWidgets.QLabel("Docking Universal")
+            brand_name.setObjectName("docking_universal_status_name")
+            brand_font = brand_name.font()
+            if brand_font.pointSizeF() > 0:
+                brand_font.setPointSizeF(brand_font.pointSizeF() + 1)
+            else:
+                brand_font.setPixelSize(brand_font.pixelSize() + 1)
+            brand_name.setFont(brand_font)
+            self._runtime_logo_size = brand_name.fontMetrics().height() + 6
+            self._refresh_runtime_logo(self.palette())
+            QtWidgets.QApplication.instance().paletteChanged.connect(self._refresh_runtime_logo)
+            brand_layout.addWidget(self.runtime_logo)
+            brand_layout.addWidget(brand_name)
             self.reconnect_services_button = QtWidgets.QPushButton("Reconnect scientific host")
             self.reconnect_services_button.setObjectName("reconnect_scientific_host_button")
             self.reconnect_services_button.clicked.connect(self.reconnect_scientific_host)
             self.reconnect_services_button.setVisible(False)
-            self.statusBar().addPermanentWidget(self.reconnect_services_button)
-            self.statusBar().addPermanentWidget(self.runtime_status)
+            status_bar = self.statusBar()
+            footer = QtWidgets.QWidget()
+            footer_layout = QtWidgets.QHBoxLayout(footer)
+            footer_layout.setContentsMargins(6, 3, 16, 3)
+            footer_layout.setSpacing(14)
+            status_message = QtWidgets.QLabel(status_bar.currentMessage())
+            status_message.setObjectName("study_status_message")
+            status_message.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+            status_message.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred)
+            status_bar.messageChanged.connect(status_message.setText)
+            status_bar.messageChanged.connect(status_message.setToolTip)
+            footer_layout.addWidget(status_message, 1)
+            footer_layout.addWidget(self.runtime_brand)
+            # Use Qt's message timer while reserving a permanent area for the name.
+            status_bar.addPermanentWidget(footer, 1)
+            status_bar.addPermanentWidget(self.reconnect_services_button)
+            status_bar.addPermanentWidget(self.runtime_status)
+            self._show_connected_runtime_identity()
+
+        def _refresh_runtime_logo(self, palette):
+            from .branding import brand_mark_path
+
+            dark = palette.color(QtGui.QPalette.ColorRole.Window).lightnessF() < .5
+            size = self._runtime_logo_size
+            logo = QtGui.QIcon(str(brand_mark_path(dark=dark))).pixmap(
+                QtCore.QSize(size, size), self.devicePixelRatioF(),
+            )
+            self.runtime_logo.setPixmap(logo)
+            self.runtime_logo.setVisible(not logo.isNull())
 
         def _host_connected(self) -> bool:
             if self.host_client is None:
@@ -271,14 +314,16 @@ if QtWidgets is not None:
                 self.runtime_status.setStyleSheet(
                     "background:#8b1e1e;color:white;font-weight:bold;padding:4px"
                 )
+                self.runtime_status.show()
             else:
-                self.runtime_status.setStyleSheet("")
+                self.runtime_status.hide()
 
         def reconnect_scientific_host(self) -> None:
             if self.host_client is None or not hasattr(self.host_client, "restart"):
                 return
             self.reconnect_services_button.setEnabled(False)
             self.runtime_status.setText("Reconnecting the scientific application host…")
+            self.runtime_status.show()
             QtWidgets.QApplication.processEvents()
             try:
                 self.host_client.restart()
@@ -292,20 +337,24 @@ if QtWidgets is not None:
                 return
             self.reconnect_services_button.setVisible(False)
             self.reconnect_services_button.setEnabled(True)
+            self._apply_runtime_capabilities()
             self._show_connected_runtime_identity()
             self.refresh()
 
         def _show_connected_runtime_identity(self) -> None:
-            self._apply_runtime_capabilities()
             host_runtime = getattr(self.host_client, "runtime", {}) or {}
             host_version = host_runtime.get("python_version", "unavailable")
             host_environment = host_runtime.get("conda_environment") or "explicit interpreter"
             viewer = self._viewer_runtime_label()
-            self.runtime_status.setText(
+            details = (
                 f"GUI Qt {QtCore.qVersion()} · scientific host Python {host_version} "
                 f"({host_environment}) · {viewer}"
             )
+            self.runtime_brand.setToolTip(details)
+            self.runtime_brand.setAccessibleDescription(details)
+            self.runtime_status.clear()
             self.runtime_status.setStyleSheet("")
+            self.runtime_status.hide()
 
         def _build(self) -> None:
             self.automation_banner = QtWidgets.QLabel("AUTOMATED SCIENTIFIC DECISIONS")
@@ -321,11 +370,15 @@ if QtWidgets is not None:
             self.feedback_card = QtWidgets.QFrame()
             self.feedback_card.setObjectName("scientific_feedback_card")
             feedback_layout = QtWidgets.QVBoxLayout(self.feedback_card)
-            feedback_layout.setContentsMargins(8, 3, 8, 3)
-            feedback_layout.setSpacing(3)
-            self.feedback_message_row = QtWidgets.QBoxLayout(QtWidgets.QBoxLayout.Direction.TopToBottom)
+            feedback_layout.setContentsMargins(8, 2, 8, 2)
+            feedback_layout.setSpacing(2)
+            self.feedback_contents_row = QtWidgets.QBoxLayout(QtWidgets.QBoxLayout.Direction.LeftToRight)
+            self.feedback_contents_row.setSpacing(7)
+            self.feedback_message_row = QtWidgets.QBoxLayout(QtWidgets.QBoxLayout.Direction.LeftToRight)
+            self.feedback_message_row.setSpacing(7)
             self.feedback_heading = QtWidgets.QLabel("Scientific feedback")
             self.feedback_heading.setObjectName("scientific_feedback_heading")
+            self.feedback_heading.setWordWrap(True)
             feedback_font = self.feedback_heading.font()
             feedback_font.setBold(True)
             self.feedback_heading.setFont(feedback_font)
@@ -337,19 +390,19 @@ if QtWidgets is not None:
             )
             self.feedback_message_row.addWidget(self.feedback_heading)
             self.feedback_message_row.addWidget(self.feedback_text, 1)
-            feedback_layout.addLayout(self.feedback_message_row)
+            self.feedback_contents_row.addLayout(self.feedback_message_row, 1)
+            feedback_layout.addLayout(self.feedback_contents_row)
             self.stop_pdb_search_button = QtWidgets.QPushButton('Stop search and review results so far')
             self.stop_pdb_search_button.setToolTip('Finish the current structure, then review the evidence already collected. The search will be marked incomplete.')
             self.stop_pdb_search_button.clicked.connect(self.stop_pdb_evidence_search)
             self.stop_pdb_search_button.hide()
-            feedback_layout.addWidget(self.stop_pdb_search_button, alignment=QtCore.Qt.AlignmentFlag.AlignLeft)
             self.retry_site_button = QtWidgets.QPushButton('Restart site detection')
             self.retry_site_button.setObjectName('retry_site_detection')
             # The feedback card is light in both system themes; native dark-mode
             # button text otherwise becomes nearly invisible against it.
-            self.retry_site_button.setStyleSheet(
+            action_style = (
                 'QPushButton {color:#172b3a; background:#ffffff; '
-                'border:1px solid #6b7880; border-radius:4px; padding:5px 12px;}'
+                'border:1px solid #6b7880; border-radius:4px; padding:2px 8px;}'
                 'QPushButton:hover {background:#e7f1f9;}'
                 'QPushButton:disabled {color:#687780; background:#e4e8eb;}'
             )
@@ -358,30 +411,43 @@ if QtWidgets is not None:
             self.retry_site_button.hide()
             self.review_preparation_failure_button = QtWidgets.QPushButton('Review failure and model options…')
             self.review_preparation_failure_button.setObjectName('review_parameterization_failure_from_banner')
-            self.review_preparation_failure_button.setStyleSheet(self.retry_site_button.styleSheet())
             self.review_preparation_failure_button.clicked.connect(
                 lambda: self.review_receptor_changes())
             self.review_preparation_failure_button.hide()
-            recovery_actions = QtWidgets.QHBoxLayout()
-            recovery_actions.addWidget(self.review_preparation_failure_button)
-            recovery_actions.addWidget(self.retry_site_button)
-            recovery_actions.addStretch()
-            feedback_layout.addLayout(recovery_actions)
+            self.restart_setup_button = QtWidgets.QPushButton('Restart study setup…')
+            self.restart_setup_button.setToolTip('Return to Study setup to pick a different pocket search.')
+            self.restart_setup_button.clicked.connect(self.restart_study_setup)
+            self.restart_setup_button.hide()
+            self.feedback_actions = QtWidgets.QWidget()
+            self.feedback_action_row = QtWidgets.QBoxLayout(QtWidgets.QBoxLayout.Direction.LeftToRight, self.feedback_actions)
+            self.feedback_action_row.setContentsMargins(0, 0, 0, 0)
+            self.feedback_action_row.setSpacing(4)
+            for button in (self.stop_pdb_search_button, self.review_preparation_failure_button,
+                           self.retry_site_button, self.restart_setup_button):
+                button.setStyleSheet(action_style)
+                self.feedback_action_row.addWidget(button)
+            self.feedback_actions.hide()
+            self.feedback_contents_row.addWidget(
+                self.feedback_actions, alignment=QtCore.Qt.AlignmentFlag.AlignTop | QtCore.Qt.AlignmentFlag.AlignRight)
             self.running_indicator = QtWidgets.QProgressBar()
             self.running_indicator.setObjectName("central_running_indicator")
             self.running_indicator.setRange(0, 0)
             self.running_indicator.setTextVisible(False)
-            self.running_indicator.setFixedHeight(22)
+            self.running_indicator.setFixedHeight(8)
             self.running_indicator.setStyleSheet(
                 "QProgressBar {background:#c9dff1;border:1px solid #2478bd;"
-                "border-radius:4px;} QProgressBar::chunk {background:#2478bd;}"
+                "border-radius:3px;} QProgressBar::chunk {background:#2478bd;}"
             )
             self.running_indicator.hide()
-            feedback_layout.addWidget(self.running_indicator)
+            feedback_progress_row = QtWidgets.QHBoxLayout()
+            feedback_progress_row.setSpacing(7)
+            feedback_progress_row.addWidget(self.running_indicator, 1, QtCore.Qt.AlignmentFlag.AlignVCenter)
             self.running_elapsed = QtWidgets.QLabel()
             self.running_elapsed.setObjectName("central_running_elapsed")
             self.running_elapsed.hide()
-            feedback_layout.addWidget(self.running_elapsed)
+            feedback_progress_row.addWidget(self.running_elapsed)
+            feedback_layout.addLayout(feedback_progress_row)
+            self.feedback_card.installEventFilter(self)
             self.feedback_card.setStyleSheet(
                 "QFrame#scientific_feedback_card { background:#eef5ff; "
                 "border:1px solid #8bb7e8; border-radius:5px; }"
@@ -447,7 +513,8 @@ if QtWidgets is not None:
                 self.pose_review_controls = QtWidgets.QWidget()
                 pose_controls_layout = QtWidgets.QVBoxLayout(self.pose_review_controls)
                 pose_controls_layout.setContentsMargins(0, 0, 0, 0)
-                pose_controls_layout.addWidget(self.show_2d_interactions)
+                pose_options_row = QtWidgets.QHBoxLayout()
+                pose_options_row.addWidget(self.show_2d_interactions)
                 plip_row = QtWidgets.QHBoxLayout()
                 self.auto_plip_main = QtWidgets.QCheckBox('Automatically calculate PLIP interactions')
                 self.auto_plip_main.setChecked(getattr(self, '_auto_plip_enabled', True))
@@ -458,7 +525,9 @@ if QtWidgets is not None:
                 self.batch_plip_main = QtWidgets.QPushButton('Calculate PLIP for all clusters')
                 self.batch_plip_main.setToolTip('Calculate the lowest-energy representative of each cluster for the selected compound, reusing saved results.')
                 self.batch_plip_main.clicked.connect(self._toggle_cluster_plip_batch)
-                plip_row.addWidget(self.auto_plip_main)
+                pose_options_row.addWidget(self.auto_plip_main)
+                pose_options_row.addStretch()
+                pose_controls_layout.addLayout(pose_options_row)
                 plip_row.addWidget(self.calculate_plip_main)
                 plip_row.addWidget(self.batch_plip_main)
                 pose_controls_layout.addLayout(plip_row)
@@ -491,8 +560,10 @@ if QtWidgets is not None:
             self.candidates.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
             self.candidates.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
             self.candidates.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+            enable_table_sorting(self.candidates, show_row_numbers=True)
             self.candidates.itemDoubleClicked.connect(self._show_candidate_evidence_details)
             self.candidates.itemClicked.connect(self._center_clicked_candidate)
+            self.candidates.verticalHeader().sectionClicked.connect(self._center_candidate_row)
             self._candidate_evidence_dialogs = []
             self._site_expansion_dialog = None
             central = QtWidgets.QWidget()
@@ -561,30 +632,42 @@ if QtWidgets is not None:
             viewer_row.addWidget(self.decision_synopsis_button, 0, 6)
             viewer_row.addWidget(self.full_synopsis_button, 0, 7)
             viewer_row.setColumnStretch(1, 1)
-            viewer_row.addWidget(self.viewer_status, 1, 0, 1, 8)
+            viewer_row.addWidget(self.viewer_status, 2, 0, 1, 8)
             self.site_box_toggle = QtWidgets.QCheckBox('Search boxes')
             self.site_box_toggle.setObjectName('review_show_docking_boxes')
             self.site_box_toggle.setToolTip('Toggle the search boxes while keeping the selected pockets and ligands visible.')
             self.site_box_toggle.toggled.connect(self._apply_site_box_visibility)
             self.all_pockets_toggle = QtWidgets.QCheckBox('All pockets')
             self.all_pockets_toggle.setObjectName('review_show_all_pockets')
-            self.all_pockets_toggle.setToolTip('Show all available predicted pocket surfaces in 3D.')
+            self.all_pockets_toggle.setChecked(True)
+            self.all_pockets_toggle.setToolTip('Show all predicted pocket surfaces. Select one pocket to focus on it.')
             self.all_pockets_toggle.toggled.connect(self._update_all_pockets)
             self.site_box_toggle.toggled.connect(self._restore_unselected_pocket_overview)
-            pocket_controls = QtWidgets.QHBoxLayout()
+            self.pocket_controls = pocket_controls = QtWidgets.QHBoxLayout()
             pocket_controls.setSpacing(8)
             pocket_controls.addWidget(self.all_pockets_toggle)
+            self.hide_pockets_toggle = QtWidgets.QCheckBox('Hide all pockets')
+            self.hide_pockets_toggle.setToolTip('Hide pocket surfaces while keeping the site selection, ligands and search-box setting.')
+            self.hide_pockets_toggle.toggled.connect(self._update_hide_pockets)
+            pocket_controls.addWidget(self.hide_pockets_toggle)
             pocket_controls.addWidget(self.site_box_toggle)
             self.pocket_pan_toggle = QtWidgets.QCheckBox('Animate centering')
             self.pocket_pan_toggle.setObjectName('animate_pocket_centering')
             self.pocket_pan_toggle.setToolTip('Uncheck to center immediately when you click a pocket.')
             pocket_controls.addWidget(self.pocket_pan_toggle)
+            self.removed_residue_labels = QtWidgets.QCheckBox('Label removed residues')
+            self.removed_residue_labels.setChecked(True)
+            self.removed_residue_labels.setToolTip('Show labels next to removed-residue markers in the selected pocket.')
+            self.removed_residue_labels.toggled.connect(self._show_removed_residue_locations)
+            self.removed_residue_labels.hide()
+            pocket_controls.addWidget(self.removed_residue_labels)
             pocket_controls.addStretch()
             self.fit_receptor_button = QtWidgets.QPushButton('Fit receptor')
             self.fit_receptor_button.setToolTip('Center and fit the full receptor in the 3D view.')
             self.fit_receptor_button.clicked.connect(self._reset_receptor_fit)
             pocket_controls.addWidget(self.fit_receptor_button)
             viewer_row.addLayout(pocket_controls, 0, 2)
+            self.pymol_controls.installEventFilter(self)
             self.pymol_controls.hide()
             self.review_tabs.currentChanged.connect(self._review_mode_changed)
             self._review_mode_changed(self.review_tabs.currentIndex())
@@ -644,10 +727,7 @@ if QtWidgets is not None:
             self.focus_canvas_action.toggled.connect(self.set_canvas_focus_mode)
 
             self.scientific_detail_panel = ScientificDetailPanel()
-            self.detail = self.scientific_detail_panel.mode
             self.event_view = self.scientific_detail_panel.view
-            self.scientific_detail_panel.detailChanged.connect(self._detail_changed)
-            self.detail.setCurrentText(self.session.detail_level.title())
             self.log_view = QtWidgets.QPlainTextEdit()
             self.log_view.setReadOnly(True)
             self.report_list = QtWidgets.QListWidget()
@@ -679,21 +759,22 @@ if QtWidgets is not None:
             self.pocket_score_scroll.setWidgetResizable(True)
             self.pocket_score_scroll.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
             self.pocket_score_scroll.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
-            # Leave room for the full legend even when a horizontal scrollbar appears.
-            self.pocket_score_scroll.setFixedHeight(310)
+            self.pocket_score_scroll.setMinimumHeight(90)
             self.pocket_score_scroll.setWidget(self.pocket_score_plot)
-            self.pocket_score_plot.layoutHeightChanged.connect(
-                lambda height: self.pocket_score_scroll.setFixedHeight(height + 20))
             self.pocket_score_plot._adjust_plot_height()
+            self.pocket_score_scroll.setMaximumHeight(self.pocket_score_plot.height())
+            self.pocket_score_plot.layoutHeightChanged.connect(self.pocket_score_scroll.setMaximumHeight)
             self.pocket_graph_area = QtWidgets.QWidget()
             graph_layout = QtWidgets.QVBoxLayout(self.pocket_graph_area)
             graph_layout.setContentsMargins(0, 0, 0, 0)
-            graph_layout.addWidget(self.pocket_score_scroll)
+            graph_layout.setSpacing(4)
+            graph_layout.addWidget(self.pocket_score_scroll, 1)
             graph_actions = QtWidgets.QHBoxLayout()
+            graph_actions.setContentsMargins(6, 0, 6, 0)
+            graph_actions.setSpacing(4)
             self.pocket_graph_summary = QtWidgets.QLabel('Top 5 sites')
             self.pocket_graph_summary.setWordWrap(True)
-            graph_layout.addWidget(self.pocket_graph_summary)
-            graph_actions.addStretch(1)
+            graph_actions.addWidget(self.pocket_graph_summary, 1)
             self.show_selected_site_button = QtWidgets.QPushButton('Add selected site')
             self.show_selected_site_button.setToolTip('Add or remove the selected site from the main graph.')
             self.show_selected_site_button.clicked.connect(self._toggle_selected_site_on_graph)
@@ -729,11 +810,26 @@ if QtWidgets is not None:
             self.pocket_evidence_panel.ligandsRequested.connect(self.show_evidence_ligands)
             self.pocket_evidence_panel.selectionChanged.connect(self.sync_evidence_selection)
             self.pocket_evidence_page = QtWidgets.QWidget()
+            self.pocket_evidence_panel.paint_scope = self.pocket_evidence_page
             evidence_page_layout = QtWidgets.QVBoxLayout(self.pocket_evidence_page)
             evidence_page_layout.setContentsMargins(0, 0, 0, 0)
             evidence_page_layout.setSpacing(4)
-            evidence_page_layout.addWidget(self.pocket_graph_area)
-            evidence_page_layout.addWidget(self.pocket_evidence_panel, 1)
+            self.pocket_evidence_splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+            self.pocket_evidence_splitter.setObjectName("scientific_evidence_splitter")
+            self.pocket_evidence_splitter.addWidget(self.pocket_graph_area)
+            self.pocket_evidence_splitter.addWidget(self.pocket_evidence_panel)
+            self.pocket_evidence_splitter.setCollapsible(1, False)
+            self.pocket_evidence_splitter.setStretchFactor(0, 0)
+            self.pocket_evidence_splitter.setStretchFactor(1, 1)
+            self.pocket_evidence_splitter.setHandleWidth(8)
+            self.pocket_evidence_splitter.handle(1).setToolTip(
+                "Drag up to show more ligand rows. Drag down to enlarge the pocket plot."
+            )
+            self._evidence_split_restored = False
+            self.pocket_evidence_splitter.splitterMoved.connect(
+                lambda height, _index: self.settings.setValue("review/evidence_graph_height", height)
+            )
+            evidence_page_layout.addWidget(self.pocket_evidence_splitter, 1)
             self.pocket_evidence_actions = QtWidgets.QFrame()
             evidence_actions = QtWidgets.QVBoxLayout(self.pocket_evidence_actions)
             evidence_actions.setContentsMargins(6, 4, 6, 4)
@@ -741,7 +837,7 @@ if QtWidgets is not None:
             for control in (self.pocket_evidence_panel.note,
                             self.pocket_evidence_panel.supporting_toggle,
                             self.pocket_evidence_panel.additional_input_toggle,
-                            self.pocket_evidence_panel.fragment_toggle,
+                            self.pocket_evidence_panel.fragment_filter,
                             self.pocket_evidence_panel.render_2d_button):
                 self.pocket_evidence_panel.content_layout.removeWidget(control)
                 evidence_actions.addWidget(control)
@@ -974,6 +1070,7 @@ if QtWidgets is not None:
             )
             self.pose_review_mode.currentIndexChanged.connect(self._pose_review_mode_changed)
             self.pose_cluster_filter.currentIndexChanged.connect(self._apply_pose_cluster_filter)
+            self.pose_results.model().layoutChanged.connect(self._apply_pose_cluster_filter)
             self.interaction_diagram_choice.currentIndexChanged.connect(
                 self._show_selected_interaction_diagram
             )
@@ -984,6 +1081,7 @@ if QtWidgets is not None:
             self.interaction_zoom.currentIndexChanged.connect(self._interaction_zoom_changed)
             self.pose_results.itemSelectionChanged.connect(self._expanded_pose_selection_changed)
             self._add_report_menu(self.open_screen_report_button, self.open_screening_report)
+            self._add_study_report_choices(self.open_screen_report_button.menu())
             self.dock_more_button.clicked.connect(self._dock_more_compounds)
             self.choose_run_reports_button.clicked.connect(self.choose_run_reports)
             self.open_pose_session_button.clicked.connect(self.open_selected_pose_session)
@@ -997,6 +1095,11 @@ if QtWidgets is not None:
             )
 
         def eventFilter(self, watched, event):
+            if watched is getattr(self, 'feedback_card', None) and event.type() == QtCore.QEvent.Type.Resize:
+                self._layout_feedback_banner()
+            if (watched is getattr(self, 'pymol_controls', None)
+                    and event.type() in (QtCore.QEvent.Type.Resize, QtCore.QEvent.Type.LayoutRequest)):
+                self._layout_pocket_controls()
             linked_panel = getattr(self, 'linked_pose_panel', None)
             if linked_panel is not None and watched is linked_panel.detach_button:
                 if event.type() == QtCore.QEvent.Type.Show:
@@ -1004,6 +1107,42 @@ if QtWidgets is not None:
                 elif event.type() == QtCore.QEvent.Type.Hide:
                     self.open_interaction_diagram_button.show()
             return super().eventFilter(watched, event)
+
+        def _layout_pocket_controls(self):
+            grid = self.pymol_controls.layout()
+            pocket = self.pocket_controls
+            widths = [item.sizeHint().width() for index in range(grid.count())
+                      if (item := grid.itemAt(index)).widget() is not None
+                      and item.widget() is not self.viewer_status and not item.widget().isHidden()]
+            pocket_widths = [control.sizeHint().width() for index in range(pocket.count())
+                             if (control := pocket.itemAt(index).widget()) is not None and not control.isHidden()]
+            pocket_width = sum(pocket_widths) + max(0, len(pocket_widths) - 1) * pocket.spacing()
+            needed = pocket_width + sum(widths) + len(widths) * grid.horizontalSpacing()
+            row = int(bool(pocket_widths) and needed > self.pymol_controls.contentsRect().width())
+            if grid.getItemPosition(grid.indexOf(pocket))[0] != row:
+                grid.removeItem(pocket)
+                grid.addLayout(pocket, row, 0 if row else 2, 1, 8 if row else 1)
+
+        def _layout_feedback_banner(self):
+            """Keep the message and actions on one row when there's room."""
+            layout = self.feedback_action_row
+            buttons = [layout.itemAt(i).widget() for i in range(layout.count())]
+            widths = [button.sizeHint().width() for button in buttons if not button.isHidden()]
+            self.feedback_actions.setVisible(bool(widths))
+            action_width = sum(widths) + max(0, len(widths) - 1) * layout.spacing()
+            margins = self.feedback_card.layout().contentsMargins()
+            width = self.feedback_card.contentsRect().width() - margins.left() - margins.right()
+            heading_width = self.feedback_heading.fontMetrics().horizontalAdvance(self.feedback_heading.text())
+            message_width = heading_width + self.feedback_text.fontMetrics().averageCharWidth() * 19
+            directions = QtWidgets.QBoxLayout.Direction
+            inline = not widths or width >= message_width + action_width + self.feedback_contents_row.spacing() + 8
+            remaining = width - action_width if inline else width
+            for row, horizontal in ((self.feedback_contents_row, inline),
+                                    (self.feedback_message_row, remaining >= message_width),
+                                    (layout, action_width <= width)):
+                direction = directions.LeftToRight if horizontal else directions.TopToBottom
+                if row.direction() != direction:
+                    row.setDirection(direction)
 
         def _build_study_menu(self) -> None:
             menu = self.menuBar().addMenu("Study")
@@ -1016,6 +1155,10 @@ if QtWidgets is not None:
             self.open_study_action.setObjectName("open_study_action")
             self.new_study_action.triggered.connect(lambda: self._choose_another_study("create"))
             self.open_study_action.triggered.connect(lambda: self._choose_another_study("open"))
+            self.restart_setup_action = menu.addAction('Restart study setup…')
+            self.restart_setup_action.triggered.connect(self.restart_study_setup)
+            self.discard_study_action = menu.addAction('Remove unsaved study…')
+            self.discard_study_action.triggered.connect(self.discard_unsaved_study)
             menu.addSeparator()
             self.about_action = menu.addAction('About Docking Universal…')
             self.about_action.setObjectName('about_docking_universal_action')
@@ -1049,6 +1192,8 @@ if QtWidgets is not None:
 
         def _save_form_values(self) -> None:
             """Save reversible draft inputs, never scientific authorization."""
+            if getattr(self, '_leaving_reset_study', False):
+                return
             values = {
                 "setup/input_pdb": self.input_pdb.text(),
                 "setup/output_directory": self.output_directory.text(),
@@ -1059,8 +1204,11 @@ if QtWidgets is not None:
                 "setup/ligand_resname": self.study_setup_panel.ligand_value(),
                 "setup/ligand_identity": json.dumps(self.study_setup_panel.ligand_identity()),
                 "setup/reference_source_sha256": self._draft_reference_sha256 or '',
-                "setup/pocket_engine": self.pocket_engine.currentData(),
+                "setup/pocket_engine_choice": self.pocket_engine.currentData(),
                 "setup/predict_with_ligand": self.study_setup_panel.predict_with_ligand.isChecked(),
+                "setup/pdb_pocket_evidence": self.study_setup_panel.pdb_search_scope.currentData()
+                    if self.study_setup_panel.pdb_evidence.isChecked() else 'off',
+                "setup/maximum_ca_rmsd_angstrom": self.study_setup_panel.pdb_backbone_rmsd.value(),
                 "final/output_directory": self.final_output_directory.text(),
                 "final/engine": self.protocol_engine.currentData(),
                 "final/ph": self.protocol_ph.value(),
@@ -1089,38 +1237,41 @@ if QtWidgets is not None:
 
         def _restore_form_values(self) -> None:
             """Restore convenience inputs while requiring fresh approvals."""
+            restart_draft = self.state.workflow_data.get('restart_setup_draft') or {}
             self.settings.beginGroup(self._form_settings_group())
             try:
-                if not self.settings.childKeys() and not self.settings.childGroups():
+                if not restart_draft and not self.settings.childKeys() and not self.settings.childGroups():
                     return
                 if not self.state.workflow_data.get("study_setup"):
+                    def setup_value(key, default, value_type=str):
+                        return self.settings.value(f'setup/{key}', restart_draft.get(key, default), type=value_type)
+
                     self.output_directory.setText(
-                        self.settings.value("setup/output_directory", "", type=str)
+                        setup_value("output_directory", "")
                     )
-                    self.input_pdb.setText(self.settings.value("setup/input_pdb", "", type=str))
-                    self._restore_combo(
-                        self.site_mode, self.settings.value("setup/site_mode", "pockets", type=str)
-                    )
+                    self.input_pdb.setText(setup_value("input_pdb", ""))
+                    self._restore_combo(self.site_mode, setup_value("site_mode", "pockets"))
                     self.study_setup_panel.predict_with_ligand.setChecked(
-                        self.settings.value("setup/predict_with_ligand", False, type=bool)
+                        setup_value("predict_with_ligand", False, bool)
                     )
-                    self._restore_combo(
-                        self.study_pathway, self.settings.value("setup/pathway", "exploratory", type=str)
-                    )
-                    self._restore_combo(
-                        self.control_engine, self.settings.value("setup/control_engine", "vina", type=str)
-                    )
-                    self._restore_combo(
-                        self.control_tier, self.settings.value("setup/control_tier", "quick", type=str)
-                    )
+                    self._restore_combo(self.study_pathway, setup_value("pathway", "exploratory"))
+                    self._restore_combo(self.control_engine, setup_value("control_engine", "vina"))
+                    self._restore_combo(self.control_tier, setup_value("control_tier", "quick"))
+                    evidence_mode = setup_value("pdb_pocket_evidence", "related-structures")
+                    self.study_setup_panel.pdb_evidence.setChecked(evidence_mode != "off")
+                    self._restore_combo(self.study_setup_panel.pdb_search_scope, evidence_mode)
+                    self.study_setup_panel.pdb_backbone_rmsd.setValue(
+                        setup_value("maximum_ca_rmsd_angstrom", 2.5, float))
                     self.ligand_resname.setCurrentText(
                         self.settings.value("setup/ligand_resname", "", type=str)
                     )
-                    reference_hash = self.settings.value('setup/reference_source_sha256', '', type=str)
+                    draft_identity = restart_draft.get('ligand_identity') or {}
+                    reference_hash = setup_value('reference_source_sha256', '')
                     if reference_hash:
                         from ..services.molecule_inspection import verify_input
                         try:
-                            identity = json.loads(self.settings.value('setup/ligand_identity', '{}', type=str))
+                            identity = json.loads(self.settings.value(
+                                'setup/ligand_identity', json.dumps(draft_identity), type=str))
                             verify_input({'path': self.input_pdb.text().strip(), 'sha256': reference_hash})
                             self.detect_bound_ligands(quiet=True)
                             index = next(i for i in range(self.ligand_resname.count()) if self.ligand_resname.itemData(i) == identity)
@@ -1130,10 +1281,13 @@ if QtWidgets is not None:
                             self.ligand_resname.setCurrentIndex(-1)
                             self.ligand_resname.setEditText('')
                             self.statusBar().showMessage('The saved reference no longer matches the source. Choose a bound reference again.')
-                    self._restore_combo(
-                        self.pocket_engine,
-                        self.settings.value("setup/pocket_engine", "p2rank", type=str),
-                    )
+                    # Older drafts recorded the old default just like a manual
+                    # choice. Keep saved fpocket choices and migrate old P2Rank
+                    # drafts to Automatic unless a new choice has been saved.
+                    legacy_detector = self.settings.value("setup/pocket_engine", "auto", type=str)
+                    draft_detector = setup_value("pocket_engine_choice",
+                                                 "auto" if legacy_detector == "p2rank" else legacy_detector)
+                    self._restore_combo(self.pocket_engine, draft_detector)
                 self.final_output_directory.setText(
                     self.settings.value("final/output_directory", "", type=str)
                 )
@@ -1360,13 +1514,16 @@ if QtWidgets is not None:
             ):
                 return
             if self.viewer_coordinator.connected:
+                if not getattr(self, '_site_receptor_framed', False):
+                    self._show_removed_residue_locations()
+                    if self.all_pockets_toggle.isChecked():
+                        self._ensure_pocket_space()
                 self._frame_initial_site_receptor()
                 return
-            rows = self.candidates.selectionModel().selectedRows()
-            candidates = self.state.workflow_data.get("pocket_candidates", [])
-            if not rows or rows[0].row() >= len(candidates):
+            candidates = self._selected_candidates()
+            if not candidates:
                 return
-            candidate = candidates[rows[0].row()]
+            candidate = candidates[0]
             geometry = candidate.get("evidence", {}).get("geometry", {})
             if any(geometry.get(f"{field}_{axis}") is None
                    for field in ("center", "size") for axis in "xyz"):
@@ -1381,7 +1538,7 @@ if QtWidgets is not None:
             ):
                 return
             if self._connect_structure_review():
-                self._candidate_highlight_changed()
+                self._candidate_highlight_changed(initial_overview=True)
                 self._frame_initial_site_receptor()
 
         def _frame_initial_site_receptor(self):
@@ -1449,7 +1606,8 @@ if QtWidgets is not None:
                 panel.close_2d_button.hide()
                 panel.zoom_controls.show()
                 from .interaction_review_window import InteractionReviewWindow
-                window = InteractionReviewWindow(view, panel, self.viewer_widget, adapter, self)
+                window = InteractionReviewWindow(view, panel, self.viewer_widget, adapter, self,
+                                                 animation_control=self.smooth_site_pan)
                 window._return_to_full_pymol = return_to_full
                 window._return_to_full_pymol_tab = origin_tab
                 if return_to_full:
@@ -1504,7 +1662,8 @@ if QtWidgets is not None:
                     window.deleteLater()
                     if return_to_full:
                         def return_to_pymol():
-                            if self._paired_interaction_window is None and self._detached_structure_window is None:
+                            if (not getattr(self, '_leaving_reset_study', False)
+                                    and self._paired_interaction_window is None and self._detached_structure_window is None):
                                 self.open_full_pymol()
                                 restored_panel = getattr(self._detached_structure_window, 'study_panel', None)
                                 if restored_panel is not None and origin_tab is not None:
@@ -1867,12 +2026,24 @@ if QtWidgets is not None:
             self.right_review_stack.addWidget(self.pocket_evidence_page)
             self.right_review_stack.addWidget(self.results_review_panel)
             self.right_review_stack.addWidget(self.right_review_blank)
+            self.right_review_stack.currentChanged.connect(
+                lambda _index: QtCore.QTimer.singleShot(0, self._restore_pocket_evidence_height)
+            )
             self.pocket_evidence_dock.setWindowTitle("Scientific Evidence")
             self.pocket_evidence_dock.setMinimumWidth(320)
             self.pocket_evidence_dock.setWidget(self.right_review_stack)
             self.screening_results_dock.setWidget(QtWidgets.QWidget())
             self.screening_results_dock.hide()
             self.pocket_evidence_dock.show()
+
+        def _restore_pocket_evidence_height(self) -> None:
+            splitter = self.pocket_evidence_splitter
+            if self._evidence_split_restored or not splitter.isVisible():
+                return
+            self._evidence_split_restored = True
+            height = splitter.height() - splitter.handleWidth()
+            graph_height = min(self.settings.value("review/evidence_graph_height", 330, type=int), height // 2)
+            splitter.setSizes([graph_height, height - graph_height])
 
         def _stabilize_workflow_rail(self) -> None:
             """Keep stage changes from re-scaling the scientific workspace."""
@@ -2031,6 +2202,12 @@ if QtWidgets is not None:
             failed_job = latest_job if latest_job and latest_job.status.value in {
                 "failed", "cancelled", "interrupted",
             } else None
+            review_failure = None
+            if (state.completion_status.value == 'failed' and not failed_job and latest_job
+                    and latest_job.stage in {'site_exploration', 'preparation_and_pocket_detection'}):
+                review_failure = next((event.explanation for event in reversed(state.events)
+                    if event.type.value == 'stage_failed'
+                    and event.technical.get('component') == 'ProtocolWorkflowRunner'), None)
             can_retry_site = bool(failed_job and failed_job.stage == 'site_exploration'
                 and not state.active_job and not state.pending_decisions
                 and not any(job.stage == 'site_exploration' and job.status.value == 'completed' for job in state.jobs)
@@ -2060,6 +2237,16 @@ if QtWidgets is not None:
             self.retry_site_button.setToolTip('Start a new attempt with the retained scientific choices. Previous output and logs are kept.')
             self.retry_site_button.setVisible(can_retry_site or can_retry_initial or can_retry_preparation or can_retry_recorded)
             self.retry_site_button.setEnabled((can_retry_site or can_retry_initial or can_retry_preparation or can_retry_recorded) and self.host_controller.available)
+            restart_supported = bool((getattr(self.host_client, 'runtime', {}) or {}).get('restart_study_setup_supported'))
+            starting = any(getattr(self, flag, False) for flag in (
+                '_pocket_approval_pending', '_starting_control', '_starting_protocol', '_starting_screening'))
+            can_restart = restart_supported and setup_restart_blocker(state) is None
+            self.restart_setup_button.setVisible(can_restart and not starting)
+            self.restart_setup_button.setEnabled(self.host_controller.available)
+            self.restart_setup_action.setEnabled(can_restart and not starting and self.host_controller.available)
+            self.discard_study_action.setEnabled(bool(
+                restart_supported and setup_restart_blocker(state, require_setup=False) is None
+                and not starting and self.host_controller.available))
             can_review_failure = bool(
                 failed_job and failed_job.stage == 'receptor_parameterization'
                 and failed_job.status.value == 'failed' and not state.active_job
@@ -2163,6 +2350,9 @@ if QtWidgets is not None:
                     f"{failed_job.stage.replace('_', ' ').title()} {failed_job.status.value}. "
                     f"{_failure_summary(state, failed_job)}"
                 )
+            elif review_failure:
+                active_row = 1
+                next_action = review_failure
             elif regions_approved and not has_bundle:
                 active_row = 3
                 next_action = "Review the locked settings and finalize the report and .duprotocol bundle."
@@ -2236,8 +2426,9 @@ if QtWidgets is not None:
                 else "preparation" if preparation_started
                 else "setup"
             )
-            if phase != self._workflow_phase:
-                self._workflow_phase = phase
+            navigation_state = (phase, active_row)
+            if navigation_state != self._workflow_phase:
+                self._workflow_phase = navigation_state
                 self.workflow_navigation.setCurrentRow(active_row)
             self.next_required_action.setText(f"Next required action\n{next_action}")
             self._update_preparation_progress_panel(state)
@@ -2251,15 +2442,12 @@ if QtWidgets is not None:
                 feedback_heading = 'Receptor preparation could not start'
             elif failed_job and not screening_done:
                 feedback_heading = "Scientific stage did not complete"
+            elif review_failure:
+                feedback_heading = 'Docking-site review could not start'
             elif screening_done:
                 feedback_heading = "Screening complete — review the evidence"
             else:
                 feedback_heading = "Next scientific action"
-            direction = (QtWidgets.QBoxLayout.Direction.LeftToRight if pending_pockets
-                         else QtWidgets.QBoxLayout.Direction.TopToBottom)
-            if self.feedback_message_row.direction() != direction:
-                self.feedback_message_row.setDirection(direction)
-                self.feedback_message_row.setSpacing(9 if pending_pockets else 3)
             self.feedback_heading.setText(feedback_heading)
             self.feedback_text.setText('Review the evidence and approve docking regions.'
                                        if pending_pockets else next_action)
@@ -2279,7 +2467,7 @@ if QtWidgets is not None:
             feedback_colors = (
                 ("#fff1b8", "#c99a16") if pending_pockets
                 else ("#dceeff", "#2478bd") if running or preparing_review
-                else ("#fff1e8", "#c98963") if receptor_start_failed or (failed_job and not screening_done and not state.active_job)
+                else ("#fff1e8", "#c98963") if receptor_start_failed or review_failure or (failed_job and not screening_done and not state.active_job)
                 else ("#e8f6ec", "#64a878") if screening_done
                 else ("#eef5ff", "#8bb7e8")
             )
@@ -2293,6 +2481,7 @@ if QtWidgets is not None:
             # stylesheet repolishes child widgets and restarts their animation.
             if self.feedback_card.styleSheet() != feedback_style:
                 self.feedback_card.setStyleSheet(feedback_style)
+            self._layout_feedback_banner()
             active = state.active_job
             if active and active.stage == 'preparation_and_pocket_detection':
                 self._seen_running_preparations.add(active.id)
@@ -2327,6 +2516,8 @@ if QtWidgets is not None:
                 if previous_target == 'screening_results_dock':
                     self._results_presentation_deferred = True
             self._workflow_target = target
+            if target != previous_target and (target == 'central' or previous_target == 'central'):
+                self._show_removed_residue_locations()
             self._update_stage_review_visibility()
             browser = getattr(self._detached_structure_window, "study_panel", None)
             if browser is not None:
@@ -2403,6 +2594,8 @@ if QtWidgets is not None:
             self.pocket_pan_toggle.setVisible(pocket_review and self.viewer_coordinator is not None)
             self.fit_receptor_button.setVisible(pocket_review and callable(
                 getattr(getattr(self.viewer_coordinator, 'adapter', None), 'frame_receptor_overview', None)))
+            self.hide_pockets_toggle.setVisible(pocket_review and callable(
+                getattr(getattr(self.viewer_coordinator, 'adapter', None), 'set_pockets_hidden', None)))
             self.all_pockets_toggle.setVisible(pocket_review and callable(
                 getattr(getattr(self.viewer_coordinator, 'adapter', None), 'show_pocket_space', None)))
             self.candidates.setVisible(pocket_review)
@@ -2415,6 +2608,7 @@ if QtWidgets is not None:
             self.reset_view_button.setVisible(self.reset_view_button.isEnabled())
             self.decision_synopsis_button.setVisible(self.decision_synopsis_button.isEnabled())
             self.full_synopsis_button.setVisible(self.full_synopsis_button.isEnabled())
+            self._layout_pocket_controls()
 
         def _dock(self, title, widget, area, name):
             dock = QtWidgets.QDockWidget(title, self)
@@ -2526,8 +2720,7 @@ if QtWidgets is not None:
                 )
             else:
                 self.study_setup_panel.lock_notice.setText(
-                    "This source is part of the retained study record and is read-only. "
-                    "Create a new study to change it."
+                    "Study setup is locked for this attempt."
                 )
             self.input_pdb.setText(str(setup.get("input_structure") or setup.get("input_pdb") or ""))
             from ..services.coordinate_evidence import read_retained_evidence
@@ -2541,6 +2734,7 @@ if QtWidgets is not None:
             self._restore_combo(self.control_tier, setup.get("control_tier", "quick"))
             self._restore_combo(self.pocket_engine, setup.get("pocket_engine", "auto"))
             self.study_setup_panel.predict_with_ligand.setChecked(setup.get("predict_pockets_with_ligand", False))
+            self.study_setup_panel.pdb_backbone_rmsd.setValue(setup.get("maximum_ca_rmsd_angstrom", 2.0))
             self.study_setup_panel.pdb_evidence.setChecked(
                 setup.get("pdb_pocket_evidence", "related-structures") != "off"
             )
@@ -2747,6 +2941,10 @@ if QtWidgets is not None:
                             for job in state.jobs)
                 and not any(a.kind in {'prepared_receptor', 'protocol_bundle'} for a in state.artifacts)
                 and not state.workflow_data.get('latest_control_output'))
+            if failed_review and failed_preparation == state.jobs[-1]:
+                self.review_preparation_failure_button.setVisible(True)
+                self.review_preparation_failure_button.setEnabled(
+                    self.host_controller.available and not active and not pending)
             # A failed attempt leaves the user on progress. Keep the existing
             # exact-review action reachable there, with the same host gates as
             # setup; returning to an earlier step must not be required.
@@ -2826,10 +3024,14 @@ if QtWidgets is not None:
                     control_error = str(exc)
             description = "Review and approve sites first. No redocking has run."
             if control_preview:
-                extra = control_preview['untested_box_labels']
+                from ..pocket_metadata import ligand_only_display_label, region_display_labels
+                labels = region_display_labels(control_preview.get('selected_regions') or [])
+                extra = [labels.get(label, ligand_only_display_label(label)) for label in control_preview['untested_box_labels']]
+                recorded_site = control_preview['tested_box_label']
+                tested_site = labels.get(recorded_site, ligand_only_display_label(recorded_site))
                 description = (
                     f"Run {setup['engine']} pose recovery for {control_preview['ligand_id']} in "
-                    f"{control_preview['tested_box_label']} using the {setup['control_tier']} tier. "
+                    f"{tested_site} using the {setup['control_tier']} tier. "
                     "The reviewed receptor and box are reused; preparation and evidence lookup are not repeated. "
                     + ("Additional selected sites remain exploratory: " + ', '.join(extra) + '. '
                        "After the control, explicitly finalize an exploratory protocol to screen all selected sites."
@@ -2948,6 +3150,60 @@ if QtWidgets is not None:
             except Exception as exc:
                 QtWidgets.QMessageBox.warning(self, 'Cannot reopen site review', str(exc))
 
+        def restart_study_setup(self, _checked=False) -> None:
+            revision = self.state.revision
+            answer = QtWidgets.QMessageBox.question(
+                self, 'Restart study setup?',
+                'Return to Study setup and choose a different pocket search. '
+                'This starts a fresh attempt in the same study. Previous files and decisions will be retained in the attempt history.',
+                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.Cancel,
+                QtWidgets.QMessageBox.StandardButton.Cancel,
+            )
+            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
+            try:
+                self.host_controller.restart_study_setup(revision)
+            except Exception as exc:
+                QtWidgets.QMessageBox.warning(self, 'Could not restart study setup', str(exc))
+                self.refresh()
+                return
+            self._leave_reset_study()
+            self.studySwitchRequested.emit(self.study_id)
+
+        def discard_unsaved_study(self, _checked=False) -> None:
+            revision = self.state.revision
+            answer = QtWidgets.QMessageBox.question(
+                self, 'Remove unsaved study?',
+                'Remove this study from the study library? The input structure, previous output files, '
+                'and recoverable study record will stay on disk.',
+                QtWidgets.QMessageBox.StandardButton.Yes | QtWidgets.QMessageBox.StandardButton.Cancel,
+                QtWidgets.QMessageBox.StandardButton.Cancel,
+            )
+            if answer != QtWidgets.QMessageBox.StandardButton.Yes:
+                return
+            try:
+                self.host_controller.discard_unsaved_study(revision)
+            except Exception as exc:
+                QtWidgets.QMessageBox.warning(self, 'Could not remove study', str(exc))
+                self.refresh()
+                return
+            self._leave_reset_study()
+            from .study_launcher import choose_study
+            selected = choose_study(self.store, self.host_client, self)
+            if selected:
+                self.studySwitchRequested.emit(selected)
+            else:
+                self.close()
+
+        def _leave_reset_study(self) -> None:
+            self._leaving_reset_study = True
+            if self._input_preview_dialog is not None:
+                self._input_preview_dialog.close()
+            self._return_detached_structure()
+            self.refresh_timer.stop()
+            self.settings.remove(self._form_settings_group())
+            self.settings.sync()
+
         def approve_selected_regions(self, _checked=False, *, dialog_parent=None) -> None:
             dialog_parent = dialog_parent or self
             if getattr(self, '_pocket_approval_pending', False):
@@ -2955,8 +3211,8 @@ if QtWidgets is not None:
             if not self.host_controller.available:
                 return
             pending = [item for item in self.state.pending_decisions if item.kind == "select_pockets"]
-            rows = sorted({index.row() for index in self.candidates.selectionModel().selectedRows()})
-            if not pending or not rows:
+            selections = self._selected_candidate_ids()
+            if not pending or not selections:
                 QtWidgets.QMessageBox.warning(dialog_parent, "Selection required", "Select one or more docking regions first.")
                 return
             setup = self.state.workflow_data.get("study_setup") or {}
@@ -2973,8 +3229,6 @@ if QtWidgets is not None:
                     "ligands, and select one exact chain/residue instance before preparation.",
                 )
                 return
-            candidates = self.state.workflow_data.get("pocket_candidates", [])
-            selections = [str(candidates[row]["id"]) for row in rows]
             decision_id, rationale, revision = pending[0].id, self.rationale.text().strip(), self.state.revision
             self._pocket_approval_pending = True
             progress = QtWidgets.QProgressDialog('Saving your selected docking regions…', '', 0, 0, dialog_parent)
@@ -3628,9 +3882,7 @@ if QtWidgets is not None:
                     return
             ligand_resname = self.study_setup_panel.ligand_value()
             ligand_identity = self.study_setup_panel.ligand_identity()
-            site_first = bool((getattr(self.host_client, 'runtime', {}) or {}).get('coordinate_site_review_supported')
-                              and self.study_pathway.currentData() != 'control'
-                              and self.pocket_engine.currentData() in {'auto', 'p2rank'})
+            site_first = self.study_setup_panel.uses_coordinate_site_review()
             geostd_library = None if site_first else self.prepare_geostd_library(input_text, output_text)
             if not site_first and not geostd_library:
                 return
@@ -3655,6 +3907,7 @@ if QtWidgets is not None:
                     "meeko_template_file": self._prepared_meeko_template_file,
                     "pocket_engine": self.pocket_engine.currentData(),
                     "predict_pockets_with_ligand": self.study_setup_panel.predict_with_ligand.isChecked(),
+                    "maximum_ca_rmsd_angstrom": self.study_setup_panel.pdb_backbone_rmsd.value(),
                     "pdb_pocket_evidence": (
                         self.study_setup_panel.pdb_search_scope.currentData() if self.study_setup_panel.pdb_evidence.isChecked() else "off"
                     ),
@@ -3681,6 +3934,8 @@ if QtWidgets is not None:
                     "one docking box.",
                 )
                 return
+            if self.site_mode.currentData() == 'related_ligands':
+                ligand_resname, ligand_identity = '', {}
             payload = {
                 "input_pdb": input_text,
                 "working_directory": output_text,
@@ -3690,7 +3945,7 @@ if QtWidgets is not None:
                 "ligand_residue_number": ligand_identity.get("residue_number") or None,
                 "ligand_insertion_code": ligand_identity.get("insertion_code", ""),
                 "ligand_altloc": ligand_identity.get("altloc", ""),
-                "feedback_level": self.detail.currentText().lower().replace("teaching", "verbose").replace("technical", "verbose"),
+                "feedback_level": "guided",
                 "cavity_mode": 1,
                 "max_pockets": 0,  # No count cutoff; review all eligible regions.
                 "center_mode": "deepest",
@@ -3700,6 +3955,7 @@ if QtWidgets is not None:
                                                  self.study_setup_panel.predict_with_ligand.isChecked()),
                 "geostd_library": geostd_library,
                 "meeko_template_file": self._prepared_meeko_template_file,
+                "maximum_ca_rmsd_angstrom": self.study_setup_panel.pdb_backbone_rmsd.value(),
                 "pdb_pocket_evidence": (
                     self.study_setup_panel.pdb_search_scope.currentData() if self.study_setup_panel.pdb_evidence.isChecked() else "off"
                 ),
@@ -3766,6 +4022,7 @@ if QtWidgets is not None:
                 return  # The retained error and manual review button remain available.
             guidance = preview.get('recovery_guidance') or {}
             if guidance.get('diagnosis_code') not in {
+                    'repair_geometry',
                     'unsupported_element', 'unsupported_charge_assignment', 'linked_components',
                     'cofactor_template', 'modified_residue', 'component_template',
                     'residue_template', 'nucleic_acid_template', 'connectivity_construction',
@@ -4518,6 +4775,7 @@ if QtWidgets is not None:
                 return
             try:
                 self.viewer_coordinator.reset_report_view()
+                self._show_removed_residue_locations()
             except Exception as exc:
                 self._viewer_failed(exc)
                 QtWidgets.QMessageBox.critical(self, "Report view could not be restored", str(exc))
@@ -4537,12 +4795,7 @@ if QtWidgets is not None:
             candidates = self.state.workflow_data.get("pocket_candidates", [])
             selected_values = ()
             if decision.kind == "select_pockets":
-                rows = self.candidates.selectionModel().selectedRows()
-                selected = [
-                    candidates[index.row()] for index in rows
-                    if index.row() < len(candidates)
-                ]
-                selected_values = tuple(str(item.get("id")) for item in selected)
+                selected_values = tuple(self._selected_candidate_ids())
             evidence = {"candidates": candidates} if candidates else {}
             deposited = decision.payload.get("deposited_mmcif_evidence")
             if deposited:
@@ -4584,7 +4837,67 @@ if QtWidgets is not None:
                 return
             self._open_path(Path(report.path))
 
+        def _update_hide_pockets(self, hidden):
+            self.all_pockets_toggle.setEnabled(not hidden)
+            browser = getattr(getattr(self, '_detached_structure_window', None), 'study_panel', None)
+            if browser is not None:
+                with QtCore.QSignalBlocker(browser.hide_pockets_toggle):
+                    browser.hide_pockets_toggle.setChecked(hidden)
+            adapter = getattr(self.viewer_coordinator, 'adapter', None)
+            self._show_removed_residue_locations()
+            update = getattr(adapter, 'set_pockets_hidden', None)
+            if callable(update) and self.viewer_coordinator.connected:
+                try:
+                    update(hidden)
+                    if not hidden:
+                        self._ensure_pocket_space()
+                except (OSError, RuntimeError, ValueError) as exc:
+                    self.viewer_status.setText(f'Could not change pocket visibility: {exc}')
+
+        def _show_removed_residue_locations(self, *_args):
+            adapter = getattr(self.viewer_coordinator, 'adapter', None)
+            show = getattr(adapter, 'show_removed_residue_markers', None)
+            markers = []
+            connected = callable(show) and self.viewer_coordinator.connected
+            focused = (getattr(self, '_workflow_target', None) == 'central'
+                       and not self.all_pockets_toggle.isChecked() and not self.hide_pockets_toggle.isChecked()
+                       and getattr(self, '_paired_interaction_window', None) is None
+                       and not getattr(self, '_linked_pose_active', False))
+            if connected and focused:
+                candidates = getattr(self, '_rendered_pocket_candidates', [])
+                selected = self._selected_candidate_ids()
+                if len(selected) == 1:
+                    candidate = next((item for item in candidates if str(item['id']) == selected[0]), {})
+                    review = (candidate.get('evidence') or {}).get('receptor_model_review') or {}
+                    markers = [
+                        {'label': f"Removed {residue['residue']} {residue['chain'] or '(blank)'}:{residue['number']}",
+                         'position': residue['original_position']}
+                        for residue in review.get('residues', [])
+                        if residue.get('removed') and residue.get('inside_box')
+                        and residue.get('original_position') is not None
+                    ]
+            self.removed_residue_labels.setVisible(bool(markers))
+            browser = getattr(getattr(self, '_detached_structure_window', None), 'study_panel', None)
+            detached_labels = getattr(browser, 'removed_residue_labels', None)
+            if detached_labels is not None:
+                detached_labels.setVisible(bool(markers))
+            if not connected or (not markers and not getattr(self, '_removed_residue_locations_shown', False)):
+                return
+            try:
+                show(markers, labels_visible=self.removed_residue_labels.isChecked())
+                self._removed_residue_locations_shown = bool(markers)
+            except (OSError, RuntimeError, ValueError) as exc:
+                self.statusBar().showMessage(f'Could not display removed residue locations: {exc}', 6000)
+
         def _apply_site_box_visibility(self, *_args):
+            self._show_removed_residue_locations()
+            adapter = getattr(self.viewer_coordinator, 'adapter', None)
+            hide = getattr(adapter, 'set_pockets_hidden', None)
+            if self.hide_pockets_toggle.isChecked() and callable(hide) and self.viewer_coordinator.connected:
+                try:
+                    hide(True)
+                except (OSError, RuntimeError, ValueError) as exc:
+                    self.viewer_status.setText(f'Could not hide pockets: {exc}')
             browser = getattr(getattr(self, '_detached_structure_window', None), 'study_panel', None)
             if browser is not None:
                 browser._update_box_visibility()
@@ -4617,13 +4930,23 @@ if QtWidgets is not None:
             elif not self.candidates.selectionModel().hasSelection():
                 self._apply_site_box_visibility()
                 return
+            self._show_removed_residue_locations()
             self._ensure_pocket_space()
 
-        def _candidate_highlight_changed(self, *, clear_empty_overlays=False) -> None:
+        def _focus_single_pocket(self, rows):
+            if len(rows) != 1 or not self.all_pockets_toggle.isChecked() or self.hide_pockets_toggle.isChecked():
+                return False
+            with QtCore.QSignalBlocker(self.all_pockets_toggle):
+                self.all_pockets_toggle.setChecked(False)
+            return True
+
+        def _candidate_highlight_changed(self, *, clear_empty_overlays=False, initial_overview=False) -> None:
             self._close_interaction_review()
             from ..services.pdb_lookup_status import lookup_status_for_state
             self.pocket_evidence_panel.set_lookup_status(lookup_status_for_state(self.state))
             rows = sorted(self.candidates.selectionModel().selectedRows(), key=lambda row: row.row())
+            if not initial_overview:
+                self._focus_single_pocket(rows)
             self._update_candidate_review_action()
             if rows or clear_empty_overlays:
                 adapter = getattr(self.viewer_coordinator, 'adapter', None)
@@ -4640,24 +4963,26 @@ if QtWidgets is not None:
                 if self.all_pockets_toggle.isChecked():
                     self._ensure_pocket_space()
                 return
-            candidates = self.state.workflow_data.get("pocket_candidates", [])
-            if rows[0].row() >= len(candidates):
+            candidates = self._selected_candidates()
+            if not candidates:
                 return
-            candidate = candidates[rows[0].row()]
+            candidate = candidates[0]
             if getattr(self, 'cluster_contact_controls', None) is not None:
                 self.cluster_contact_controls.hide()
             self.pocket_score_plot.set_selected(candidate['id'])
             self.full_pocket_score_plot.set_selected(candidate['id'])
             self._update_pocket_graph_summary()
             from ..services.preparation_site_issues import candidate_with_model_change_review
-            self.pocket_evidence_panel.set_candidate(candidate_with_model_change_review(self.state, candidate))
+            presented = candidate_with_model_change_review(self.state, candidate, include_original_positions=True)
+            label = self.pocket_score_plot.display_labels.get(str(candidate['id']))
+            self.pocket_evidence_panel.set_candidate(dict(presented, display_label=label))
             if not self.viewer_coordinator:
                 return
             if not self.viewer_coordinator.connected:
                 self.open_selected_candidate_review()
                 return
             try:
-                selected_ids = [str(candidates[row.row()]['id']) for row in rows if row.row() < len(candidates)]
+                selected_ids = [str(item['id']) for item in candidates]
                 if len(selected_ids) > 1:
                     self.viewer_coordinator.show_candidates(self.state, selected_ids)
                 else:
@@ -4670,12 +4995,13 @@ if QtWidgets is not None:
                     if (candidate.get('evidence') or {}).get('kind') == 'ligand_defined':
                         self._show_selected_site_ligands([candidate])
                 else:
-                    self._show_selected_site_ligands([candidates[row.row()] for row in rows if row.row() < len(candidates)])
+                    self._show_selected_site_ligands(candidates)
             except Exception as exc:
                 self.viewer_status.setText(f"Candidate display failed: {exc}")
 
         def _show_selected_site_ligands(self, candidates):
             """Display one retained ligand for each selected ligand-defined site."""
+            from ..pocket_metadata import candidate_display_label
             from ..services.molecule_inspection import split_component_observations, ligand_display_role
             records = []
             for candidate in candidates:
@@ -4690,7 +5016,7 @@ if QtWidgets is not None:
                 choices = ([(reference, identity.get('resname'))] if reference else []) + [
                     (item.get('aligned_ligand_pdb'), item.get('compound_name') or item.get('ligand_name') or item.get('ligand'))
                     for item in observations if ligand_display_role(item) != 'fragment_screening']
-                site_label = str(candidate.get('label') or candidate.get('id') or '')
+                site_label = self.pocket_score_plot.display_labels.get(str(candidate['id'])) or candidate_display_label(candidate)
                 choice = next(((str(Path(value).resolve()),
                                 f"{site_label} · {name}" if name and site_label else str(name or site_label))
                                for value, name in choices if value and Path(value).is_file()), None)
@@ -4725,7 +5051,7 @@ if QtWidgets is not None:
             if other_evidence:
                 site_word = 'site has' if other_evidence == 1 else 'sites have'
                 self.pocket_graph_summary.setText(
-                    f'{other_evidence} other {site_word} possible ligand evidence. Select “Show all sites…” to review.' + selected_note)
+                    f'{other_evidence} other {site_word} possible ligand evidence.' + selected_note)
                 self.pocket_graph_summary.setStyleSheet('QLabel {color:#754600; background:#fff1b8; padding:4px;}')
             else:
                 self.pocket_graph_summary.setText(f'Showing {shown} of {total} sites · top 5 and added sites' + selected_note
@@ -4751,17 +5077,23 @@ if QtWidgets is not None:
             self.full_pocket_graph_dialog.activateWindow()
 
         def _center_clicked_candidate(self, item):
-            if item.isSelected():
-                candidates = self.state.workflow_data.get('pocket_candidates', [])
-                if item.row() < len(candidates):
+            self._center_candidate_row(item.row())
+
+        def _center_candidate_row(self, row):
+            if self.candidates.selectionModel().isRowSelected(row):
+                candidate = self._candidate_at_row(row)
+                if candidate is not None:
                     if self.viewer_coordinator and not self.viewer_coordinator.connected:
                         self.open_selected_candidate_review()
-                    self._center_candidate(candidates[item.row()])
+                    self._center_candidate(candidate)
 
         def _center_candidate(self, candidate):
             from ..pocket_metadata import candidate_pocket_number
 
             adapter = getattr(self.viewer_coordinator, 'adapter', None)
+            if self._focus_single_pocket(self.candidates.selectionModel().selectedRows()):
+                self._show_removed_residue_locations()
+                self._ensure_pocket_space()
             rank = candidate_pocket_number(candidate)
             animate = self.smooth_site_pan.isChecked()
             center_pocket = getattr(adapter, 'center_pocket', None)
@@ -4784,15 +5116,47 @@ if QtWidgets is not None:
                     self.statusBar().showMessage(f'Could not center the selected region: {exc}', 6000)
 
         def _select_plotted_candidate(self, candidate_id: str) -> None:
-            for row, candidate in enumerate(self.state.workflow_data.get("pocket_candidates", [])):
-                if str(candidate["id"]) == candidate_id:
-                    blocker = QtCore.QSignalBlocker(self.candidates)
-                    self.candidates.clearSelection()
-                    self.candidates.selectRow(row)
-                    del blocker
-                    self._candidate_highlight_changed()
-                    self._center_candidate(candidate)
-                    return
+            candidate = next((item for item in self.state.workflow_data.get("pocket_candidates", [])
+                              if str(item["id"]) == candidate_id), None)
+            if candidate is not None:
+                self._select_candidate_ids({candidate_id})
+                self._candidate_highlight_changed()
+                self._center_candidate(candidate)
+
+        def _candidate_id_at_row(self, row):
+            item = self.candidates.item(row, 0)
+            return item.data(QtCore.Qt.ItemDataRole.UserRole) if item else None
+
+        def _candidate_at_row(self, row):
+            identity = self._candidate_id_at_row(row)
+            return next((item for item in self.state.workflow_data.get('pocket_candidates', [])
+                         if str(item['id']) == identity), None)
+
+        def _selected_candidate_ids(self):
+            rows = self.candidates.selectionModel().selectedRows()
+            selected = {self._candidate_id_at_row(row.row()) for row in rows}
+            return [str(candidate['id']) for candidate in self.state.workflow_data.get('pocket_candidates', [])
+                    if str(candidate['id']) in selected]
+
+        def _selected_candidates(self):
+            by_id = {str(item['id']): item for item in self.state.workflow_data.get('pocket_candidates', [])}
+            return [by_id[identity] for identity in self._selected_candidate_ids() if identity in by_id]
+
+        def _select_candidate_ids(self, identities):
+            table = self.candidates
+            with QtCore.QSignalBlocker(table):
+                table.clearSelection()
+                selection = table.selectionModel()
+                first = None
+                for row in range(table.rowCount()):
+                    if self._candidate_id_at_row(row) in identities:
+                        index = table.model().index(row, 0)
+                        selection.select(index,
+                            QtCore.QItemSelectionModel.SelectionFlag.Select | QtCore.QItemSelectionModel.SelectionFlag.Rows)
+                        if first is None:
+                            first = index
+                if first is not None:
+                    selection.setCurrentIndex(first, QtCore.QItemSelectionModel.SelectionFlag.NoUpdate)
 
         def _update_candidate_review_action(self) -> None:
             rows = self.candidates.selectionModel().selectedRows()
@@ -4826,9 +5190,7 @@ if QtWidgets is not None:
                 self._site_expansion_dialog.raise_()
                 self._site_expansion_dialog.activateWindow()
                 return
-            rows = self.candidates.selectionModel().selectedRows()
-            candidates = self.state.workflow_data.get('pocket_candidates', [])
-            ids = [candidates[i.row()]['id'] for i in sorted(rows, key=lambda i: i.row())]
+            ids = self._selected_candidate_ids()
             if len(ids) < 2:
                 return
             revision = self.state.revision
@@ -4862,9 +5224,8 @@ if QtWidgets is not None:
 
         def open_selected_candidate_review(self) -> None:
             """Open retained structural evidence without requiring a report figure."""
-            rows = sorted(self.candidates.selectionModel().selectedRows(), key=lambda row: row.row())
-            candidates = self.state.workflow_data.get("pocket_candidates", [])
-            if not rows or rows[0].row() >= len(candidates):
+            candidates = self._selected_candidates()
+            if not candidates:
                 QtWidgets.QMessageBox.warning(
                     self, "Selection required", "Select a docking-region candidate first.",
                 )
@@ -4875,7 +5236,7 @@ if QtWidgets is not None:
                     "A PyMOL review backend is not configured for this installation.",
                 )
                 return
-            candidate = candidates[rows[0].row()]
+            candidate = candidates[0]
             candidate_id = str(candidate.get("id"))
             try:
                 if not self.viewer_coordinator.connected:
@@ -4886,7 +5247,7 @@ if QtWidgets is not None:
                         self.viewer_coordinator.reconnect(self.state)
                     else:
                         self.viewer_coordinator.open(self.state)
-                selected_ids = [str(candidates[row.row()]['id']) for row in rows if row.row() < len(candidates)]
+                selected_ids = [str(item['id']) for item in candidates]
                 if len(selected_ids) > 1:
                     self.viewer_coordinator.show_candidates(self.state, selected_ids)
                 else:
@@ -4925,6 +5286,8 @@ if QtWidgets is not None:
 
         def _ensure_pocket_space(self):
             """A cached local visualization, independent of approvals/scientific jobs."""
+            if self.hide_pockets_toggle.isChecked():
+                return
             from ..services.pocket_space import inputs, cached
             import os
             adapter = getattr(self.viewer_coordinator, 'adapter', None)
@@ -4998,10 +5361,11 @@ if QtWidgets is not None:
                 self.statusBar().showMessage(f'Pocket-space surface unavailable: {exc}', 15000)
 
         def _apply_pocket_space(self, manifest):
+            if self.hide_pockets_toggle.isChecked():
+                return
             from .study_viewer import POCKET_COLORS
             from ..pocket_metadata import candidate_pocket_number
-            selected = sorted(self.candidates.selectionModel().selectedRows(), key=lambda row: row.row())
-            candidates = self.state.workflow_data.get('pocket_candidates', [])
+            selected = self._selected_candidates()
             if self.all_pockets_toggle.isChecked():
                 ranks = sorted(int(rank) for rank in manifest['counts'])
             else:
@@ -5009,11 +5373,13 @@ if QtWidgets is not None:
                     return
                 # Merged ligand-defined sites can retain a displayed pocket rank.
                 ranks = list(dict.fromkeys(
-                    rank for row in selected if row.row() < len(candidates)
-                    if (rank := candidate_pocket_number(candidates[row.row()])) is not None
+                    rank for candidate in selected if (rank := candidate_pocket_number(candidate)) is not None
                 ))
             colors = {rank: POCKET_COLORS[(rank - 1) % len(POCKET_COLORS)] for rank in ranks}
             shown = self.viewer_coordinator.adapter.show_pocket_space(manifest, ranks, colors)
+            # Attach the label object after the translucent surfaces so PyMOL
+            # draws it later in the transparency pass, even for a late grid.
+            self._show_removed_residue_locations()
             browser = getattr(getattr(self, '_detached_structure_window', None), 'study_panel', None)
             if browser is not None and browser.ligand_labels.isChecked():
                 browser._update_ligand_labels(True)
@@ -5026,11 +5392,11 @@ if QtWidgets is not None:
             """Open the complete retained record without expanding the navigation table."""
             if item.column() != 3:
                 return
-            candidates = self.state.workflow_data.get("pocket_candidates", [])
-            if item.row() >= len(candidates):
+            candidate = self._candidate_at_row(item.row())
+            if candidate is None:
                 return
-            candidate = candidates[item.row()]
-            label = candidate.get("label") or candidate.get("id") or "candidate"
+            from ..pocket_metadata import candidate_display_label
+            label = self.pocket_score_plot.display_labels.get(str(candidate['id'])) or candidate_display_label(candidate)
             evidence = candidate.get("evidence") or {}
             digest, _tooltip = self._candidate_evidence_digest(candidate, evidence)
 
@@ -5279,11 +5645,13 @@ if QtWidgets is not None:
                 'Interactions and 3D coordinates come from the original loaded structure.' if input_structure else
                 'Interactions and 3D coordinates both come from the original deposited protein and ligand.')
 
-        def center_evidence_ligand(self, path: str, *, animate=False) -> None:
+        def center_evidence_ligand(self, path: str, *, animate=None) -> None:
             adapter = getattr(self.viewer_coordinator, 'adapter', None)
             try:
                 if adapter is None:
                     raise ValueError('The 3D viewer is unavailable')
+                if animate is None:
+                    animate = self.smooth_site_pan.isChecked()
                 adapter.center_evidence_ligand(path, animate=animate)
                 self.viewer_status.setText('Centered on the selected ligand; zoom unchanged')
             except (AttributeError, OSError, ValueError, RuntimeError) as exc:
@@ -5358,12 +5726,6 @@ if QtWidgets is not None:
             try:
                 self.viewer_coordinator.sync_evidence_ligands(paths)
                 adapter = getattr(self.viewer_coordinator, "adapter", None)
-                selected = tuple(paths)
-                if selected and selected != getattr(self, '_last_framed_evidence', ()):
-                    frame = getattr(adapter, 'frame_evidence_ligands', None)
-                    if callable(frame):
-                        frame(paths)
-                self._last_framed_evidence = selected
                 if self._uses_companion_viewer() and adapter is not None and hasattr(adapter, "bring_to_front"):
                     # Let the current table event finish before activating the
                     # companion window; otherwise Qt immediately reclaims focus.
@@ -5394,9 +5756,11 @@ if QtWidgets is not None:
         def _render_candidates(self, state: StudyState) -> None:
             # Polling repaints evidence; only user navigation should reload 3D.
             from ..services.preparation_site_issues import candidate_with_model_change_review
-            from ..pocket_sites import site_display_label
-            values = [candidate_with_model_change_review(state, candidate)
+            from ..pocket_metadata import candidate_display_labels
+            values = [candidate_with_model_change_review(state, candidate, include_original_positions=True)
                       for candidate in state.workflow_data.get('pocket_candidates', [])]
+            labels = candidate_display_labels(values)
+            values = [dict(candidate, display_label=labels[str(candidate['id'])]) for candidate in values]
             self._rendered_pocket_candidates = values
             fingerprint = json.dumps({
                 "candidates": values,
@@ -5405,7 +5769,10 @@ if QtWidgets is not None:
             if fingerprint == getattr(self, "_candidate_table_fingerprint", None):
                 self._update_candidate_review_action()
                 return
+            selected = set(self._selected_candidate_ids())
             blocker = QtCore.QSignalBlocker(self.candidates)
+            sorting = self.candidates.isSortingEnabled()
+            self.candidates.setSortingEnabled(False)
             self.pocket_score_plot.set_study(state, candidates=values)
             self.pocket_score_scroll.setVisible(bool(self.pocket_score_plot.points))
             self.pocket_graph_area.setVisible(bool(self.pocket_score_plot.points))
@@ -5432,17 +5799,20 @@ if QtWidgets is not None:
                     summary = summary.replace('direct deposited-ligand correspondence recorded',
                                               'supporting components observed (not ligand evidence)')
                 columns = (
-                    site_display_label(candidate), candidate.get("rank", ""),
+                    candidate['display_label'], candidate.get("rank", ""),
                     summary,
                     evidence_text,
                 )
                 for column, value in enumerate(columns):
-                    item = QtWidgets.QTableWidgetItem(str(value))
+                    item = numeric_cell(value) if column == 1 else QtWidgets.QTableWidgetItem(str(value))
+                    if column == 0:
+                        item.setData(QtCore.Qt.ItemDataRole.UserRole, str(candidate['id']))
                     if column == 3:
                         item.setToolTip(evidence_tooltip)
                     if column == 2 and evidence.get('reviewed_incomplete_reference'):
                         item.setToolTip(evidence['reviewed_incomplete_reference']['warning'])
                     self.candidates.setItem(row, column, item)
+            self.candidates.setSortingEnabled(sorting)
             header = self.candidates.horizontalHeader()
             header.setSectionResizeMode(0, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
             header.setSectionResizeMode(1, QtWidgets.QHeaderView.ResizeMode.ResizeToContents)
@@ -5453,21 +5823,17 @@ if QtWidgets is not None:
             except TypeError:
                 pass
             self.candidates.itemSelectionChanged.connect(self._candidate_highlight_changed)
-            rows = self.candidates.selectionModel().selectedRows()
-            if values and not rows:
+            by_id = {str(item['id']): item for item in values}
+            selected.intersection_update(by_id)
+            if values and not selected:
                 # Present the highest-ranked candidate's evidence immediately.
                 # Highlighting is only navigation; approval still requires the
                 # separate explicit action and rationale audit path.
-                self.candidates.selectRow(0)
-                rows = self.candidates.selectionModel().selectedRows()
-            self.pocket_evidence_panel.set_candidate(
-                candidate_with_model_change_review(state, values[rows[0].row()])
-                if rows and rows[0].row() < len(values) else None
-            )
-            self.pocket_score_plot.set_selected(
-                str(values[rows[0].row()]["id"])
-                if rows and rows[0].row() < len(values) else None
-            )
+                selected.add(str(values[0]['id']))
+            self._select_candidate_ids(selected)
+            current = next(iter(self._selected_candidate_ids()), None)
+            self.pocket_evidence_panel.set_candidate(by_id.get(current))
+            self.pocket_score_plot.set_selected(current)
             self.full_pocket_score_plot.copy_presentation_from(self.pocket_score_plot)
             self.full_pocket_score_plot.resize(max(900, self.full_pocket_score_plot.minimumWidth()), 288)
             self._update_pocket_graph_summary()
@@ -5483,12 +5849,13 @@ if QtWidgets is not None:
             details = []
             group = evidence.get('site_group') or evidence.get('site_group_presentation')
             if group:
+                from ..pocket_metadata import candidate_display_label
                 from ..pocket_sites import site_group_summary, site_prediction_text
                 prediction_text = site_prediction_text(group)
                 if prediction_text:
                     parts.append(prediction_text)
                 parts.append('Sources: ' + ', '.join(group['member_ids'])
-                             + '; docking box ' + group['representative_id'])
+                             + '; docking region ' + candidate_display_label(candidate))
                 details.append(site_group_summary(group))
             from ..services.molecule_inspection import possible_ligand_conformation
             conformational = possible_ligand_conformation(evidence.get("conformational_site_evidence") or {})
@@ -5603,6 +5970,9 @@ if QtWidgets is not None:
                 selected_pose = self.pose_results.item(pose_rows[0].row(), 0).data(QtCore.Qt.UserRole)
             results = self.results_model.compounds(state)
             self.screening_results.blockSignals(True)
+            sorting = self.screening_results.isSortingEnabled()
+            self.screening_results.setSortingEnabled(False)
+            self.screening_results.clearSelection()
             self.screening_results.setRowCount(len(results))
             row_height = self.screening_results.verticalHeader().defaultSectionSize()
             header_height = self.screening_results.horizontalHeader().sizeHint().height()
@@ -5613,9 +5983,10 @@ if QtWidgets is not None:
                     result.best_score, result.scoring_function, result.cluster_count,
                 )
                 for column, value in enumerate(values):
-                    item = QtWidgets.QTableWidgetItem(str(value))
+                    item = numeric_cell(value) if column in {2, 3, 4, 6} else QtWidgets.QTableWidgetItem(str(value))
                     item.setData(QtCore.Qt.UserRole, str(result.path))
                     self.screening_results.setItem(row, column, item)
+            self.screening_results.setSortingEnabled(sorting)
             self.screening_results.resizeColumnsToContents()
             if selected_compound is not None:
                 for row in range(self.screening_results.rowCount()):
@@ -6066,8 +6437,9 @@ if QtWidgets is not None:
         def _apply_pose_cluster_filter(self, *_args) -> None:
             cluster = self.pose_cluster_filter.currentData()
             for row in range(self.pose_results.rowCount()):
-                value = int(self.pose_results.item(row, 1).text())
-                self.pose_results.setRowHidden(row, cluster is not None and value != int(cluster))
+                item = self.pose_results.item(row, 1)
+                self.pose_results.setRowHidden(row, cluster is not None and item is not None
+                                               and int(item.text()) != int(cluster))
 
         def _expanded_pose_selection_changed(self) -> None:
             if self.pose_review_mode.currentData() != "all_poses":
@@ -6554,13 +6926,41 @@ if QtWidgets is not None:
             self.interaction_diagram_view.setPixmap(shown)
             self.interaction_diagram_view.resize(shown.size())
 
+        def _report_pdf_quality(self):
+            return 'high-resolution' if self.settings.value('reports/full_resolution', False, type=bool) else 'compressed'
+
         def _add_report_menu(self, button, open_report):
-            from ..services.run_reports import PDF_QUALITIES
             menu = QtWidgets.QMenu(button)
             menu.addAction('Open saved PDF', lambda: open_report())
-            for label, quality in PDF_QUALITIES:
-                menu.addAction(f'Export PDF · {label}', lambda checked=False, mode=quality: open_report(mode))
+            menu.addAction('Export PDF', lambda: open_report(self._report_pdf_quality()))
+            menu.addSeparator()
+            menu.addAction(self._full_resolution_pdf)
+            menu.aboutToShow.connect(lambda: self._full_resolution_pdf.setChecked(
+                self.settings.value('reports/full_resolution', False, type=bool)
+            ))
             button.setMenu(menu)
+
+        def _add_study_report_choices(self, menu):
+            before = next(action for action in menu.actions() if action.isSeparator())
+            full = QtGui.QAction('Export full study PDF', menu)
+            full.triggered.connect(lambda: self.open_screening_report(self._report_pdf_quality(), full_study=True))
+            menu.insertAction(before, full)
+            control = QtWidgets.QMenu('Control report', menu)
+            control.addAction('Open saved PDF', lambda: self.open_control_report())
+            control.addAction('Export PDF', lambda: self.open_control_report(self._report_pdf_quality()))
+            menu.insertMenu(before, control)
+            menu.aboutToShow.connect(lambda: control.menuAction().setVisible(
+                self._control_report_path() is not None
+            ))
+
+        def _control_report_path(self):
+            return next((Path(item.path) for item in reversed(self.state.artifacts)
+                         if item.kind == 'control_report' and Path(item.path).is_file()), None)
+
+        def open_control_report(self, quality=None):
+            path = self._control_report_path()
+            if path:
+                self._open_or_export_report(path, quality)
 
         def _report_export_runtime(self):
             python = getattr(self.host_client, 'python_executable', None)
@@ -6589,7 +6989,7 @@ if QtWidgets is not None:
             task.finished.connect(finished)
             task.start(operation)
 
-        def _open_or_export_report(self, source, quality):
+        def _open_or_export_report(self, source, quality, *, full_study=False):
             if quality is None:
                 self._open_path(source)
                 return
@@ -6597,11 +6997,14 @@ if QtWidgets is not None:
             runtime = self._report_export_runtime()
             if runtime is None:
                 return
+            suffix = f'full-study-{quality}' if full_study else quality
             destination, _ = QtWidgets.QFileDialog.getSaveFileName(
-                self, 'Export PDF', str(source.with_stem(f'{source.stem}-{quality}')), 'PDF files (*.pdf)',
+                self, 'Export PDF', str(source.with_stem(f'{source.stem}-{suffix}')), 'PDF files (*.pdf)',
             )
             if destination:
-                self._start_report_export(lambda: [export_report(source, destination, *runtime, quality)])
+                self._start_report_export(lambda: [
+                    export_report(source, destination, *runtime, quality, full_study=full_study),
+                ])
 
         def choose_run_reports(self):
             from ..services.run_reports import (
@@ -6614,7 +7017,7 @@ if QtWidgets is not None:
                 return
             compound = self._selected_screening_compound()
             current = Path(compound).parent.parent.resolve() if compound else None
-            dialog = RunReportSelector(runs, current, self)
+            dialog = RunReportSelector(runs, current, self, default_quality=self._report_pdf_quality())
             if dialog.exec() != QtWidgets.QDialog.DialogCode.Accepted:
                 return
             selected = dialog.selected_runs()
@@ -6666,7 +7069,7 @@ if QtWidgets is not None:
                     operation = lambda: [export_run_sections(reports, path, *runtime, quality)]
             self._start_report_export(operation)
 
-        def open_screening_report(self, quality=None) -> None:
+        def open_screening_report(self, quality=None, *, full_study=False) -> None:
             reports = [artifact for artifact in self.state.artifacts
                        if artifact.kind == 'screening_report' and Path(artifact.path).is_file()]
             compound = self._selected_screening_compound()
@@ -6687,7 +7090,10 @@ if QtWidgets is not None:
                             path = replacement
                 except (OSError, ValueError, AttributeError):
                     pass
-                self._open_or_export_report(path, quality)
+                if full_study:
+                    self._open_or_export_report(path, quality, full_study=True)
+                else:
+                    self._open_or_export_report(path, quality)
 
         def open_selected_pose_session(self) -> None:
             rows = self.screening_results.selectionModel().selectedRows()
@@ -6742,16 +7148,6 @@ if QtWidgets is not None:
                 self.workflow_detail_dock.raise_()
                 self.workflow_detail_dock.activateWindow()
 
-        def _detail_changed(self, value: str) -> None:
-            self.session.set_detail_level(value)
-            self._render_events()
-
-        def _apply_session_detail(self, value: str) -> None:
-            expected = value.title()
-            if self.detail.currentText() != expected:
-                self.detail.setCurrentText(expected)
-            self._render_events()
-
         def _render_events(self, *_args) -> None:
             if not hasattr(self, "state"):
                 return
@@ -6783,6 +7179,7 @@ if QtWidgets is not None:
         def showEvent(self, event) -> None:
             super().showEvent(event)
             self.workspace_controller.shown()
+            QtCore.QTimer.singleShot(0, self._restore_pocket_evidence_height)
             from .branding import hide_macos_services
             QtCore.QTimer.singleShot(0, hide_macos_services)
             QtCore.QTimer.singleShot(0, self._poll_refresh)

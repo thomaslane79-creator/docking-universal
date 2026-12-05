@@ -66,6 +66,31 @@ class StructureInputTests(unittest.TestCase):
             self.assertEqual(ligand["label_comp_id"], "LIG")
             self.assertEqual(ligand["occupancy"], "1")
 
+    def test_long_reference_alias_is_confined_to_the_legacy_projection(self):
+        from docking_universal.native_control import selected_ligand_lines
+        from docking_universal.receptor_filter import filter_receptor_pdb
+        from docking_universal.services.control_review import _reference_heavy_atoms
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "entry.cif"
+            source.write_text(MMCIF.replace("LIG", "AB123"))
+            reference = ("AB123", "B", "401")
+            result = normalize_structure_input(source, root / "normalized", bound_reference=reference)
+            self.assertEqual(result.source_path.read_bytes(), source.read_bytes())
+            alias = result.legacy_ligand_alias
+            self.assertEqual(len(alias), 3)
+            metadata = json.loads(result.metadata_path.read_text())
+            self.assertEqual(metadata["legacy_reference_alias"]["deposited_identity"], list(reference))
+            self.assertEqual(metadata["legacy_reference_alias"]["pdb_component_id"], alias)
+            self.assertEqual(_reference_heavy_atoms(result.source_path, reference), [(1., 1., 1.)])
+            ligand = selected_ligand_lines(result.engine_pdb_path, f"{alias}:B:401")
+            self.assertEqual(len(ligand), 1)
+            receptor = root / "receptor.pdb"
+            filter_receptor_pdb(result.engine_pdb_path, receptor,
+                                bound_reference={"resname": alias, "chain": "B", "number": "401"})
+            self.assertNotIn(alias, receptor.read_text())
+
     def test_pdb_remains_its_own_engine_input(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)

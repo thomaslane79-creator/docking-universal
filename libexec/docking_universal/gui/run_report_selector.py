@@ -4,7 +4,7 @@ from ..services.run_reports import PDF_QUALITIES, require_matching_methods
 
 
 class RunReportSelector(QtWidgets.QDialog):
-    def __init__(self, runs, current_root=None, parent=None):
+    def __init__(self, runs, current_root=None, parent=None, *, default_quality='compressed'):
         super().__init__(parent)
         self.setWindowTitle('Choose screening runs for reports')
         self.resize(720, 450)
@@ -36,6 +36,9 @@ class RunReportSelector(QtWidgets.QDialog):
         self.quality.addItem('Use saved PDFs', 'saved')
         for label, quality in PDF_QUALITIES:
             self.quality.addItem(label, quality)
+        self._default_quality = default_quality
+        if default_quality == 'high-resolution':
+            self.quality.setCurrentIndex(self.quality.findData(default_quality))
         form = QtWidgets.QFormLayout()
         form.addRow('PDF quality', self.quality)
         layout.addLayout(form)
@@ -59,7 +62,7 @@ class RunReportSelector(QtWidgets.QDialog):
         merged = self.mode.currentData() == 'merged'
         self.quality.model().item(0).setEnabled(not merged)
         if merged and self.quality.currentData() == 'saved':
-            self.quality.setCurrentIndex(1)
+            self.quality.setCurrentIndex(self.quality.findData(self._default_quality))
         selected = self.selected_runs()
         ready = bool(selected)
         message = 'Select at least one run.' if not selected else ''

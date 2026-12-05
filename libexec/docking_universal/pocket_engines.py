@@ -5,6 +5,8 @@ from __future__ import annotations
 import csv
 import os
 import shutil
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Iterable
@@ -25,6 +27,33 @@ class P2RankRescorePlan:
     dataset: Path
     output_directory: Path
     expected_rescored_csv: Path
+
+
+class PocketDetectorUnavailable(RuntimeError):
+    """The detector could not start, independently of the supplied receptor."""
+
+
+def coordinate_p2rank_runtime() -> tuple[str, dict[str, str], str]:
+    """Resolve and probe the P2Rank runtime shared by native site review and its host."""
+    prefix = Path(sys.prefix)
+    launcher = (os.environ.get('DOCKING_UNIVERSAL_P2RANK') or shutil.which('prank')
+                or str(prefix / 'share/docking-universal/p2rank-2.5.1/prank'))
+    environment = dict(os.environ)
+    java = environment.get('DOCKING_UNIVERSAL_JAVA')
+    java_dir = Path(java).parent if java else prefix / 'lib/jvm/bin'
+    if java_dir.is_dir():
+        environment['PATH'] = str(java_dir) + os.pathsep + environment.get('PATH', '')
+    try:
+        result = subprocess.run([launcher, '-v'], capture_output=True, text=True,
+                                env=environment, stdin=subprocess.DEVNULL, timeout=10)
+        result.check_returncode()
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise PocketDetectorUnavailable(
+            'P2Rank could not start. Check its installation and Java runtime, '
+            'or restart study setup and select another detector.'
+        ) from exc
+    fields = result.stdout.strip().split()
+    return launcher, environment, fields[1] if len(fields) > 1 else 'not recorded'
 
 
 def discover_pocket_engines(

@@ -132,6 +132,7 @@ class ApplicationHostClient:
                                           if operation in {'resolve_decision', 'inspect_ligand_library', 'inspect_protocol_bundle', 'import_protocol_bundle',
                                                            'start_receptor_preparation', 'retry_site_exploration', 'prepare_reviewed_receptor',
                                                            'preview_receptor_changes', 'prepare_receptor_changes',
+                                                           'restart_study_setup', 'discard_unsaved_study',
                                                            'start_control_validation', 'start_protocol_finalization', 'start_screening', 'start_pose_interaction', 'screening_plan', 'retry_recorded_stage', 'reopen_site_review'} or (operation == 'molecule_inspection' and (payload or {}).get('mode') == 'generated_coordinates') else None)
             if response.get("request_id") != command.request_id:
                 self.close()

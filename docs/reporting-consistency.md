@@ -1,5 +1,7 @@
 # Consistent report generation
 
+[Report figure reference](report-figure-reference.md) shows the current pocket, selected-region, cluster and paired interaction layouts.
+
 The production PDF, HTML and Markdown reports share reader-facing protocol
 settings and compound-overview tables in `docking_universal.reporting`.
 GUI generation and CLI generation use the same report paths; there is no

@@ -9,13 +9,21 @@ from docking_universal.state import StudyState
 
 
 class ResultsReviewModelTests(unittest.TestCase):
+    @staticmethod
+    def write_approved_diagram(path):
+        path.write_bytes(b'png')
+        path.with_suffix('.manifest.json').write_text(json.dumps({
+            'schema_name': 'docking-universal-poseedit-render',
+            'renderer_policy': 'approved-poseedit-local-v1',
+        }))
+
     def test_unregistered_cache_is_used_only_when_manifest_matches(self):
         from unittest.mock import patch
         from docking_universal.services.pose_interactions import PoseReviewRecord
         record = PoseReviewRecord(42, 7, -8.0, None, '', None, True)
         cache = self.analysis / 'pose_interactions' / 'pose_0042'
         (cache / 'plip').mkdir(parents=True)
-        (cache / 'interaction_diagram.png').write_bytes(b'png')
+        self.write_approved_diagram(cache / 'interaction_diagram.png')
         (cache / 'plip' / 'report.xml').write_text('<report/>')
         manifest = cache / 'interaction_manifest.json'
         manifest.write_text(json.dumps({'pose_id': 42, 'cluster_id': 7,
@@ -44,7 +52,7 @@ class ResultsReviewModelTests(unittest.TestCase):
         cache = self.analysis / 'pose_interactions' / 'pose_0042'
         cache.mkdir(parents=True)
         diagram = cache / 'interaction_diagram.png'
-        diagram.write_bytes(b'png')
+        self.write_approved_diagram(diagram)
         (self.analysis / 'cluster_summary.csv').write_text(
             'energy_rank,cluster_id,best_energy_kcal_per_mol,pose_count\n4,7,-8.0,18\n')
         self.state.artifacts.append(ArtifactRecord(
@@ -135,13 +143,11 @@ class ResultsReviewModelTests(unittest.TestCase):
         self.assertEqual(ResultsReviewModel.compounds(self.state)[0].best_score, -6.1)
 
     def test_cluster_projection_orders_by_energy_rank(self):
-        diagrams = []
         for cluster_id in (3, 2):
             folder = self.analysis / f"cluster_{cluster_id:03d}/interactions"
             folder.mkdir(parents=True)
             diagram = folder / "representative_plip2d.png"
-            diagram.write_bytes(b"png")
-            diagrams.append(diagram)
+            self.write_approved_diagram(diagram)
             self.state.artifacts.append(ArtifactRecord(
                 f"diagram-{cluster_id}", "screening_interaction_diagram", str(diagram),
             ))
@@ -153,13 +159,14 @@ class ResultsReviewModelTests(unittest.TestCase):
         self.assertEqual([item.cluster_id for item in values], ["002", "003"])
         self.assertIn("Energy rank 1", values[0].label)
 
-    def test_cached_pose_lookup_has_stable_precedence(self):
+    def test_cached_pose_lookup_ignores_legacy_diagram_name(self):
         cache = self.analysis / "pose_interactions/pose_0004"
         cache.mkdir(parents=True)
         fallback = cache / "pose_plip2d.png"
         preferred = cache / "interaction_diagram.png"
-        fallback.write_bytes(b"fallback")
-        preferred.write_bytes(b"preferred")
+        self.write_approved_diagram(fallback)
+        self.assertIsNone(ResultsReviewModel.cached_pose_diagram(self.analysis, 4))
+        self.write_approved_diagram(preferred)
         self.assertEqual(
             ResultsReviewModel.cached_pose_diagram(self.analysis, 4), preferred,
         )

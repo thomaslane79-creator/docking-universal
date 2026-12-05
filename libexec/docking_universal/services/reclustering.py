@@ -6,6 +6,10 @@ import json
 import math
 from pathlib import Path
 
+CURRENT_CLUSTERING_METHOD = (
+    'RDKit symmetry-aware heavy-atom CalcRMS without fitting; assignment to lowest-energy representatives'
+)
+
 INPUT_NAMES = ('all_poses.sdf', 'pose_inventory.csv', 'cluster_summary.csv',
                'clustering_manifest.json', 'receptor.pdb')
 

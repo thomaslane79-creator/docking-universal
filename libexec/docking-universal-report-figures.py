@@ -16,11 +16,16 @@ import sys
 from pathlib import Path
 
 from docking_universal_box_candidates import config_geometry, grouped_fpocket_boxes
-from docking_universal.pose_visuals import cluster_color, write_pose_view
-from docking_universal.pocket_metadata import POCKET_COLORS, LIGAND_EVIDENCE_GREEN
+from docking_universal.pose_visuals import cluster_color, paired_report_diagram_crop, write_pose_view
+from docking_universal.services.reclustering import CURRENT_CLUSTERING_METHOD
+from docking_universal.pocket_metadata import POCKET_COLORS, LIGAND_EVIDENCE_GREEN, region_display_label, region_pocket_number
 
 
-TOP_COLORS = ("#d62728", "#1f77b4", "#d9a400")
+from docking_universal.pose_visuals import RANK_COLOR_HEX as TOP_COLORS, RANK_COLORS, REPORT_POSE_COLORS
+from docking_universal.report_figure_layout import (
+    combine_cluster_snapshots, combine_docking_cluster_panels, combine_evidence_panels,
+    combine_ligand_evidence_panels,
+)
 EVIDENCE_GREEN = LIGAND_EVIDENCE_GREEN
 POCKET_PYMOL_NAMES = ('red', 'marine', 'gold', 'magenta', 'cyan', 'orange', 'violet', 'brown', 'pink', 'slate') + tuple(f'du_pocket_color_{i}' for i in range(11, len(POCKET_COLORS) + 1))
 
@@ -134,10 +139,18 @@ def cavity_artifacts(study):
     ])
     if not diagnostics:
         summary = read_json(study / "report" / "study_summary.json")
-        box = Path(str(summary.get("configured_locked_inputs", {}).get("box", ""))).expanduser()
+        region = next(iter(summary.get("selected_docking_regions") or []), {})
+        locked_box = region.get("box") or summary.get("configured_locked_inputs", {}).get("box")
+        box = study / Path(str(locked_box or "")).expanduser()
         candidate = box.parent / "pocket_selection_diagnostics.tsv"
         if candidate.is_file():
             diagnostics = candidate
+        else:
+            receptor_source = Path(str((summary.get('pocket_detection') or {}).get('receptor') or ''))
+            if receptor_source.is_absolute() and receptor_source.is_file():
+                candidate = receptor_source.parent.parent / 'cavity' / 'pocket_selection_diagnostics.tsv'
+                if candidate.is_file():
+                    diagnostics = candidate
     if not diagnostics:
         return None, None, None
     manifest = read_key_value_tsv(first(study, [
@@ -979,7 +992,7 @@ def build_pocket_evidence_figure(diagnostics, selected_config, output, pymol, po
     trim_white_png(panel_3d, padding=80)
     if not render_ligand_identity(panel_2d, sdf, representative.get("ligand", "ligand")):
         return False
-    combine_panels(panel_3d, panel_2d, output, control=False)
+    combine_ligand_evidence_panels(panel_3d, panel_2d, output)
     return output.is_file()
 
 
@@ -1104,7 +1117,7 @@ def overview_evidence(diagnostics, retained, groups, selected_regions):
     """Map retained ligand observations to a site, without inventing matches.
 
     The stored ligand-defined identifier is kept in the source record.  When a
-    group contains a pocket, the displayed identity is that pocket; B labels
+    group contains a pocket, the displayed identity is that pocket; L labels
     are reserved for ligand-only groups.
     """
     import re
@@ -1136,13 +1149,13 @@ def overview_evidence(diagnostics, retained, groups, selected_regions):
             label = f'P{numbers[0]}'
         else:
             unmatched += 1
-            label = f'B{unmatched}'
+            label = region_display_label(region) if region.get('box_label') else f'L{unmatched}'
         ligands = group.get('ligands') or []
         for ligand in ligands:
             obs = ligand.get('observation') or {}
             name = str(obs.get('ligand') or 'Input ligand')
             add(label, obs.get('aligned_ligand_pdb') or ligand.get('path'),
-                f'{name} · input structure', numbers)
+                name, numbers)
         if not ligands:
             add(label, None, 'Input ligand coordinates unavailable', numbers)
 
@@ -1156,7 +1169,9 @@ def overview_evidence(diagnostics, retained, groups, selected_regions):
             label = f'P{index}'
         else:
             unmatched += 1
-            label = f'B{unmatched}'
+            canonical = str((group.get('site_identity') or {}).get('canonical_label') or '')
+            ligand_label = re.fullmatch(r'[BL](\d+)', canonical)
+            label = f'L{ligand_label[1]}' if ligand_label else f'L{unmatched}'
         representative = group.get('representative_ligand') or {}
         if not representative:
             representative = next(iter(group.get('members') or []), {})
@@ -1164,8 +1179,27 @@ def overview_evidence(diagnostics, retained, groups, selected_regions):
         path = evidence_root / relative if relative else None
         source = str(representative.get('entry') or 'Related structure')
         ligand = str(representative.get('ligand') or 'ligand')
-        add(label, path, f'{ligand} · {source} (related structure)', [index] if index else [])
+        add(label, path, f'{ligand} ({source})', [index] if index else [])
     return sites
+
+
+def representative_overview_ligands(sites, selected_regions, visible_indices):
+    """Use one drawable example per pocket with evidence.
+
+    Overview observations put the deposited input ligand first. Related
+    groups retain their evidence ranking, which favors same-protein and
+    exact-sequence observations before group size.
+    """
+    eligible = {f'P{index}' for index in visible_indices}
+    eligible.update(region_display_label(region) for region in selected_regions)
+    examples = {}
+    for site in sites:
+        label = site['label']
+        if label in eligible:
+            example = next((obs for obs in site['observations'] if obs['path'] and obs['path'].is_file()), None)
+            if example is not None:
+                examples[label] = example
+    return examples
 
 
 def overview_visible_indices(retained, sites, selected_regions=()):
@@ -1190,19 +1224,20 @@ def plot_evidence_overview(diagnostics, retained, sites, output, visible_indices
     scored = [(i, retained[i-1], float(pocket_score(retained[i-1]))) for i in indices
               for row in [retained[i-1]]
               if pocket_score(row) not in (None, '', 'NA')]
-    unmatched = [site for site in sites if site['label'].startswith('B')]
+    unmatched = [site for site in sites if site['label'].startswith('L')]
     if not scored and not unmatched:
         return False
     engine = pocket_engine_name(retained) if retained else None
     fig, ax = plt.subplots(figsize=(8, 7))
+    plot_label_size = 17
     for position, (index, row, score) in enumerate(scored, 1):
         ax.scatter(position, score, s=160, c=POCKET_COLORS[(index-1) % len(POCKET_COLORS)],
                    edgecolors='#222222', linewidths=.7, zorder=3)
         if any(site['label'] == f'P{index}' for site in sites):
             ax.scatter(position, score, s=295, facecolors='none', edgecolors=EVIDENCE_GREEN,
                        linewidths=2.8, zorder=4)
-        ax.annotate(f'{score:g}', (position, score), xytext=(0, 10), textcoords='offset points',
-                    ha='center', fontsize=13, fontweight='bold')
+        ax.annotate(f'{score:.1f}', (position, score), xytext=(0, 14), textcoords='offset points',
+                    ha='center', fontsize=plot_label_size - 2)
     positions = list(range(1, len(scored) + 1))
     labels = [f'P{item[0]}' for item in scored]
     # Ligand-only sites are labeled in the structural panel. They do not
@@ -1219,19 +1254,8 @@ def plot_evidence_overview(diagnostics, retained, sites, output, visible_indices
     ax.set_xlim(.3, max([1] + positions) + .7)
     ax.set_xticks(positions, labels, rotation=45 if len(labels) > 12 else 0)
     ax.set_ylabel(f'{engine} score' if engine else 'Pocket score', fontsize=18)
-    ax.tick_params(axis='both', labelsize=17)
-    if any(site['label'] in labels for site in sites):
-        ax.text(.02, 1.075, 'Green ring = ligand evidence for the site', transform=ax.transAxes,
-                ha='left', va='top', fontsize=17, color='#126337',
-                bbox=dict(boxstyle='round,pad=.4', fc='#edf9f1', ec='#9bd1aa', linewidth=1.25))
-    if unmatched:
-        ax.text(.02, .89, 'Unscored ligand-only sites are shown in panel B',
-                transform=ax.transAxes, ha='left', va='top', fontsize=12, color='#126337')
-    missing = [site['label'] for site in sites if not any(
-        o['path'] and o['path'].is_file() for o in site['observations'])]
-    if missing:
-        ax.text(.02, .83 if unmatched else .89, 'Ligand coordinates unavailable: ' + ', '.join(missing),
-                transform=ax.transAxes, ha='left', va='top', fontsize=12, color='#8b3d16')
+    ax.tick_params(axis='x', labelsize=plot_label_size - 1)
+    ax.tick_params(axis='y', labelsize=plot_label_size)
     ax.grid(axis='y', color='#e1e6ea')
     ax.set_axisbelow(True)
     ax.spines['top'].set_visible(False)
@@ -1242,7 +1266,74 @@ def plot_evidence_overview(diagnostics, retained, sites, output, visible_indices
     return True
 
 
-def render_evidence_overview(diagnostics, retained, sites, output, session, pymol, receptor_path=None,
+def draw_pocket_evidence_callouts(output, markers):
+    """Place compact labels just outside the receptor, using the actual ligand silhouettes."""
+    from matplotlib.font_manager import findfont
+    from PIL import Image, ImageChops, ImageDraw, ImageFont
+
+    with Image.open(output) as source:
+        structure = source.convert('RGB')
+    bounds = ImageChops.difference(structure, Image.new('RGB', structure.size, 'white')).getbbox()
+    if bounds is None:
+        return False
+    structure = structure.crop(bounds)
+    font = ImageFont.truetype(findfont('DejaVu Sans'), max(38, round(structure.height * .04)))
+    padding, gap = 14, 20
+    bands = [[], []]
+    for label, marker in markers:
+        if not marker.is_file():
+            return False
+        with Image.open(marker) as source:
+            image = source.convert('RGB')
+        extent = ImageChops.difference(image, Image.new('RGB', image.size, 'white')).getbbox()
+        if extent is None:
+            return False
+        x = (extent[0] + extent[2]) // 2 - bounds[0]
+        y = (extent[1] + extent[3]) // 2 - bounds[1]
+        left, top, right, bottom = font.getbbox(label)
+        width = right - left + padding * 2
+        bands[y >= structure.height / 2].append((x, y, label, width, left, top, bottom))
+
+    width = max([structure.width] + [item[3] for band in bands for item in band]) + 2 * gap
+    rows = [[], []]
+    for band, band_rows in zip(bands, rows):
+        for item in sorted(band):
+            if not band_rows or sum(entry[3] + gap for entry in band_rows[-1]) + item[3] + 2 * gap > width:
+                band_rows.append([])
+            band_rows[-1].append(item)
+    row_height = sum(font.getmetrics()) + 2 * padding + gap
+    top_space = gap + len(rows[0]) * row_height
+    height = top_space + structure.height + gap + len(rows[1]) * row_height
+    image = Image.new('RGB', (width, height), 'white')
+    origin_x = (width - structure.width) // 2
+    image.paste(structure, (origin_x, top_space))
+    draw = ImageDraw.Draw(image)
+    boxes = []
+    for below, band_rows in enumerate(rows):
+        for i, row in enumerate(band_rows):
+            y = (top_space + structure.height + gap + i * row_height if below
+                 else top_space - (i + 1) * row_height)
+            left_edge = gap
+            remaining = sum(item[3] + gap for item in row)
+            for x, target_y, label, box_width, text_left, text_top, text_bottom in row:
+                left = min(width - remaining, max(left_edge, origin_x + x - box_width // 2))
+                box = (left, y, left + box_width, y + text_bottom - text_top + 2 * padding)
+                target = (origin_x + x, top_space + target_y)
+                draw.line(((left + box_width // 2, box[1 if below else 3]), target),
+                          fill='white', width=11)
+                draw.line(((left + box_width // 2, box[1 if below else 3]), target),
+                          fill=EVIDENCE_GREEN, width=4)
+                boxes.append((box, label, (left + padding - text_left, y + padding - text_top)))
+                left_edge = box[2] + gap
+                remaining -= box_width + gap
+    for box, label, position in boxes:
+        draw.rounded_rectangle(box, radius=11, fill='white', outline=EVIDENCE_GREEN, width=3)
+        draw.text(position, label, font=font, fill='#125d32')
+    image.save(output, dpi=(240, 240))
+    return True
+
+
+def render_evidence_overview(diagnostics, retained, examples, output, session, pymol, receptor_path=None,
                              visible_indices=None):
     """Render pocket surfaces and representatives in their retained coordinate frame."""
     if not pymol:
@@ -1252,7 +1343,8 @@ def render_evidence_overview(diagnostics, retained, sites, output, session, pymo
         return False
     lines = ['reinitialize', f'load "{receptor.resolve()}", receptor', 'hide everything, all',
              'show cartoon, receptor', 'color gray70, receptor', 'set cartoon_transparency, 0.12, receptor']
-    indices = visible_indices if visible_indices is not None else overview_visible_indices(retained, sites)
+    indices = visible_indices if visible_indices is not None else overview_visible_indices(retained, [])
+    transparency = .55 if examples else .32
     for layer, index in enumerate(indices):
         row = retained[index-1]
         pocket = diagnostics.parent / 'frozen_pockets' / str(row.get('pocket_file') or '')
@@ -1268,84 +1360,41 @@ def render_evidence_overview(diagnostics, retained, sites, output, session, pymo
                   f'hide everything, du_pocket_{index}',
                   f'alter du_pocket_{index}, vdw=vdw+{offset:.5f}',
                   f'show surface, du_pocket_{index}',
-                  f'color du_pocket_{index}, du_pocket_{index}', f'set transparency, 0.32, du_pocket_{index}']
-    rendered = []
-    for index, site in enumerate(sites, 1):
-        obs = next((o for o in site['observations'] if o['path'] and o['path'].is_file()), None)
-        if not obs:
-            continue
-        # Input/related identities are kept in the label; alternate ligands
-        # remain in the evidence record rather than being silently overlaid.
+                  f'color du_pocket_{index}, du_pocket_{index}', f'set transparency, {transparency}, du_pocket_{index}']
+    rgb = [int(EVIDENCE_GREEN[j:j + 2], 16) / 255 for j in (1, 3, 5)]
+    lines += [f'set_color du_evidence_green, {rgb}']
+    for index, obs in enumerate(examples.values(), 1):
         obj = f'du_evidence_ligand_{index}'
         lines += [f'load "{obs["path"].resolve()}", {obj}', f'hide everything, {obj}',
-                  f'show sticks, {obj}', f'show spheres, {obj}', f'color green, {obj}',
+                  f'show sticks, {obj}', f'show spheres, {obj}', f'color du_evidence_green, {obj}',
                   f'set stick_radius, 0.38, {obj}', f'set sphere_scale, 0.18, {obj}']
-        rendered.append(index)
     lines += ['bg_color white', 'set ray_opaque_background, on', 'set depth_cue, 0',
-              'orient receptor', 'zoom all, 12', 'set ray_clip_near, 0',
+              'orient receptor', 'zoom all, 6', 'set ray_clip_near, 0',
               'python', 'from pymol import cmd',
               f'cmd.png({str(output.resolve())!r}, 2400, 1800, dpi=240, ray=1)',
               f'cmd.save({str(session.resolve())!r})', 'python end']
-    for index in rendered:
-        lines += ['disable all', f'enable du_evidence_ligand_{index}',
-                  'python', f'cmd.png({str(output.with_name(output.stem + f"_marker_{index}.png").resolve())!r}, 2400, 1800, dpi=240, ray=1)', 'python end']
-    lines += ['quit']
+    markers = []
+    for index, (label, obs) in enumerate(examples.items(), 1):
+        marker = output.with_name(f'{output.stem}_marker_{index}.png')
+        marker.unlink(missing_ok=True)
+        markers.append((f"{label} · {obs['description']}", marker))
+        lines += ['disable all', f'enable du_evidence_ligand_{index}', 'python',
+                  f'cmd.png({str(marker.resolve())!r}, 2400, 1800, dpi=240, ray=1)', 'python end']
+    lines.append('quit')
     wrapper = output.with_suffix('.pml')
     wrapper.write_text('\n'.join(lines) + '\n')
     result = subprocess.run([str(pymol), '-cq', str(wrapper)], text=True, capture_output=True)
     if result.returncode or not output.is_file():
         print(f'Report figure warning: evidence overview failed: {result.stderr.strip()}', file=sys.stderr)
         return False
-    if rendered:
-        from PIL import Image, ImageChops, ImageDraw, ImageFont
-        picture = Image.open(output).convert('RGB')
-        structure_bounds = ImageChops.difference(
-            picture, Image.new('RGB', picture.size, 'white')).getbbox()
-        # Locate ligand silhouettes in the same camera view, then place labels in
-        # separate columns with leaders. This avoids PyMOL text colliding with
-        # the structure or running off the edge at different image sizes.
-        markers = []
-        for index in rendered:
-            marker = output.with_name(output.stem + f'_marker_{index}.png')
-            if not marker.is_file():
-                continue
-            image = Image.open(marker).convert('RGB')
-            bounds = ImageChops.difference(image, Image.new('RGB', image.size, 'white')).getbbox()
-            if bounds:
-                markers.append((index, (bounds[0]+bounds[2])//2, (bounds[1]+bounds[3])//2))
-        markers.sort(key=lambda item: item[1])
-        if markers:
-            import textwrap
-            draw = ImageDraw.Draw(picture)
-            font_path = Path('/System/Library/Fonts/Helvetica.ttc')
-            if not font_path.is_file():
-                from matplotlib import font_manager
-                font_path = Path(font_manager.findfont('DejaVu Sans'))
-            font = ImageFont.truetype(str(font_path), 52)
-            columns = min(5, len(markers))
-            slot = picture.width / columns
-            for position, (index, x, y) in enumerate(markers):
-                site = sites[index-1]
-                obs = next(o for o in site['observations'] if o['path'] and o['path'].is_file())
-                heading = site['label'] + (' · no matching pocket recorded' if site['label'].startswith('B') else '')
-                # Wrap long source names into the available column so several
-                # evidence labels do not overwrite one another.
-                chars = max(12, int((slot - 34) / 29))
-                label = '\n'.join(textwrap.wrap(heading, chars) + textwrap.wrap(obs['description'], chars))
-                bounds = draw.multiline_textbbox((0, 0), label, font=font, spacing=3)
-                width = bounds[2] - bounds[0] + 22
-                height = bounds[3] - bounds[1] + 18
-                left = int(max(8, min(picture.width-width-8, (position%columns+.5)*slot-width/2)))
-                # Anchor the first row near the structure rather than at the
-                # top of a large blank render canvas. Multiple rows remain
-                # staggered when many sites need labels.
-                structure_top = structure_bounds[1] if structure_bounds else 100
-                top = max(15, structure_top - height - 16) + (position//columns) * 160
-                draw.line((left+width//2, top+height, x, y), fill=EVIDENCE_GREEN, width=5)
-                draw.rounded_rectangle((left, top, left+width, top+height), radius=9,
-                                       fill='white', outline='#9bd1aa', width=3)
-                draw.multiline_text((left+11, top+7), label, font=font, fill='#125d32', spacing=3)
-        picture.save(output)
+    if markers:
+        try:
+            if not draw_pocket_evidence_callouts(output, markers):
+                print('Report figure warning: could not locate the evidence ligands for their callouts.', file=sys.stderr)
+                return False
+        finally:
+            for _, marker in markers:
+                marker.unlink(missing_ok=True)
     trim_white_png(output, padding=50)
     return True
 
@@ -1360,80 +1409,6 @@ def pocket_surface_legend(diagnostics, retained, displayed_colors):
     if any(row.get('pocket_file') not in displayed_colors for _, row in visible):
         entries.append(('Other pockets', '#999999', 'surface'))
     return entries
-
-
-def draw_report_panel_heading(fig, left, top, letter, title, *, printed_scale):
-    """Draw matching label and title sizes after the PDF scales each panel."""
-    width = fig.get_figwidth()
-    fig.text(left, top, letter, fontsize=11 / printed_scale,
-             weight='bold', va='baseline', color='#17212b')
-    fig.text(left + 16 / (printed_scale * width * 72), top, title,
-             fontsize=9 / printed_scale, weight='bold', va='baseline', color='#17212b')
-
-
-def combine_evidence_panels(panel_a, panel_b, output, retained, visible_indices=None, *, ligand_markers=False):
-    """Lay out the cropped images at equal height with a centered pocket key."""
-    import matplotlib
-    matplotlib.use('Agg')
-    import matplotlib.pyplot as plt
-    from matplotlib.lines import Line2D
-    from PIL import Image, ImageChops
-
-    pictures = []
-    for path in (panel_a, panel_b):
-        with Image.open(path) as source:
-            picture = source.convert('RGB')
-        bounds = ImageChops.difference(picture, Image.new('RGB', picture.size, 'white')).getbbox()
-        pictures.append(picture.crop(bounds) if bounds else picture)
-
-    indices = visible_indices if visible_indices is not None else list(range(1, min(10, len(retained)) + 1))
-    handles = [Line2D([], [], marker='o', color='none', markerfacecolor=POCKET_COLORS[(i-1) % len(POCKET_COLORS)],
-                      markeredgecolor='#333333', markersize=11, label=f'P{i}') for i in indices]
-    panel_height, margin, heading = 5.6, .22, .64
-    key_height = (.46 if handles else 0) + (.36 if ligand_markers else 0)
-    # Bound each panel's footprint so a wide structure cannot shrink the whole
-    # page figure. imshow fits the full image within the slot at its own aspect.
-    plot_aspect, structure_aspect = (picture.width / picture.height for picture in pictures)
-    widths = [panel_height * plot_aspect, panel_height * min(1.75, max(.65, structure_aspect))]
-    gap = sum(widths) * .085
-    width = sum(widths) + 2 * margin + gap
-    height = panel_height + heading + key_height + 2 * margin
-    fig = plt.figure(figsize=(width, height), facecolor='white')
-    left = margin
-    printed_scale = min(7 / width, 4.15 / height)
-    titles = ('Pocket prediction scores' if handles else 'Pocket predictions',
-              'Pocket surfaces' if handles else 'Receptor overview')
-    for label, title, picture, panel_width in zip(('A', 'B'), titles, pictures, widths):
-        ax = fig.add_axes((left / width, (margin + key_height) / height,
-                           panel_width / width, panel_height / height))
-        ax.imshow(picture)
-        ax.axis('off')
-        label_left = left - gap * .48 if label == 'B' else left
-        draw_report_panel_heading(fig, label_left / width, 1 - (margin + .22) / height,
-                                  label, title, printed_scale=printed_scale)
-        left += panel_width + gap
-    if handles:
-        # Measure the single ranked row so even high-numbered pockets fit.
-        legend_options = dict(handles=handles, loc='lower center', ncol=len(handles),
-                              bbox_to_anchor=(.5, (.07 + (.36 if ligand_markers else 0)) / height),
-                              borderaxespad=0, frameon=False, columnspacing=1.0,
-                              handletextpad=.35)
-        legend = fig.legend(fontsize=19, **legend_options)
-        fig.canvas.draw()
-        available = fig.bbox.width * (width - 2 * margin) / width
-        legend_width = legend.get_window_extent().width
-        if legend_width > available:
-            scale = available / legend_width
-            legend.remove()
-            for handle in handles:
-                handle.set_markersize(11 * scale)
-            fig.legend(fontsize=19 * scale, **legend_options)
-    if ligand_markers:
-        fig.text(.5, .07 / height, 'Green sticks show aligned ligand evidence',
-                 ha='center', va='bottom', fontsize=16, color='#126337')
-    fig.savefig(output, dpi=240, facecolor='white')
-    plt.close(fig)
-    return True
 
 
 def render_ligand_only_selected_boxes(receptor, regions, output, pymol):
@@ -1453,8 +1428,9 @@ def render_ligand_only_selected_boxes(receptor, regions, output, pymol):
         box = output.with_name(f'{output.stem}_{index}_box.pdb')
         write_box_coordinate_file(box, values)
         obj = f'selected_box_{index}'
+        color = region.get('report_box_color', POCKET_PYMOL_NAMES[(index - 1) % len(POCKET_PYMOL_NAMES)])
         lines += [f'load "{box.resolve()}", {obj}', f'hide everything, {obj}',
-                  f'show sticks, {obj}', f'color {POCKET_PYMOL_NAMES[(index-1) % len(POCKET_PYMOL_NAMES)]}, {obj}',
+                  f'show sticks, {obj}', f'color {color}, {obj}',
                   f'set stick_radius, 0.08, {obj}']
         for ligand in (region.get('site_group') or {}).get('ligands') or []:
             obs = ligand.get('observation') or {}
@@ -1480,14 +1456,81 @@ def render_ligand_only_selected_boxes(receptor, regions, output, pymol):
     return True
 
 
-def build_cavity_figures(study, pymol):
+def render_locked_screening_regions(summary, output, pymol, *, skip_retained=True):
+    """Render verified approved boxes when the protocol has no saved region image."""
+    protocol_path = Path(str(summary.get("approved_protocol") or ""))
+    protocol = read_json(protocol_path)
+    locked = protocol.get("locked_inputs") or {}
+
+    def verified_file(path, digest):
+        if not path or not digest:
+            return None
+        candidate = protocol_path.parent / path
+        try:
+            return candidate if hashlib.sha256(candidate.read_bytes()).hexdigest() == digest else None
+        except OSError:
+            return None
+
+    retained = (protocol.get("report_reference_figures") or {}).get("selected_docking_boxes") or {}
+    if skip_retained and verified_file(retained.get("path"), retained.get("sha256")):
+        return False
+    receptor = verified_file(locked.get("receptor_pdb"), locked.get("receptor_pdb_sha256"))
+    if receptor is None:
+        return False
+    regions = protocol.get("docking_regions") or locked.get("boxes") or []
+    no_detector = (protocol.get("pocket_detection") or {}).get("engine") == "none"
+    render_regions = []
+    for index, region in enumerate(regions):
+        box = verified_file(region.get("box"), region.get("box_sha256"))
+        if box is None:
+            return False
+        geometry = config_geometry(box)
+        if any(not math.isfinite(geometry.get(f'{part}_{axis}', math.nan))
+               for part in ('center', 'size') for axis in 'xyz'):
+            return False
+        if any(geometry[f'size_{axis}'] <= 0 for axis in 'xyz'):
+            return False
+        number = region_pocket_number(region)
+        color_index = (number - 1) if number is not None else index
+        color = (POCKET_PYMOL_NAMES[color_index % len(POCKET_PYMOL_NAMES)]
+                 if number is not None or no_detector else 'orange')
+        render_regions.append({**region, "geometry": geometry, "report_box_color": color})
+    return render_ligand_only_selected_boxes(receptor, render_regions, output, pymol)
+
+
+def render_distinct_control_regions(summary, control, report, pymol):
+    """Keep a separate record of control search boxes that differ from screening."""
+    output = report / 'control_tested_docking_regions.png'
+    output.unlink(missing_ok=True)
+    control_protocol = choose_protocol(control)
+    if not control_protocol:
+        return []
+    screening = read_json(Path(str(summary.get('approved_protocol') or '')))
+    redocking = read_json(control_protocol)
+
+    def signature(protocol):
+        locked = protocol.get('locked_inputs') or {}
+        regions = protocol.get('docking_regions') or locked.get('boxes') or [locked]
+        boxes = [region.get('box_sha256') for region in regions]
+        receptor = locked.get('receptor_pdb_sha256')
+        return (receptor, tuple(sorted(boxes))) if receptor and all(boxes) else None
+
+    screen_signature, control_signature = signature(screening), signature(redocking)
+    if screen_signature and control_signature and screen_signature != control_signature:
+        if render_locked_screening_regions({'approved_protocol': str(control_protocol)}, output, pymol,
+                                           skip_retained=False):
+            return [str(output)]
+    return []
+
+
+def build_cavity_figures(study, pymol, *, output=None):
     """Build cavity figures solely from retained preparation evidence."""
     diagnostics, selected_config, scene = cavity_artifacts(study)
     if not diagnostics:
         # A ligand-defined site can exist without a detector run or any
         # prediction table. Produce an explicitly unscored evidence overview.
-        report = study / 'report'
-        summary = read_json(report / 'study_summary.json')
+        report = output or study / 'report'
+        summary = read_json(study / 'report' / 'study_summary.json')
         regions = summary.get('selected_docking_regions') or []
         evidence = summary.get('pdb_pocket_evidence') or {}
         receptor_name = (summary.get('configured_locked_inputs') or {}).get('receptor_pdb')
@@ -1503,27 +1546,22 @@ def build_cavity_figures(study, pymol):
         a = report / 'cavity_panel_A_selection.png'
         b = report / 'cavity_panel_B_structure.png'
         combined = report / 'cavity_panels_AB.png'
-        ligand_markers = any(obs['path'] and obs['path'].is_file()
-                             for site in sites for obs in site['observations'])
+        examples = representative_overview_ligands(sites, regions, [])
+        legend_examples = [f"{label} · {obs['description']}" for label, obs in examples.items()]
         if (plot_evidence_overview(diagnostic_location, [], sites, a)
-                and render_evidence_overview(diagnostic_location, [], sites, b,
+                and render_evidence_overview(diagnostic_location, [], examples, b,
                                              report / 'cavity_panel_B_structure.pse', pymol, receptor)
-                and combine_evidence_panels(a, b, combined, [], ligand_markers=ligand_markers)):
-            (report / 'cavity_panels_AB.metadata.json').write_text(json.dumps({
-                'figure_style': 'ligand_evidence_v3', 'visible_pockets': [],
-                'ligand_rings': False, 'ligand_markers': ligand_markers,
-                'sha256': hashlib.sha256(combined.read_bytes()).hexdigest(),
-            }, indent=2) + '\n')
+                and combine_evidence_panels(a, b, combined, [], ligand_examples=legend_examples)):
             outputs = [str(a), str(b), str(combined)]
             selected = report / 'cavity_selected_box.png'
             if render_ligand_only_selected_boxes(receptor, regions, selected, pymol):
                 outputs.append(str(selected))
             return outputs
         return []
-    report = study / "report"
+    report = output or study / "report"
     report.mkdir(parents=True, exist_ok=True)
     outputs = []
-    summary = read_json(report / "study_summary.json")
+    summary = read_json(study / "report" / "study_summary.json")
     recorded_receptor = (summary.get("configured_locked_inputs") or {}).get("receptor_pdb")
     selected_regions = summary.get("selected_docking_regions") or []
     selected_configs = [
@@ -1630,7 +1668,9 @@ def build_cavity_figures(study, pymol):
             group.get("site_identity", {}).get("is_separate_from_fpocket", pocket_recovery(group).get("status") == "not_recovered"),
         )
     ]
-    panel_b_rendered = render_evidence_overview(diagnostics, retained_for_display, overview_sites, panel_b,
+    examples = representative_overview_ligands(overview_sites, selected_regions, visible_indices)
+    legend_examples = [f"{label} · {obs['description']}" for label, obs in examples.items()]
+    panel_b_rendered = render_evidence_overview(diagnostics, retained_for_display, examples, panel_b,
                                                 report / 'cavity_panel_B_structure.pse', pymol,
                                                 receptor_path=recorded_receptor, visible_indices=visible_indices)
     if panel_b_rendered:
@@ -1670,17 +1710,10 @@ def build_cavity_figures(study, pymol):
         selected_box.unlink()
     combined = report / "cavity_panels_AB.png"
     if panel_a_rendered and panel_b_rendered:
-        ligand_markers = any(obs['path'] and obs['path'].is_file()
-                             for site in overview_sites for obs in site['observations'])
         ligand_rings = any(site['label'] == f'P{index}' and pocket_score(retained_for_display[index-1])
                            not in (None, '', 'NA') for site in overview_sites for index in visible_indices)
         combine_evidence_panels(panel_a, panel_b, combined, retained_for_display, visible_indices,
-                                ligand_markers=ligand_markers)
-        (report / 'cavity_panels_AB.metadata.json').write_text(json.dumps({
-            'figure_style': 'ligand_evidence_v3', 'visible_pockets': visible_indices,
-            'ligand_rings': ligand_rings, 'ligand_markers': ligand_markers,
-            'sha256': hashlib.sha256(combined.read_bytes()).hexdigest(),
-        }, indent=2) + '\n')
+                                ligand_examples=legend_examples, ligand_rings=ligand_rings)
         outputs.append(str(combined))
     evidence_configs = [
         f"{Path(selected_config).stem.rsplit('_pocket', 1)[0]}_pocket{number}.conf"
@@ -1726,6 +1759,7 @@ def ensure_control_clusters(control, protocol_path):
     command = [
         sys.executable, str(script), "--comparison-root", str(protocol_path.parent),
         "--receptor", str(receptor), "--out", str(output),
+        "--engine", protocol.get("engine") or "vina",
         # Clustering granularity is not the experimental recovery threshold.
         "--cluster-rmsd", "1.5",
         "--representatives", "20",
@@ -1925,8 +1959,19 @@ def control_cluster_points(analysis, reference):
     return points, audit
 
 
+def cluster_population_area(pose_count):
+    return 30 + 160 * math.log(max(1, int(pose_count)), 16)
+
+
 def plot_control_clusters(analysis, output, reference_sdf, control_label):
     """Plot cluster minima; leave all-pose plotting as a separate diagnostic."""
+    clustering = read_json(analysis / "clustering_manifest.json")
+    if not isinstance(clustering, dict) or clustering.get("method") != CURRENT_CLUSTERING_METHOD:
+        raise ValueError(
+            "The saved control clusters do not record the current clustering method. "
+            "Recluster the retained poses with the current representative-based method "
+            "before exporting the report."
+        )
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
@@ -1943,8 +1988,8 @@ def plot_control_clusters(analysis, output, reference_sdf, control_label):
         return False
     displayed = points[:20]  # Top twenty cluster summaries plus the actual closest pose.
     closest_pose = audit["closest_to_crystal_pose"]
-    clustering = read_json(analysis / "clustering_manifest.json")
     cutoff = clustering.get("cluster_rmsd_angstrom")
+    audit["clustering_method"] = clustering["method"]
     top = displayed[0]
     displayed_ids = {point["cluster_id"] for point in displayed}
     for point in points:
@@ -1957,7 +2002,7 @@ def plot_control_clusters(analysis, output, reference_sdf, control_label):
         highlight_style="energy_rank_colors",
         lowest_rmsd_highlight=None,
         highlighted_cluster_ids=[point["cluster_id"] for point in displayed[:3]],
-        point_size="70 + 8 * pose_count; marker area in points squared",
+        point_size="30 + 160 * log16(pose_count); marker area in points squared",
         all_evaluable_cluster_count=len(points),
         all_evaluable_cluster_pose_count=audit["plotted_pose_count"],
         plotted_count=len(displayed), plotted_pose_count=sum(point["pose_count"] for point in displayed),
@@ -1966,9 +2011,7 @@ def plot_control_clusters(analysis, output, reference_sdf, control_label):
         selection="top 20 clusters by lowest cluster energy, then cluster ID",
         csv_scope="all_evaluable_control_clusters",
         score_cutoff=None, rmsd_cutoff=None, cluster_limit=20)
-    fig, ax = plt.subplots(figsize=(11, 6.5))
-    # Preserve the original cluster presentation: energy on x, RMSD on y,
-    # circle area tracks pose population, and only energy rank sets color.
+    fig, ax = plt.subplots(figsize=(10.4, 7.7))
     xs = [point["best_energy_kcal_per_mol"] for point in displayed]
     ys = [point["rmsd_angstrom"] for point in displayed]
     colors = list(TOP_COLORS[:min(3, len(displayed))]) + ["#b8c0c8"] * max(0, len(displayed) - 3)
@@ -1977,11 +2020,10 @@ def plot_control_clusters(analysis, output, reference_sdf, control_label):
     audit["closest_pose_marker_fill"] = closest_fill
     audit["closest_pose_marker_outline"] = "#008a45"
     audit["closest_pose_marker_white_gap_points"] = 3.0
-    ax.scatter(xs, ys, s=[70 + 8 * point["pose_count"] for point in displayed],
+    ax.scatter(xs, ys, s=[cluster_population_area(point["pose_count"]) for point in displayed],
                c=colors, marker="o", edgecolor="black", linewidth=.7, alpha=.9)
-    ax.set_xlabel("Estimated binding energy (kcal/mol)", fontsize=13)
-    ax.set_ylabel("Experimental RMSD (Å)", fontsize=13)
-    ax.set_title(f"{control_label}: pose recovery", fontsize=16, pad=15)
+    ax.set_xlabel("Estimated binding energy (kcal/mol)", fontsize=19)
+    ax.set_ylabel("Experimental RMSD (Å)", fontsize=19)
     x_range = xs
     xpad, ypad = max(.15, (max(x_range) - min(x_range)) * .07), max(.25, max(ys) * .04)
     ax.set_xlim(min(x_range) - xpad, max(x_range) + xpad)
@@ -1990,24 +2032,8 @@ def plot_control_clusters(analysis, output, reference_sdf, control_label):
     ax.axhline(0, color=".45", linewidth=.8, zorder=0)
     ax.grid(alpha=.2)
     ax.set_axisbelow(True)
-    ax.tick_params(labelsize=12)
-    from matplotlib.lines import Line2D
-    handles = [Line2D([], [], marker="o", linestyle="none", markerfacecolor=color,
-                      markeredgecolor="black", markersize=8,
-                      label=f"#{rank}: C{point['cluster_id']}")
-               for rank, (point, color) in enumerate(zip(displayed[:3], TOP_COLORS), 1)]
-    legend_title = "Top 20 clusters by energy"
-    if isinstance(cutoff, (int, float)):
-        legend_title += f" · {cutoff:g} Å clustering"
-    ax.legend(handles=handles,
-              loc="upper left", bbox_to_anchor=(0, -.18),
-              ncol=4, frameon=False, fontsize=11, title=legend_title, title_fontsize=11)
-    fig.text(.5, .075, "Cluster circle size = number of poses", ha="center", fontsize=11)
-    fig.subplots_adjust(left=.13, right=.97, top=.88, bottom=.32)
-    fig.text(.5, .02,
-             "Each circle shows the cluster's minimum energy and minimum experimental RMSD;\n"
-             "these values may come from different poses within the same cluster.",
-             ha="center", va="bottom", fontsize=11, color="#333333")
+    ax.tick_params(labelsize=17)
+    fig.subplots_adjust(left=.14, right=.98, bottom=.10, top=.94)
     fig.savefig(output, dpi=240)
     plt.close(fig)
     with output.with_suffix(".csv").open("w", newline="") as handle:
@@ -2131,7 +2157,8 @@ def plot_clusters(analysis, output, reference_sdf=None, control_label=None):
     unavailable = [i for i, value in enumerate(rmsds) if not math.isfinite(value)]
     if not evaluated:
         return False
-    sizes = [70 + int(row.get("pose_count", 1)) * 8 for row, _ in entries]
+    # A fixed reference keeps the same pose count visually comparable across sites.
+    sizes = [cluster_population_area(row.get("pose_count", 1)) for row, _ in entries]
     colors = [TOP_COLORS[int(row.get('energy_rank', i + 1)) - 1]
               if 1 <= int(row.get('energy_rank', i + 1)) <= 3 else '#b8c0c8'
               for i, (row, _) in enumerate(entries)]
@@ -2157,7 +2184,7 @@ def plot_clusters(analysis, output, reference_sdf=None, control_label=None):
                edgecolor='black', linewidth=.7, alpha=.9)
     ax.set_ylabel("No-fit heavy-atom RMSD (Å)", fontsize=19)
     ax.annotate(
-        "Point size indicates cluster population. Gray points are other clusters.",
+        "Point area shows cluster population (log scale). Gray points are other clusters.",
         xy=(.5, 1), xycoords="axes fraction", xytext=(0, 9),
         textcoords="offset points", ha="center", va="bottom",
         fontsize=13, color="#465560",
@@ -2208,6 +2235,11 @@ def render_overlay(receptor, ligands, colors, output, session, pymol, ligand_sur
     for index, (ligand, color) in enumerate(zip(ligands, colors), start=1):
         obj = f"report_ligand_{index}"
         objects.append(obj)
+        if color in REPORT_POSE_COLORS:
+            hex_color = REPORT_POSE_COLORS[color]
+            rgb = [int(hex_color[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+            color = f"du_report_ligand_{index}"
+            lines.append(f"set_color {color}, {rgb}")
         lines += [f'load "{Path(ligand).resolve()}", {obj}', f"color {color}, {obj} and elem C", f"util.cnc {obj}"]
         if ligand_surfaces:
             lines += [f"show surface, {obj}", f"set transparency, 0.20, {obj}"]
@@ -2247,7 +2279,7 @@ def trim_white_png(path, padding=45):
     image.crop(bbox).save(path, dpi=(220, 220))
 
 
-def render_poseedit_plip2d(interactions, ligand_sdf, output, ligand_id=None, alignment_reference=None):
+def render_poseedit_plip2d(interactions, ligand_sdf, output, ligand_id=None, alignment_reference=None, *, log_directory=None):
     """Build the current interaction diagram from retained PLIP contacts."""
     from docking_universal.runtime_inventory import discover_poseedit_runtime
     from docking_universal.poseedit_renderer import LAYOUT_REVISION
@@ -2257,9 +2289,10 @@ def render_poseedit_plip2d(interactions, ligand_sdf, output, ligand_id=None, ali
     renderer = Path(__file__).with_name("docking-universal-render-poseedit.py")
     if not report_xml.is_file() or not ligand_sdf.is_file() or not receptor or not renderer.is_file():
         return False
+    log_directory = log_directory or interactions
     runtime = discover_poseedit_runtime()
     if runtime["status"] != "available":
-        (interactions / "plip2d.log").write_text(
+        (log_directory / "plip2d.log").write_text(
             "Approved PoseEdit-style renderer unavailable: " + runtime["detail"] + "\n"
         )
         return False
@@ -2267,6 +2300,7 @@ def render_poseedit_plip2d(interactions, ligand_sdf, output, ligand_id=None, ali
     dependencies = (report_xml, ligand_sdf, receptor, renderer)
     if (output.is_file() and existing.get("renderer_policy") == "approved-poseedit-local-v1"
             and existing.get("layout_revision") == LAYOUT_REVISION
+            and existing.get("ligand_carbon_color") is None
             and existing.get('alignment_reference_sha256') == (hashlib.sha256(alignment_reference.read_bytes()).hexdigest() if alignment_reference else None)
             and output.stat().st_mtime >= max(path.stat().st_mtime for path in dependencies)):
         return True
@@ -2290,7 +2324,7 @@ def render_poseedit_plip2d(interactions, ligand_sdf, output, ligand_id=None, ali
             break
         # A bounded display-only retry, not different PLIP calls or chemistry.
         # Keep the failed attempt and its audits rather than hiding its failure.
-        (interactions / f'plip2d.approved-spacing-{previous_spacing}.log').write_text(
+        (log_directory / f'plip2d.approved-spacing-{previous_spacing}.log').write_text(
             f'RETURN CODE: {result.returncode}\n{result.stdout}\n{result.stderr}')
         for suffix in ('.collision-audit.json', '.packing-audit.json', '.crop-audit.json'):
             audit = Path(str(output) + suffix)
@@ -2299,7 +2333,7 @@ def render_poseedit_plip2d(interactions, ligand_sdf, output, ligand_id=None, ali
         command = base_command + ['--ligand-spacing', str(spacing)]
         result = subprocess.run(command, text=True, capture_output=True)
         previous_spacing = spacing
-    (interactions / "plip2d.log").write_text(
+    (log_directory / "plip2d.log").write_text(
         f"RENDERER: approved-poseedit-local-v1\nCOMMAND: {' '.join(command)}\n"
         f"RETURN CODE: {result.returncode}\n\nSTDOUT:\n{result.stdout}\n\nSTDERR:\n{result.stderr}\n"
     )
@@ -2307,269 +2341,6 @@ def render_poseedit_plip2d(interactions, ligand_sdf, output, ligand_id=None, ali
         print(f"Report figure warning: approved local interaction renderer failed for {interactions}", file=sys.stderr)
         return False
     return read_json(output.with_suffix(".manifest.json")).get("renderer_policy") == "approved-poseedit-local-v1"
-
-
-def combine_docking_cluster_panels(panel_a, panel_b, output):
-    """Use the report width for paired docking panels and a shared cluster key."""
-    import matplotlib
-    matplotlib.use("Agg")
-    import matplotlib.pyplot as plt
-    from PIL import Image, ImageChops
-
-    panels = []
-    for path in (panel_a, panel_b):
-        with Image.open(path) as source:
-            layer = source.convert("RGBA")
-        white = Image.new("RGBA", layer.size, "white")
-        picture = Image.alpha_composite(white, layer).convert("RGB")
-        bounds = ImageChops.difference(picture, white.convert("RGB")).getbbox()
-        panels.append(picture.crop(bounds) if bounds else picture)
-
-    with panel_a.with_suffix(".csv").open(newline="") as source:
-        top_clusters = [row for row in csv.DictReader(source)
-                        if row["energy_rank"] in ("1", "2", "3")]
-
-    fig = plt.figure(figsize=(16, 8.85), facecolor="white")
-    panel_bottoms = []
-    for picture, left, width, letter, title in (
-        (panels[0], .022, .495, "A", "Docked pose clusters"),
-        (panels[1], .555, .425, "B", "Cluster representatives"),
-    ):
-        draw_report_panel_heading(fig, left, .941, letter, title, printed_scale=7 / 16)
-        axes = fig.add_axes((left, .132, width, .785), anchor="C")
-        axes.imshow(picture)
-        axes.set_axis_off()
-        axes.apply_aspect()
-        panel_bottoms.append(axes.get_position().y0)
-
-    legend_top = min(panel_bottoms) - .022
-    for row in top_clusters:
-        rank = int(row["energy_rank"])
-        x = .022 + (rank - 1) * .33
-        rmsd = row["rmsd_angstrom"]
-        distance = "RMSD N/A" if rmsd == "NA" else f"{float(rmsd):.2f} Å RMSD"
-        fig.text(x, legend_top, "●", color=TOP_COLORS[rank - 1], fontsize=15, va="top")
-        fig.text(x + .021, legend_top, f"Cluster {row['cluster_id']}",
-                 fontsize=16, weight="bold", va="top")
-        fig.text(x + .021, legend_top - .040, f"{float(row['best_energy_kcal_per_mol']):.2f} kcal/mol  ·  {distance}",
-                 fontsize=15, va="top")
-
-    from matplotlib.transforms import Bbox
-
-    fig.savefig(output, dpi=240, facecolor="white", bbox_inches=Bbox.from_extents(0, (legend_top - .095) * 8.85, 16, 8.85))
-    plt.close(fig)
-    return True
-
-
-def combine_panels(panel_a, panel_b, output, control=False, panel_b_legend=(), *, docking_clusters=False):
-    """Compose labeled report panels without changing scientific content."""
-    if docking_clusters:
-        return combine_docking_cluster_panels(panel_a, panel_b, output)
-
-    from PIL import Image, ImageChops, ImageDraw, ImageFont
-
-    a = Image.open(panel_a).convert("RGB")
-    b = Image.open(panel_b).convert("RGB")
-    bbox = ImageChops.difference(b, Image.new("RGB", b.size, "white")).getbbox()
-    if bbox:
-        # Keep only a narrow visual margin around the receptor.  The source
-        # render's former wide margin made the protein appear misaligned even
-        # when the composite frames had identical bounds.
-        pad = 30
-        b = b.crop((max(0, bbox[0]-pad), max(0, bbox[1]-pad), min(b.width, bbox[2]+pad), min(b.height, bbox[3]+pad)))
-    canvas_w, canvas_h = 4800, 2400
-    margin, gap, label_h = 70, 60, 150
-    left_w = 1880 if control else 1800
-    legend_col_w = 0 if control else 480
-    right_w = canvas_w - 2 * margin - gap - left_w - legend_col_w - (0 if control else gap)
-
-    def fit(image, width, height):
-        ratio = min(width / image.width, height / image.height)
-        return image.resize((int(image.width * ratio), int(image.height * ratio)), Image.Resampling.LANCZOS)
-
-    a = fit(a, left_w, canvas_h - 2 * margin - label_h)
-    b = fit(
-        b, right_w - 80,
-        a.height if control else 1600,
-    )
-    canvas = Image.new("RGB", (canvas_w, canvas_h), "white")
-    group_height = max(a.height, b.height)
-    a_x = margin + (left_w - a.width) // 2
-    a_y = margin + label_h + (group_height - a.height) // 2
-    # Preserve the approved compact control-panel spacing.  The final
-    # equal-padding crop below centers the complete A/B group on the page;
-    # centering must not be achieved by spreading the panels apart.
-    b_x = (
-        margin + left_w + gap + (right_w - b.width) // 2 - 90
-        if control else
-        margin + left_w + gap + (right_w - b.width) // 2
-    )
-    b_y = margin + label_h + (group_height - b.height) // 2
-    if control:
-        # Align the visible panel contents, not their raster frames. Plot A
-        # retains Matplotlib margins while molecular panel B is tightly
-        # cropped, so a fixed pixel offset cannot remain correct across runs.
-        white_a = Image.new("RGB", a.size, "white")
-        white_b = Image.new("RGB", b.size, "white")
-        a_bounds = ImageChops.difference(a, white_a).getbbox()
-        b_bounds = ImageChops.difference(b, white_b).getbbox()
-        if a_bounds and b_bounds:
-            a_center = a_y + (a_bounds[1] + a_bounds[3]) / 2
-            b_center = b_y + (b_bounds[1] + b_bounds[3]) / 2
-            b_y += round(a_center - b_center)
-    canvas.paste(a, (a_x, a_y))
-    canvas.paste(b, (b_x, b_y))
-    draw = ImageDraw.Draw(canvas)
-    font_path = Path("/System/Library/Fonts/Helvetica.ttc")
-    font = ImageFont.truetype(str(font_path), 80) if font_path.is_file() else ImageFont.load_default()
-    legend_font_size = 28 if control else 40
-    legend_heading_size = 26 if control else 32
-    legend_font = ImageFont.truetype(str(font_path), legend_font_size) if font_path.is_file() else ImageFont.load_default()
-    legend_heading_font = ImageFont.truetype(str(font_path), legend_heading_size) if font_path.is_file() else ImageFont.load_default()
-    label_y = 36 if control else max(36, min(a_y, b_y) - 115)
-    draw.text((margin, label_y), "A", fill="black", font=font)
-    draw.text((b_x, label_y), "B", fill="black", font=font)
-    if panel_b_legend:
-        columns = 6 if control else 1
-        rows = (len(panel_b_legend) + columns - 1) // columns
-        legend_w = min(right_w - 80, 2380) if control else legend_col_w - 30
-        row_h, heading_h, legend_pad = (38, 32, 12) if control else (58, 80, 14)
-        legend_h = heading_h + rows * row_h + 2 * legend_pad
-        legend_x = (
-            b_x + b.width - legend_w - 18 if control
-            # Anchor the legend to the visible molecular panel.  Positioning it
-            # after the full reserved panel slot created a large meaningless
-            # white band whenever the tightly cropped structure was narrow.
-            else b_x + b.width + 35
-        )
-        legend_y = 18 if control else margin + label_h + (group_height - legend_h) // 2
-        draw.rounded_rectangle(
-            (legend_x, legend_y, legend_x + legend_w, legend_y + legend_h),
-            radius=16, fill="white", outline="#777777", width=3,
-        )
-        legend_heading = (
-            "Filled P = fpocket surface   |   outline = proposed search box"
-            if control else "Filled: predicted pocket\nOutline: proposed box"
-        )
-        draw.multiline_text(
-            (legend_x + legend_pad, legend_y + legend_pad), legend_heading,
-            fill="black", font=legend_heading_font, spacing=4,
-        )
-        column_w = (legend_w - 2 * legend_pad) // columns
-        for index, (label, color, kind) in enumerate(panel_b_legend):
-            row = index // columns
-            column = index % columns
-            item_x = legend_x + legend_pad + column * column_w
-            item_y = legend_y + legend_pad + heading_h + row * row_h
-            swatch_w = 40 if control else 48
-            swatch_h = 26 if control else 32
-            swatch = (item_x, item_y + 6, item_x + swatch_w, item_y + 6 + swatch_h)
-            if kind == "surface":
-                draw.rounded_rectangle(swatch, radius=6, fill=color, outline="#333333", width=2)
-            else:
-                draw.rectangle(swatch, fill="white", outline=color, width=5)
-            draw.text((item_x + (54 if control else 62), item_y), str(label), fill="black", font=legend_font)
-    content = ImageChops.difference(canvas, Image.new("RGB", canvas.size, "white")).getbbox()
-    if content:
-        # Trim the composite to equal visible padding on every horizontal side.
-        # ReportLab centers the resulting image frame; retaining the original
-        # 2400 px canvas here made unequal internal whitespace look like a page-
-        # placement error even when the frame itself was mathematically centered.
-        side_pad = 35 if not control else 70
-        canvas = canvas.crop((
-            max(0, content[0] - side_pad),
-            0,
-            min(canvas.width, content[2] + side_pad),
-            min(canvas.height, content[3] + 70),
-        ))
-    canvas.save(output, quality=95, dpi=(440, 440))
-    return True
-
-
-def combine_cluster_snapshots(analysis, rows, output):
-    """Build a compact, consistently labeled figure from up to three 3D renders."""
-    from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
-
-    colors = TOP_COLORS
-    entries = []
-    for index, row in enumerate(rows[:3]):
-        try:
-            cluster_id = int(row["cluster_id"])
-        except (KeyError, TypeError, ValueError):
-            continue
-        source = analysis / f"cluster_{cluster_id:03d}" / "interactions" / "complex_plip_all_in_one.png"
-        if source.is_file():
-            entries.append((row, source, colors[index]))
-    if not entries:
-        return False
-
-    font_path = Path("/System/Library/Fonts/Helvetica.ttc")
-    label_font = ImageFont.truetype(str(font_path), 168) if font_path.is_file() else ImageFont.load_default()
-    caption_font = ImageFont.truetype(str(font_path), 120) if font_path.is_file() else ImageFont.load_default()
-    cell_w, image_h = 3600, 2400
-    if len(entries) == 1:
-        canvas_w, canvas_h = 2800, 1940
-        positions = [(350, 140)]
-        cell_w, image_h = 2100, 1320
-    elif len(entries) == 2:
-        canvas_w, canvas_h = 7544, 2780
-        positions = [(20, 60), (3860, 60)]
-    else:
-        # Three selected clusters need enough area for inspection.  Put two
-        # panels across the top and the third beneath them rather than making
-        # three unreadably narrow horizontal thumbnails.
-        # The 16 px border expands each 1800 px panel to 1832 px.  Use the
-        # same 88 px frame-to-frame spacing horizontally and vertically.
-        canvas_w, canvas_h = 7544, 5440
-        image_h = 2400
-        positions = [(20, 60), (3860, 60), (1940, 2700)]
-    canvas = Image.new("RGB", (canvas_w, canvas_h), "white")
-    draw = ImageDraw.Draw(canvas)
-    panel_letters = "ABC"
-    sources = []
-    for index, ((row, source, color), (x, y)) in enumerate(zip(entries, positions)):
-        snapshot = Image.open(source).convert("RGB")
-        content = ImageChops.difference(snapshot, Image.new("RGB", snapshot.size, "white")).getbbox()
-        if content:
-            pad = 64
-            snapshot = snapshot.crop((
-                max(0, content[0] - pad), max(0, content[1] - pad),
-                min(snapshot.width, content[2] + pad), min(snapshot.height, content[3] + pad),
-            ))
-        # Retain the complete labeled snapshot. Filling a wider panel with
-        # ImageOps.fit crops top/bottom callouts even though the PyMOL PNG is
-        # intact. White-only trimming above keeps the framing compact.
-        inner_w = int((cell_w - 72) * 0.92)
-        # Reserve a clear header inside the border for the panel letter.
-        header_h = 260
-        inner_h = int((image_h - header_h - 48) * 0.92)
-        snapshot = ImageOps.contain(
-            snapshot, (inner_w, inner_h),
-            method=Image.Resampling.LANCZOS,
-        )
-        frame = Image.new("RGB", (cell_w, image_h), "white")
-        frame.paste(snapshot, ((cell_w - snapshot.width) // 2,
-                               header_h + (image_h - header_h - snapshot.height) // 2))
-        frame = ImageOps.expand(frame, border=32, fill="white")
-        frame_draw = ImageDraw.Draw(frame)
-        frame_draw.rounded_rectangle((16, 16, frame.width - 17, frame.height - 17),
-                                     radius=120, outline=color, width=32)
-        canvas.paste(frame, (x, y))
-        draw.text((x + 144, y + 100), panel_letters[index], fill=color, font=label_font)
-        score = row.get("best_energy_kcal_per_mol", "NA")
-        caption = f"Energy rank {row.get('energy_rank', index + 1)} | Cluster {row.get('cluster_id', 'NA')} | Energy {score} kcal/mol"
-        bounds = draw.textbbox((0, 0), caption, font=caption_font)
-        draw.text((x + (cell_w - (bounds[2] - bounds[0])) / 2, y + image_h + 96), caption, fill=color, font=caption_font)
-        sources.append(str(source.resolve()))
-    output.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(output, dpi=(440, 440))
-    output.with_suffix(".manifest.json").write_text(json.dumps({
-        "schema_name": "docking-universal-top-cluster-snapshots", "schema_version": 1,
-        "selection": "up to three lowest-energy distinct clusters",
-        "snapshot_count": len(entries), "sources": sources,
-        "color_order": list(colors[:len(entries)]),
-    }, indent=2) + "\n")
-    return True
 
 
 def ensure_control_interactions(control, protocol, protocol_path, plip):
@@ -2607,84 +2378,6 @@ def ensure_control_interactions(control, protocol, protocol_path, plip):
     ]
 
 
-def build_related_control_diagrams(study, control):
-    """Regenerate exact retained control views using the current display policy.
-
-    This writes only under the new report's own folder. It verifies the prior
-    pose-view hashes and reuses its PLIP XML; no docking or PLIP job is rerun.
-    """
-    from docking_universal.pose_visuals import read_pose_view
-    from docking_universal.poseedit_renderer import LAYOUT_REVISION
-    report = study / 'report'
-    cache = report / 'related_control_diagram_inputs'
-    outputs = []
-    reference_view = read_pose_view(control / 'report' / 'control_experimental_plip2d.png')
-    if not reference_view:
-        return []
-    alignment_reference = reference_view['ligand']
-    for name in ('experimental', 'energy_rank_1', 'lowest_rmsd'):
-        original = control / 'report' / f'control_{name}_plip2d.png'
-        view = read_pose_view(original)
-        if not view:
-            return []
-        sources = view
-        interaction_dir = sources['interactions'].parent
-        ligand_id = 'UNL:Z:1'
-        if name == 'experimental':
-            identity = read_json(interaction_dir / 'run_manifest.json').get('ligand_filter') or {}
-            values = [str(identity.get(key) or '').strip() for key in ('resname', 'chain', 'position')]
-            if not all(values):
-                return []
-            ligand_id = ':'.join(values)
-        snapshot = cache / name
-        snapshot.mkdir(parents=True, exist_ok=True)
-        for source, dest in ((sources['interactions'], snapshot / 'report.xml'),
-                             (sources['receptor'], snapshot / 'complex_protonated.pdb')):
-            if not dest.is_file() or hashlib.sha256(dest.read_bytes()).digest() != hashlib.sha256(source.read_bytes()).digest():
-                shutil.copy2(source, dest)
-        output = report / f'related_control_{name}_plip2d.png'
-        if not render_poseedit_plip2d(snapshot, sources['ligand'], output, ligand_id=ligand_id,
-                                      alignment_reference=alignment_reference):
-            return []
-        outputs.append(str(output))
-    (report / 'related_control_diagrams.json').write_text(json.dumps({
-        'schema': 'docking-universal-related-control-diagrams-v3',
-        'layout_revision': LAYOUT_REVISION,
-        'outputs': [{'path': path, 'sha256': hashlib.sha256(Path(path).read_bytes()).hexdigest()} for path in outputs],
-    }, indent=2) + '\n')
-    return outputs
-
-
-def build_related_control_3d(study, control, pymol):
-    """Render the same verified experimental, energy, and RMSD poses in 3D."""
-    from docking_universal.pose_visuals import read_pose_view
-    if not pymol:
-        return []
-    report = study / 'report'
-    outputs = []
-    renderer = Path(__file__).with_name('docking-universal-render3d.py')
-    palette = {'magenta': '#b638a0', 'red': '#d62728', 'marine': '#1f77b4', 'gold': '#d9a400'}
-    for name in ('experimental', 'energy_rank_1', 'lowest_rmsd'):
-        view = read_pose_view(control / 'report' / f'control_{name}_plip2d.png')
-        if not view:
-            return []
-        scenes = sorted(view['interactions'].parent.glob('*_plip_all_in_one.pml'))
-        if len(scenes) != 1:
-            return []
-        output = report / f'related_control_{name}_3d.png'
-        result = subprocess.run([sys.executable, str(renderer), str(scenes[0]), '--out', str(output),
-                                 '--contact-residue-labels', '--ligand-color', palette.get(view['ligand_color'], '#777777'),
-                                 '--pymol', str(pymol)], capture_output=True, text=True)
-        if result.returncode or not output.is_file():
-            return []
-        outputs.append(str(output))
-    (report / 'related_control_3d.json').write_text(json.dumps({
-        'schema': 'docking-universal-control-comparison-3d-v2',
-        'outputs': [{'path': path, 'sha256': hashlib.sha256(Path(path).read_bytes()).hexdigest()} for path in outputs],
-    }, indent=2) + '\n')
-    return outputs
-
-
 def build_control_figures(control, protocol_path, pymol, plip):
     """Build pose-recovery and interaction figures for a retained control."""
     protocol = read_json(protocol_path)
@@ -2710,9 +2403,12 @@ def build_control_figures(control, protocol_path, pymol, plip):
             panel_b.with_suffix(".manifest.json").write_text(json.dumps(overlay_audit, indent=2) + "\n")
     combined = report / "control_panels_AB.png"
     if overlay_rendered:
-        combine_panels(panel_a, panel_b, combined, control=True)
+        combine_docking_cluster_panels(panel_a, panel_b, combined, control=True)
+    elif combined.is_file():
+        raise ValueError("The current control landscape requires a 3D pose overlay.")
     outputs = [str(panel_a)] + ([str(panel_b), str(combined)] if overlay_rendered and combined.is_file() else [])
-    for label, interactions, ligand_sdf, ligand_id in ensure_control_interactions(control, protocol, protocol_path, plip):
+    control_sources = ensure_control_interactions(control, protocol, protocol_path, plip)
+    for label, interactions, ligand_sdf, ligand_id in control_sources:
         if label not in ("experimental", "lowest_rmsd"):
             continue
         if not interactions or not ligand_sdf:
@@ -2738,14 +2434,27 @@ def build_control_figures(control, protocol_path, pymol, plip):
         cluster = analysis / f"cluster_{int(row['cluster_id']):03d}"
         pose_id = int(row["lowest_energy_pose_id"])
         ligand_sdf = report / f"control_overlay_pose_{pose_id:04d}.sdf"
-        if not same_retained_pose(cluster / "representative.sdf", ligand_sdf):
-            print(f"Report figure warning: control rank {rank} interaction complex does not match exact plot pose", file=sys.stderr)
-            continue
         interactions = cluster / "interactions"
-        if not (interactions / "report.xml").is_file() and not interactions.exists() and plip and (cluster / "complex.pdb").is_file():
+        complex_path = cluster / "complex.pdb"
+        if not same_retained_pose(cluster / "representative.sdf", ligand_sdf):
+            # Generic clustering and the control chart can choose different
+            # poses on an energy tie. Reuse PLIP only for the chart's exact pose.
+            retained = next((path for label, path, sdf, _ in control_sources
+                             if label != "experimental" and (path / "report.xml").is_file()
+                             and same_retained_pose(sdf, ligand_sdf)), None)
+            if retained is not None:
+                interactions = retained
+            else:
+                from docking_universal.services.pose_interactions import materialize_pose_interaction_inputs
+                _, cache = materialize_pose_interaction_inputs(analysis, pose_id)
+                if not same_retained_pose(cache / "pose.sdf", ligand_sdf):
+                    raise ValueError(f"Control rank {rank} does not match retained pose {pose_id}")
+                interactions = cache / "interactions"
+                complex_path = cache / "complex.pdb"
+        if not (interactions / "report.xml").is_file() and not interactions.exists() and plip and complex_path.is_file():
             result = subprocess.run([
                 sys.executable, str(Path(__file__).with_name("docking-universal-interactions.py")),
-                str(cluster / "complex.pdb"), "--out-dir", str(interactions),
+                str(complex_path), "--out-dir", str(interactions),
                 "--plip-command", str(plip), "--skip-native-visuals", "--typed-ligand-sdf", str(ligand_sdf),
                 "--ligand-resname", "UNL", "--ligand-chain", "Z", "--ligand-position", "1",
             ], text=True, capture_output=True)
@@ -2755,68 +2464,106 @@ def build_control_figures(control, protocol_path, pymol, plip):
         if (interactions / "report.xml").is_file() and render_poseedit_plip2d(interactions, ligand_sdf, diagram, ligand_id="UNL:Z:1"):
             write_pose_view(diagram, ligand_sdf, receptor, interactions / "report.xml",
                             f"Control energy rank {rank} · Cluster {row['cluster_id']}",
-                            ("red", "marine", "gold")[rank-1], role=f"energy_rank_{rank}", cluster_id=row["cluster_id"], pose_id=pose_id)
+                            RANK_COLORS[rank-1], role=f"energy_rank_{rank}", cluster_id=row["cluster_id"], pose_id=pose_id)
             outputs.append(str(diagram))
-    outputs.extend(build_control_paired_views(control, pymol))
+    outputs.extend(build_control_paired_views(control, pymol, include_all=True))
     return outputs
 
 
-def build_control_paired_views(control, pymol):
-    """Prepare paired control views only when their exact ligand identity verifies."""
+def refresh_control_landscape(control, output):
+    """Recompose the control landscape from saved poses and the retained overlay."""
+    report = Path(control) / "report"
+    overlay = report / "control_panel_B_overlay.png"
+    analysis = report / "control_pose_analysis"
+    if not (analysis / "cluster_summary.csv").is_file():
+        if overlay.is_file() or (report / "control_panels_AB.png").is_file() or (report / "control_panel_A_cluster.png").is_file():
+            raise ValueError("The retained pose clusters are missing for the control landscape.")
+        return
+    reference = first(control, ["00_inputs/*_experimental.sdf", "**/crystal_ligand.sdf"])
+    output.mkdir(parents=True, exist_ok=True)
+    plot = output / "control_panel_A_cluster.png"
+    if not reference or not plot_clusters(analysis, plot, reference_sdf=reference,
+                                           control_label=reference.stem.removesuffix("_experimental")):
+        raise ValueError("Current control landscape could not be regenerated from the retained poses.")
+    ligands, colors, _ = control_overlay_poses(analysis, plot, output)
+    overlay = output / "control_panel_B_overlay.png"
+    if not ligands or not render_overlay(analysis / "receptor.pdb", [reference, *ligands],
+                                         ["magenta", *colors], overlay, overlay.with_suffix(".pse"),
+                                         pymol_executable("pymol")):
+        raise ValueError("The control's 3D panel could not be rendered from the retained poses.")
+    combine_docking_cluster_panels(plot, overlay, output / "control_panels_AB.png", control=True)
+
+
+def build_control_paired_views(control, pymol, output=None, *, include_all=False, include_energy_comparison=True):
+    """Render the experimental reference and requested control pose views."""
     from docking_universal.pose_visuals import read_pose_view
     report = Path(control) / 'report'
-    receipt = report / 'control_paired_interactions.json'
-    reference_view = read_pose_view(report / 'control_experimental_plip2d.png')
-    if not pymol or not reference_view:
+    target = output or report
+    target.mkdir(parents=True, exist_ok=True)
+    receipt = target / 'control_paired_interactions.json'
+    reference = read_pose_view(report / 'control_experimental_plip2d.png')
+    if not pymol or not reference or reference['coordinate_kind'] != 'experimental':
         receipt.unlink(missing_ok=True)
         return []
-    reference = reference_view['ligand']
-    entries, outputs = [], []
-    palette = {'magenta': '#b638a0', 'red': '#d62728', 'marine': '#1f77b4', 'gold': '#d9a400'}
-    for index, (name, title) in enumerate((('experimental', 'Experimental reference'),
-                                           ('energy_rank_1', 'Lowest-energy control pose'),
-                                           ('lowest_rmsd', 'Lowest-RMSD control pose')), 1):
-        view = read_pose_view(report / f'control_{name}_plip2d.png')
-        if not view:
-            continue
+    views = [('experimental', 'Experimental reference', reference, None, None)]
+    ranks, poses = {}, []
+    if include_all:
+        best = read_pose_view(report / 'control_lowest_rmsd_plip2d.png')
+        if not best:
+            receipt.unlink(missing_ok=True)
+            return []
+        chart = target / 'control_panel_A_cluster.json'
+        chart_root = target if chart.is_file() else report
+        closest = read_json(chart_root / chart.name)['closest_to_crystal_pose']
+        with (chart_root / 'control_panel_A_cluster.csv').open(newline='') as handle:
+            rows = list(csv.DictReader(handle))
+        ranks = {row['cluster_id']: int(row['energy_rank']) for row in rows}
+        first_cluster = rows[0]['cluster_id']
+        first_pose = int(rows[0]['lowest_energy_pose_id'])
+        best_pose = int(closest['pose_id'])
+        closest_cluster = str(closest['cluster_id'])
+        best_label = 'Lowest-RMSD control pose'
+        if first_cluster == closest_cluster:
+            best_label = ('Lowest-energy and lowest-RMSD control pose' if first_pose == best_pose
+                          else 'Lowest-energy cluster · Lowest-RMSD pose')
+        elif include_energy_comparison:
+            lowest_energy = read_pose_view(report / 'control_energy_rank_1_plip2d.png')
+            if not lowest_energy:
+                raise ValueError("The lowest-energy control pose has no retained interaction diagram.")
+            views.append(('energy_rank_1', 'Lowest-energy control pose', lowest_energy, first_cluster, first_pose))
+        views.append(('lowest_rmsd', best_label, best, closest_cluster, best_pose))
+        poses = list(read_sdf(report / 'control_pose_analysis' / 'all_poses.sdf', removeHs=False))
+    outputs, entries = [], []
+    for index, (role, heading, view, cluster, pose_id) in enumerate(views, 1):
         scenes = sorted(view['interactions'].parent.glob('*_plip_all_in_one.pml'))
         if len(scenes) != 1:
-            continue
-        load_lines = [line[5:].rsplit(', typed_ligand', 1)[0].strip().strip('"')
-                      for line in scenes[0].read_text().splitlines()
-                      if line.startswith('load ') and line.endswith(', typed_ligand')]
-        if len(load_lines) != 1 or not same_retained_pose(Path(load_lines[0]), view['ligand']):
-            continue
+            raise ValueError(f"{heading} has no unique retained interaction scene.")
         ligand_id = 'UNL:Z:1'
-        if name == 'experimental':
-            identity = read_json(view['interactions'].parent / 'run_manifest.json').get('ligand_filter') or {}
-            parts = [str(identity.get(key) or '').strip() for key in ('resname', 'chain', 'position')]
-            if not all(parts):
-                continue
-            ligand_id = ':'.join(parts)
-        diagram = report / f'control_paired_{name}_2d.png'
-        if not render_poseedit_plip2d(view['interactions'].parent, view['ligand'], diagram,
-                                      ligand_id=ligand_id, alignment_reference=reference):
-            continue
-        color = palette.get(view.get('ligand_color'), '#777777')
-        scene = report / f'control_paired_{name}_3d.png'
-        renderer = Path(__file__).with_name('docking-universal-render3d.py')
-        result = subprocess.run([sys.executable, str(renderer), str(scenes[0]), '--out', str(scene),
-                                 '--contact-residue-labels', '--ligand-color', color, '--pymol', str(pymol)],
-                                capture_output=True, text=True)
-        if result.returncode or not scene.is_file():
-            continue
-        entries.append({'role': name, 'heading': title, 'energy_rank': index, 'color': color,
-                        'scene': str(scene), 'diagram': str(diagram),
+        if pose_id is not None:
+            actual = read_molecule(view['ligand'])
+            if actual is None or not rmsd_between(poses[pose_id - 1], actual) < .001:
+                raise ValueError(f"The saved interaction diagram does not match pose {pose_id}.")
+            rank = ranks[cluster]
+            color = TOP_COLORS[rank - 1] if 1 <= rank <= 3 else '#777777'
+            heading = f'Cluster {cluster} · {heading}'
+        else:
+            filter_record = read_json(view['interactions'].parent / 'run_manifest.json').get('ligand_filter') or {}
+            fields = [str(filter_record.get(key) or '').strip() for key in ('resname', 'chain', 'position')]
+            if not all(fields):
+                raise ValueError("The experimental control ligand identity was not retained.")
+            ligand_id = ':'.join(fields)
+            color = REPORT_POSE_COLORS['magenta']
+        diagram = target / f'control_paired_{role}_2d.png'
+        scene = target / f'control_paired_{role}_3d.png'
+        render_paired_contact_views(scenes[0], view['ligand'], reference['ligand'], diagram, scene,
+                                    color, pymol, ligand_id=ligand_id, log_directory=output)
+        entries.append({'role': role, 'heading': heading, 'cluster_id': cluster, 'energy_rank': index,
+                        'color': color, 'scene': str(scene), 'diagram': str(diagram),
                         'scene_sha256': hashlib.sha256(scene.read_bytes()).hexdigest(),
                         'diagram_sha256': hashlib.sha256(diagram.read_bytes()).hexdigest()})
         outputs.extend((str(scene), str(diagram)))
-    if entries:
-        receipt.write_text(json.dumps({'schema': 'docking-universal-paired-control-v1', 'pairs': entries}, indent=2) + '\n')
-        outputs.append(str(receipt))
-    else:
-        receipt.unlink(missing_ok=True)
-    return outputs
+    receipt.write_text(json.dumps({'schema': 'docking-universal-paired-control-v1', 'pairs': entries}, indent=2) + '\n')
+    return [*outputs, str(receipt)]
 
 
 def control_overlay_poses(analysis, panel_a, report):
@@ -2828,7 +2575,7 @@ def control_overlay_poses(analysis, panel_a, report):
         rows = [row for row in csv.DictReader(handle) if row["displayed_in_plot"] == "True"]
     selected = [{"pose_id": int(row["lowest_energy_pose_id"]), "cluster_id": int(row["cluster_id"]),
                  "role": f"energy_rank_{rank}", "color": color}
-                for rank, (row, color) in enumerate(zip(rows[:3], ("red", "marine", "gold")), 1)]
+                for rank, (row, color) in enumerate(zip(rows[:3], RANK_COLORS), 1)]
     closest = audit["closest_to_crystal_pose"]
     molecules = list(read_sdf(analysis / "all_poses.sdf", removeHs=False))
     paths = []
@@ -2847,28 +2594,140 @@ def control_overlay_poses(analysis, panel_a, report):
     }
 
 
+def compound_cluster_analyses(compound):
+    direct = compound / "pose_analysis"
+    if cluster_rows(direct):
+        return [(compound.name, direct)]
+    analyses = []
+    for site in sorted(
+        compound.glob("site_*"),
+        key=lambda path: int(path.name.split("_", 1)[1])
+        if path.name.split("_", 1)[1].isdigit() else 10**9,
+    ):
+        analysis = site / "pose_analysis"
+        if cluster_rows(analysis):
+            analyses.append((f"{compound.name}_{site.name}", analysis))
+    return analyses
+
+
+def refresh_docking_report_figures(study, output):
+    """Update older layouts without recomputing docking or PLIP contacts."""
+    output.mkdir(parents=True, exist_ok=True)
+    report = study / "report"
+    required_pairs = required_docking_pairs(study)
+    for compound in sorted((study / "compounds").glob("*")):
+        for asset_id, analysis in compound_cluster_analyses(compound):
+            panel_a = output / f"{asset_id}_panel_A_clusters.png"
+            if not plot_clusters(analysis, panel_a):
+                raise ValueError(f"Current docking plot could not be generated for {asset_id}.")
+            panel_b = report / f"{asset_id}_panel_B_representatives.png"
+            if not panel_b.is_file():
+                raise ValueError(f"Retained 3D cluster representatives are missing for {asset_id}.")
+            combine_docking_cluster_panels(panel_a, panel_b, output / f"{asset_id}_panels_AB.png")
+            manifest_name = f'{asset_id}_paired_interactions.json'
+            manifest = read_json(report / manifest_name)
+            saved = {int(pair['cluster_id']): pair for pair in manifest.get('pairs', [])}
+            pairs = []
+            for pair in docking_pair_specs(analysis, required_pairs, saved):
+                previous = saved.get(pair['cluster_id'], {})
+                if previous.get('color') == pair['color']:
+                    pair.update(scene=previous.get('scene'), diagram=previous.get('diagram'))
+                pairs.append(refresh_docking_pair(analysis, pair, output / asset_id))
+            if pairs:
+                (output / manifest_name).write_text(json.dumps({
+                    'schema': 'docking-universal-paired-interactions-v1', 'pairs': pairs,
+                }))
+
+
+
+def render_paired_contact_views(pml, ligand, reference, diagram, scene, color, pymol, *,
+                                ligand_id=None, log_directory=None):
+    """Render both views with the same approved contact palette and ligand identity."""
+    if not (pymol and reference.is_file() and ligand.is_file() and pml.is_file()):
+        raise ValueError(f"Current paired render requires the retained scene and ligand coordinates: {pml}")
+    load_lines = [line[5:].rsplit(', typed_ligand', 1)[0].strip().strip('"')
+                  for line in pml.read_text().splitlines()
+                  if line.startswith('load ') and line.endswith(', typed_ligand')]
+    if len(load_lines) != 1 or not same_retained_pose(Path(load_lines[0]), ligand):
+        raise ValueError(f"Retained scene does not identify the matching ligand: {pml}")
+    if not render_poseedit_plip2d(pml.parent, ligand, diagram, ligand_id=ligand_id,
+                                alignment_reference=reference, log_directory=log_directory):
+        raise ValueError(f"Current 2D interaction rendering failed for {pml.parent}")
+    command = [sys.executable, str(Path(__file__).with_name('docking-universal-render3d.py')),
+               str(pml), '--out', str(scene), '--contact-residue-labels',
+               '--ligand-color', color, '--pymol', str(pymol)]
+    result = subprocess.run(command, capture_output=True, text=True)
+    if result.returncode or paired_report_diagram_crop(scene, diagram) is None:
+        raise ValueError(f"Current shared-legend rendering failed for {pml}: {result.stderr.strip()}")
+
+
+def docking_pair_paths(analysis, cluster_id):
+    from rdkit import Chem
+
+    cluster = analysis / f"cluster_{int(cluster_id):03d}"
+    ligand = cluster / 'representative.sdf'
+    molecule = read_molecule(ligand)
+    if molecule is None:
+        raise ValueError(f"Retained representative cannot be read for 2D alignment: {ligand}")
+    identity = Chem.MolToSmiles(Chem.RemoveHs(molecule), isomericSmiles=True)
+    # The displayed representatives can belong to different chemical states.
+    # Align each to the highest-ranked displayed pose of the same chemistry.
+    for row in cluster_rows(analysis)[:3]:
+        reference = analysis / f"cluster_{int(row['cluster_id']):03d}" / 'representative.sdf'
+        if reference == ligand:
+            break
+        reference_molecule = read_molecule(reference)
+        if (reference_molecule is not None
+                and Chem.MolToSmiles(Chem.RemoveHs(reference_molecule), isomericSmiles=True) == identity):
+            return cluster, reference
+    return cluster, ligand
+
+
+def required_docking_pairs(study):
+    manifest = read_json(study / 'study_manifest.json')
+    return int(manifest.get('representatives') or 0) if manifest.get('analysis') == 'representatives' else 0
+
+
+def docking_pair_specs(analysis, required_count=0, recorded=()):
+    for rank, row in enumerate(cluster_rows(analysis)[:3], 1):
+        cluster_id = int(row['cluster_id'])
+        cluster = analysis / f'cluster_{cluster_id:03d}'
+        if (cluster / 'interactions' / 'report.xml').is_file():
+            yield {'cluster_id': cluster_id, 'energy_rank': rank,
+                   'score': row.get('best_energy_kcal_per_mol'), 'color': TOP_COLORS[rank - 1]}
+        elif rank <= required_count or cluster_id in recorded:
+            raise ValueError(f"Retained PLIP evidence is missing for {cluster}.")
+
+
+def refresh_docking_pair(analysis, pair, output):
+    diagram = Path(pair['diagram']) if pair.get('diagram') else None
+    if (pair.get('scene') and diagram and paired_report_diagram_crop(pair['scene'], diagram) is not None
+            and read_json(diagram.with_suffix('.manifest.json')).get('ligand_carbon_color') is None):
+        return pair
+    cluster, reference = docking_pair_paths(analysis, pair['cluster_id'])
+    scratch = output / cluster.name
+    scratch.mkdir(parents=True, exist_ok=True)
+    diagram, scene = scratch / 'diagram.png', scratch / 'scene.png'
+    render_paired_contact_views(
+        cluster / 'interactions' / 'complex_plip_all_in_one.pml',
+        cluster / 'representative.sdf', reference, diagram, scene, pair['color'],
+        pymol_executable('pymol'), log_directory=scratch,
+    )
+    return {**pair, 'scene': str(scene), 'diagram': str(diagram)}
+
+
 def build_compound_figures(study, pymol):
     """Build cluster and interaction figures independently for each compound."""
     outputs = []
     report = study / "report"
     report.mkdir(parents=True, exist_ok=True)
+    required_pairs = required_docking_pairs(study)
     for compound in sorted((study / "compounds").glob("*")):
-        direct = compound / "pose_analysis"
-        analyses = [(compound.name, direct)] if cluster_rows(direct) else []
-        if not analyses:
-            for site in sorted(
-                compound.glob("site_*"),
-                key=lambda path: int(path.name.split("_", 1)[1])
-                if path.name.split("_", 1)[1].isdigit() else 10**9,
-            ):
-                analysis = site / "pose_analysis"
-                if cluster_rows(analysis):
-                    analyses.append((f"{compound.name}_{site.name}", analysis))
-        for asset_id, analysis in analyses:
+        for asset_id, analysis in compound_cluster_analyses(compound):
             rows = cluster_rows(analysis)
             panel_a = report / f"{asset_id}_panel_A_clusters.png"
             if not plot_clusters(analysis, panel_a):
-                continue
+                raise ValueError(f"Current docking plot could not be generated for {asset_id}.")
             selected = rows[:3]
             # Keep Panel B structurally synchronized with the selected clusters
             # in Panel A. Multi-site analyses deliberately receive distinct
@@ -2878,53 +2737,28 @@ def build_compound_figures(study, pymol):
             panel_b = report / f"{asset_id}_panel_B_representatives.png"
             # Docked compounds are shown as molecular sticks; only exploratory
             # fpocket hypotheses are rendered as surfaces in their separate figure.
-            render_overlay(receptor, ligands, ["red", "marine", "gold"], panel_b, report / f"{asset_id}_panel_B_representatives.pse", pymol)
+            if not render_overlay(receptor, ligands, RANK_COLORS, panel_b,
+                                  report / f"{asset_id}_panel_B_representatives.pse", pymol):
+                raise ValueError(f"Current 3D cluster representatives could not be generated for {asset_id}.")
             combined = report / f"{asset_id}_panels_AB.png"
-            if panel_b.is_file():
-                combine_panels(panel_a, panel_b, combined, docking_clusters=True)
+            combine_docking_cluster_panels(panel_a, panel_b, combined)
             outputs.extend(str(path) for path in (panel_a, panel_b, combined) if path.is_file())
             snapshots = report / f"{asset_id}_top3_3d_snapshots.png"
             if combine_cluster_snapshots(analysis, selected, snapshots):
                 outputs.append(str(snapshots))
-            alignment_reference = (analysis / f"cluster_{int(selected[0]['cluster_id']):03d}" / 'representative.sdf') if selected else None
-            if alignment_reference is not None and not alignment_reference.is_file():
-                alignment_reference = None
-            for row in selected:
-                cluster = analysis / f"cluster_{int(row['cluster_id']):03d}"
-                diagram = cluster / "interactions" / "representative_plip2d.png"
-                if render_poseedit_plip2d(cluster / "interactions", cluster / "representative.sdf", diagram,
-                                 alignment_reference=alignment_reference):
-                    outputs.append(str(diagram))
-            # Render color-matched interaction scenes into the report folder;
-            # the original docking artifacts remain untouched.
             paired = []
-            for rank, row in enumerate(selected, 1):
-                cluster = analysis / f"cluster_{int(row['cluster_id']):03d}"
+            for pair in docking_pair_specs(analysis, required_pairs):
+                cluster_id = pair['cluster_id']
+                cluster, reference = docking_pair_paths(analysis, cluster_id)
                 interactions = cluster / 'interactions'
-                scene = interactions / 'complex_plip_all_in_one.pml'
-                ligand = cluster / 'representative.sdf'
-                diagram = interactions / 'representative_plip2d.png'
-                manifest = read_json(diagram.with_suffix('.manifest.json'))
-                if not (pymol and scene.is_file() and ligand.is_file() and diagram.is_file() and alignment_reference):
-                    continue
-                load_lines = [line[5:].rsplit(', typed_ligand', 1)[0].strip().strip('"')
-                              for line in scene.read_text().splitlines()
-                              if line.startswith('load ') and line.endswith(', typed_ligand')]
-                if (manifest.get('renderer_policy') != 'approved-poseedit-local-v1'
-                        or manifest.get('ligand') != str(ligand.resolve())
-                        or manifest.get('alignment_reference_sha256') != hashlib.sha256(alignment_reference.read_bytes()).hexdigest()
-                        or len(load_lines) != 1 or Path(load_lines[0]).resolve() != ligand.resolve()):
-                    continue
-                rendered = report / f'{asset_id}_paired_cluster_{int(row["cluster_id"]):03d}_3d.png'
-                command = [sys.executable, str(Path(__file__).with_name('docking-universal-render3d.py')),
-                           str(scene), '--out', str(rendered), '--contact-residue-labels',
-                           '--ligand-color', TOP_COLORS[rank - 1], '--pymol', str(pymol)]
-                result = subprocess.run(command, capture_output=True, text=True)
-                if result.returncode == 0 and rendered.is_file():
-                    paired.append({'cluster_id': int(row['cluster_id']), 'energy_rank': rank,
-                                   'score': row.get('best_energy_kcal_per_mol'),
-                                   'color': TOP_COLORS[rank - 1], 'scene': str(rendered), 'diagram': str(diagram)})
-                    outputs.append(str(rendered))
+                diagram = interactions / "representative_plip2d.png"
+                rendered = report / f'{asset_id}_paired_cluster_{cluster_id:03d}_3d.png'
+                render_paired_contact_views(
+                    interactions / 'complex_plip_all_in_one.pml', cluster / 'representative.sdf',
+                    reference, diagram, rendered, pair['color'], pymol,
+                )
+                paired.append({**pair, 'scene': str(rendered), 'diagram': str(diagram)})
+                outputs.extend((str(diagram), str(rendered)))
             receipt = report / f'{asset_id}_paired_interactions.json'
             if paired:
                 included = {item['cluster_id'] for item in paired}
@@ -2943,9 +2777,35 @@ def main():
     parser.add_argument("study", type=Path)
     parser.add_argument("--control", type=Path)
     parser.add_argument("--pymol", default="pymol")
+    parser.add_argument("--refresh-docking-figures", type=Path, metavar="OUTPUT_DIRECTORY")
+    parser.add_argument("--include-control-pairs", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     study = args.study.expanduser().resolve()
     study_summary = read_json(study / "report" / "study_summary.json")
+    related_record = (study_summary.get("related_site_control") or {}).get("record")
+    related_control = Path(related_record).parent / "control" / "control" if related_record else None
+    if related_control and not related_control.is_dir():
+        related_control = None
+    is_screening = (study / 'compounds').is_dir()
+    if args.refresh_docking_figures is not None:
+        refresh_docking_report_figures(study, args.refresh_docking_figures)
+        if is_screening:
+            render_locked_screening_regions(study_summary, args.refresh_docking_figures / 'screening_docking_regions.png',
+                                            pymol_executable(args.pymol))
+        retained_control = related_control or args.control
+        if cavity_artifacts(study)[0]:
+            build_cavity_figures(study, pymol_executable(args.pymol), output=args.refresh_docking_figures)
+        if retained_control and (args.include_control_pairs or not is_screening):
+            refresh_control_landscape(retained_control, args.refresh_docking_figures)
+            if is_screening:
+                render_distinct_control_regions(study_summary, retained_control, args.refresh_docking_figures,
+                                                pymol_executable(args.pymol))
+        if retained_control:
+            build_control_paired_views(retained_control, pymol_executable(args.pymol),
+                                       output=args.refresh_docking_figures,
+                                       include_all=args.include_control_pairs or not is_screening,
+                                       include_energy_comparison=not is_screening)
+        return 0
     workflow_is_exploratory = (
         study_summary.get("workflow") == "exploratory"
         or study_summary.get("study_status") == "EXPLORATORY_NO_CONTROL"
@@ -2954,18 +2814,29 @@ def main():
     pymol = pymol_executable(args.pymol)
     plip = plip_executable()
     outputs = build_compound_figures(study, pymol)
-    if not control:
+    if is_screening:
+        box_figure = study / 'report' / 'screening_docking_regions.png'
+        if render_locked_screening_regions(study_summary, box_figure, pymol):
+            outputs.append(str(box_figure))
+    if not control or cavity_artifacts(study)[0]:
         outputs.extend(build_cavity_figures(study, pymol))
-    if workflow_is_exploratory:
-        related = study_summary.get('related_site_control') or {}
-        record = related.get('record')
-        related_control = Path(record).parent / 'control' / 'control' if record else None
-        if related_control and related_control.is_dir():
-            outputs.extend(build_related_control_diagrams(study, related_control))
-            outputs.extend(build_related_control_3d(study, related_control, pymol))
-    protocol = choose_protocol(control) if control else None
-    if control and protocol:
-        outputs.extend(build_control_figures(control, protocol, pymol, plip))
+    if is_screening:
+        retained_control = related_control or control
+        if retained_control:
+            if args.include_control_pairs:
+                refresh_control_landscape(retained_control, study / 'report')
+                outputs.extend(render_distinct_control_regions(study_summary, retained_control, study / 'report', pymol))
+            outputs.extend(build_control_paired_views(retained_control, pymol, output=study / 'report',
+                                                      include_all=args.include_control_pairs,
+                                                      include_energy_comparison=False))
+    else:
+        if related_control and related_control != control:
+            refresh_control_landscape(related_control, study / 'report')
+            outputs.extend(build_control_paired_views(related_control, pymol, output=study / 'report',
+                                                      include_all=True))
+        protocol = choose_protocol(control) if control else None
+        if control and protocol:
+            outputs.extend(build_control_figures(control, protocol, pymol, plip))
     interaction_manifests = [
         read_json(path) for path in study.glob(
             "compounds/*/pose_analysis/cluster_*/interactions/representative_plip2d.manifest.json"

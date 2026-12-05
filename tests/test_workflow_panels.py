@@ -187,6 +187,19 @@ class WorkflowPanelTests(unittest.TestCase):
         self.assertFalse(panel._form.isRowVisible(panel.reproducibility_notice))
         panel.close()
 
+    def test_related_pdb_ligand_mode_uses_evidence_without_a_pocket_detector(self):
+        panel = StudySetupPanel()
+        self.addCleanup(panel.close)
+        panel._coordinate_review_supported = True
+        panel._update_mode()
+        panel.pdb_evidence.setChecked(False)
+        panel.site_mode.setCurrentIndex(panel.site_mode.findData('related_ligands'))
+        self.assertTrue(panel.uses_coordinate_site_review())
+        self.assertTrue(panel.pdb_evidence.isChecked())
+        self.assertFalse(panel.pdb_evidence.isEnabled())
+        self.assertFalse(panel._form.isRowVisible(panel.pocket_engine))
+        self.assertEqual(panel.values().site_mode, 'related_ligands')
+
     def test_site_review_and_parameterization_are_separate_explicit_actions(self):
         panel = StudySetupPanel()
         panel._coordinate_review_supported = True
@@ -199,6 +212,21 @@ class WorkflowPanelTests(unittest.TestCase):
         final.prepare_reviewed_button.click()
         self.assertEqual(observed, [True])
         self.assertIn('never authorizes omission', final.prepare_reviewed_button.toolTip())
+
+    def test_automatic_detector_uses_full_preparation_when_p2rank_cannot_start(self):
+        panel = StudySetupPanel()
+        panel._coordinate_review_supported = True
+        panel._coordinate_p2rank_available = False
+        panel._update_mode()
+        self.assertEqual(panel.pocket_engine.currentData(), 'auto')
+        self.assertFalse(panel.uses_coordinate_site_review())
+        self.assertEqual(panel.prepare_button.text(), 'Prepare receptor and detect pockets')
+        panel.pocket_engine.setCurrentIndex(panel.pocket_engine.findData('p2rank'))
+        self.assertTrue(panel.uses_coordinate_site_review())
+        panel.site_mode.setCurrentIndex(panel.site_mode.findData('ligand'))
+        panel.pocket_engine.setCurrentIndex(panel.pocket_engine.findData('fpocket'))
+        self.assertTrue(panel.uses_coordinate_site_review())
+        panel.close()
 
     def test_import_warning_is_plain_readable_text_not_a_dictionary_dump(self):
         from docking_universal.gui.workflow_panels import ProtocolImportDialog
@@ -221,7 +249,7 @@ class WorkflowPanelTests(unittest.TestCase):
         panel.fetchInputRequested.connect(lambda: fetched.append(True))
         panel.input_pdb.setText("target.pdb"); panel.output_directory.setText("output"); panel.prepare_button.click()
         panel.fetch_button.click()
-        self.assertTrue(observed); self.assertTrue(fetched); self.assertEqual(panel.values().receptor, "target.pdb"); self.assertEqual(panel.values().pocket_engine, "p2rank"); self.assertFalse(hasattr(panel, "host_client"))
+        self.assertTrue(observed); self.assertTrue(fetched); self.assertEqual(panel.values().receptor, "target.pdb"); self.assertEqual(panel.values().pocket_engine, "auto"); self.assertFalse(hasattr(panel, "host_client"))
 
     def test_other_panels_have_no_state_or_host_authority(self):
         for panel in (PreparationProgressPanel(), ProtocolFinalizationPanel(), ScreeningSetupPanel()):
@@ -275,10 +303,11 @@ class WorkflowPanelTests(unittest.TestCase):
 
     def test_bound_site_prediction_is_optional_local_and_available_for_controls(self):
         panel = StudySetupPanel()
+        self.assertEqual(panel.pocket_engine.itemData(0), "auto")
         panel.site_mode.setCurrentIndex(panel.site_mode.findData("ligand"))
         self.assertFalse(panel.predict_with_ligand.isHidden())
         self.assertFalse(panel.predict_with_ligand.isChecked())
-        self.assertEqual(panel.predict_with_ligand.text(), "Also run P2Rank to look for other pockets? (recommended)")
+        self.assertEqual(panel.predict_with_ligand.text(), "Predict additional pockets")
         self.assertIn("recommended when available", panel.pathway.itemText(panel.pathway.findData("control")))
         self.assertIn("recommended", panel.pdb_evidence.text())
         self.assertEqual(panel.pathway.currentData(), "exploratory")
@@ -288,10 +317,11 @@ class WorkflowPanelTests(unittest.TestCase):
         panel.predict_with_ligand.setChecked(True)
         panel.pdb_evidence.setChecked(False)
         self.assertTrue(panel.pocket_engine.isEnabled())
-        self.assertEqual(panel.values().pocket_engine, "p2rank")
+        self.assertEqual(panel.values().pocket_engine, "auto")
         self.assertTrue(panel.values().predict_pockets_with_ligand)
         panel.pocket_engine.setCurrentIndex(panel.pocket_engine.findData("fpocket"))
-        self.assertEqual(panel.predict_with_ligand.text(), "Also run fpocket to look for other pockets? (optional fallback)")
+        self.assertEqual(panel.values().pocket_engine, "fpocket")
+        self.assertEqual(panel.predict_with_ligand.text(), "Predict additional pockets")
         panel.pocket_engine.setCurrentIndex(panel.pocket_engine.findData("p2rank"))
         self.assertEqual(panel.values().pdb_pocket_evidence, "off")
         panel.pathway.setCurrentIndex(panel.pathway.findData("control"))
@@ -351,6 +381,8 @@ class WorkflowPanelTests(unittest.TestCase):
         defaults = FinalizationSettings()
         self.assertEqual(set(panel.inline_explanations), set(SETTINGS_HELP))
         self.assertEqual(set(panel.help_buttons), set(SETTINGS_HELP))
+        self.assertEqual(panel.approval.text(), 'Approve exploratory use')
+        self.assertIn('tested region', SETTINGS_HELP['approval'][2])
         self.assertIn('does not dock ligands now', panel.introduction.text())
         self.assertIn('starting shapes', panel.inline_explanations['conformers'].text())
         self.assertIn('chemical state', panel.inline_explanations['ph'].text())
@@ -501,6 +533,9 @@ class WorkflowPanelTests(unittest.TestCase):
         panel = StudySetupPanel()
         self.assertIn('internet required', panel.pdb_evidence.text())
         self.assertIn('protein sequence', panel.pdb_evidence_note.text())
+        self.assertIn('2.50 Å', panel.pdb_evidence_note.details_text)
+        self.assertIn('Cα backbone atoms', panel.pdb_backbone_rmsd_help.details_text)
+        self.assertIn('Explain', panel.pdb_backbone_rmsd_help.text())
         self.assertEqual(panel.values().pdb_pocket_evidence, 'related-structures')
         panel.pdb_search_scope.setCurrentIndex(panel.pdb_search_scope.findData('limited-structures'))
         self.assertEqual(panel.values().pdb_pocket_evidence, 'limited-structures')

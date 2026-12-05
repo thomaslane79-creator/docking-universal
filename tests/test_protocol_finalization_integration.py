@@ -444,19 +444,32 @@ _entity_src_gen.pdbx_host_org_scientific_name 'Escherichia coli'
             image = extracted.parent / packaged[key]['path']
             self.assertEqual(hashlib.sha256(image.read_bytes()).hexdigest(), packaged[key]['sha256'])
 
-    def test_screen_report_includes_control_reference_without_cluster_table(self):
+    def test_screen_report_includes_experimental_reference_without_cluster_table(self):
         import hashlib
         import reportlab.platypus
         from PIL import Image
+        from PIL.PngImagePlugin import PngInfo
+        from docking_universal.pose_visuals import PAIRED_CONTACT_PALETTE
+        from docking_universal.poseedit_renderer import LAYOUT_REVISION
         refs = {}
-        for key in ('docking_box_overview', 'selected_docking_boxes', 'control_top_2d', 'control_top_3d'):
+        for key in ('docking_box_overview', 'selected_docking_boxes', 'control_experimental_2d', 'control_experimental_3d'):
             path = self.study / (key + '.png')
-            Image.new('RGB', (40, 40), 'white').save(path)
+            info = PngInfo()
+            if key == 'control_experimental_3d':
+                info.add_text('du_contact_palette', PAIRED_CONTACT_PALETTE)
+            Image.new('RGB', (40, 40), 'white').save(path, pnginfo=info)
             refs[key] = {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
-        metadata = self.study / "control_top_2d_metadata.json"
+        xml = self.study / 'control_experimental_plip_xml.xml'
+        xml.write_text('<report><bindingsite><interactions><hydrogen_bonds><hydrogen_bond/>'
+                       '</hydrogen_bonds></interactions></bindingsite></report>')
+        refs['control_experimental_plip_xml'] = {'path': str(xml), 'sha256': hashlib.sha256(xml.read_bytes()).hexdigest()}
+        metadata = self.study / "control_experimental_2d_metadata.json"
         metadata.write_text(json.dumps({"schema_name": "docking-universal-poseedit-render",
-                                        "renderer_policy": "approved-poseedit-local-v1"}))
-        refs["control_top_2d_metadata"] = {"path": str(metadata), "sha256": hashlib.sha256(metadata.read_bytes()).hexdigest()}
+                                        "renderer_policy": "approved-poseedit-local-v1",
+                                        "layout_revision": LAYOUT_REVISION,
+                                        "plip_xml": "/old-machine/report.xml",
+                                        "crop": {"height": 40, "diagramOnlyHeight": 40}}))
+        refs["control_experimental_2d_metadata"] = {"path": str(metadata), "sha256": hashlib.sha256(metadata.read_bytes()).hexdigest()}
         protocol = dict(self.protocol, report_reference_figures=refs, related_site_control={
             'tested_box_label': 'B1', 'untested_box_labels': ['P1'], 'status': 'approved',
             'result_summary': {'ligand': 'ID8', 'lowest_energy_kcal_per_mol': -8.749,
@@ -483,10 +496,11 @@ _entity_src_gen.pdbx_host_org_scientific_name 'Escherichia coli'
                     yield from paragraphs(item._content)
         text = '\n'.join(paragraphs(story))
         self.assertIn('Docking-region reference', text)
-        self.assertIn('Control pose interaction reference', text)
-        self.assertIn('Figure 1. Docking-region reference.', text)
-        self.assertIn('Figure 2. Known-ligand control interactions.', text)
-        self.assertIn('gray dashes indicate hydrophobic contacts', text)
+        self.assertIn('Experimental ligand interactions', text)
+        self.assertIn('Figure 2. Docking-region reference.', text)
+        self.assertIn('Figure 1. Experimental ligand interactions.', text)
+        self.assertIn('The shared key identifies displayed residues and interaction types.', text)
+        self.assertTrue((self.report_dir / 'control_pose_reference.metadata.json').is_file())
         self.assertNotIn('Control cluster results', text)
 
     def test_selected_box_legend_uses_merged_pocket_identity(self):
@@ -497,7 +511,7 @@ _entity_src_gen.pdbx_host_org_scientific_name 'Escherichia coli'
                                         {'label': 'P11', 'pocket_prediction': {'score': 1.7}}]}}]}
         legend = REPORT.selected_box_legend(protocol)
         self.assertEqual(legend[0][0::2], ('red', 'P1'))
-        self.assertEqual(legend[1][0::2], ('blue', 'P2 (recorded as B1)'))
+        self.assertEqual(legend[1][0::2], ('blue', 'P2'))
 
     def test_bundle_retains_both_receptor_state_sensitivity_variants(self):
         hie = self.receptor_dir / "target-HIE.pdbqt"

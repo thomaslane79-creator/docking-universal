@@ -24,6 +24,7 @@ import platform
 import re
 import shutil
 import subprocess
+import tempfile
 from docking_universal.sdf_io import sdf_writer
 import sys
 import urllib.error
@@ -1829,13 +1830,24 @@ def main():
                     ])
                     pdf_script = Path(__file__).with_name("docking-universal-pdf-report.py")
                     screen_summary = read_json(screen_out / "report" / "study_summary.json") or {}
-                    combined_pdf = screen_out / "report" / report_pdf_name(
-                        screen_out, screen_summary, screen_summary.get("compounds", [])
-                    )
-                    subprocess.run([
-                        sys.executable, str(pdf_script), str(screen_out),
-                        "--control", study / "control", "--out", combined_pdf,
-                    ], check=False)
+                    report_dir = screen_out / "report"
+                    screening_name = report_pdf_name(screen_out, screen_summary, screen_summary.get("compounds", []))
+                    full_pdf = report_dir / (Path(screening_name).stem.removesuffix("_docking_report") + "_full_report.pdf")
+                    # Keep the screening PDF and publish the full report only after rendering succeeds.
+                    with tempfile.TemporaryDirectory(prefix=".du-full-report-", dir=report_dir) as directory:
+                        assets = Path(directory)
+                        staged = assets / "full_report.pdf"
+                        result = subprocess.run([
+                            sys.executable, str(pdf_script), str(screen_out),
+                            "--control", str(approved_protocol.parent), "--include-control-appendix",
+                            "--reuse-figures", "--report-assets-output", str(assets), "--out", str(staged),
+                        ], capture_output=True, text=True)
+                        if result.returncode == 0 and staged.is_file():
+                            staged.replace(full_pdf)
+                            print(f"Full study report: {full_pdf}")
+                        else:
+                            detail = result.stderr.strip() or result.stdout.strip() or "no report produced"
+                            print(f"WARNING: Full study report could not be generated: {detail}", file=sys.stderr)
         return
 
     ligands = args.ligands

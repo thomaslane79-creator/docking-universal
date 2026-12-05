@@ -56,6 +56,38 @@ class CavityReportTests(unittest.TestCase):
             "2R5P/MK1, 2R5Q/1UN",
         )
 
+    def test_full_pdb_inventory_retains_partial_and_unassigned_ligand_matches(self):
+        import hashlib
+        import json
+        with tempfile.TemporaryDirectory() as directory:
+            study = Path(directory)
+            protocol_path = study / 'locked' / 'protocol.json'
+            protocol_path.parent.mkdir()
+            record = protocol_path.parent / 'pdb_ligand_site_evidence.json'
+            exact = {'entry': '1abc', 'ligand': 'LIG', 'evidence_class': 'exact_sequence_match'}
+            homolog = {'entry': '2def', 'ligand': 'INH', 'evidence_class': 'close_structural_homolog'}
+            buffer = {'entry': '3ghi', 'ligand': 'MG', 'evidence_class': 'same_protein'}
+            groups = [{'pocket_recovery': {'best_matching_pocket': 1}, 'members': [exact, exact]}]
+            record.write_text(json.dumps({
+                'schema_name': 'docking-universal-pocket-evidence',
+                'status': 'partial', 'ligand_site_groups': groups,
+                'evidence': [exact, homolog, buffer],
+            }))
+            metadata = {'status': 'completed', 'record': record.name,
+                        'record_sha256': hashlib.sha256(record.read_bytes()).hexdigest(),
+                        'ligand_site_groups': groups}
+            protocol = {'pdb_pocket_evidence': metadata}
+            evidence = REPORT.retained_pdb_evidence(
+                {'pdb_pocket_evidence': {'status': 'not_requested'}}, protocol, study, protocol_path)
+            self.assertEqual(evidence['status'], 'partial')
+            self.assertEqual(REPORT.pdb_structure_inventory(evidence), [
+                ['1ABC', 'LIG', 'Exact sequence match', 'P1'],
+                ['2DEF', 'INH', 'Close structural homolog', 'Unassigned'],
+            ])
+            record.write_text(record.read_text() + ' ')
+            unverified = REPORT.retained_pdb_evidence({}, protocol, study, protocol_path)
+            self.assertNotIn('evidence', unverified)
+
     def test_pdb_ligand_evidence_defines_exact_and_partial_matches(self):
         members = [
             {"entry": "1abc", "ligand": "LIG", "evidence_class": "same_protein"},
@@ -63,9 +95,9 @@ class CavityReportTests(unittest.TestCase):
             {"entry": "3ghi", "ligand": "SUB", "evidence_class": "close_structural_homolog"},
         ]
         text = REPORT.format_pdb_ligand_evidence(members)
-        self.assertIn("Exact matches (same protein identifier): 1ABC/LIG", text)
-        self.assertIn("Exact matches (100% sequence identity): 2DEF/INH", text)
-        self.assertIn("Partial matches (close structural homolog): 3GHI/SUB", text)
+        self.assertIn("Same protein identifier: 1ABC/LIG", text)
+        self.assertIn("Exact sequence matches: 2DEF/INH", text)
+        self.assertIn("Close structural homologs: 3GHI/SUB", text)
 
     def test_unique_pdb_ligand_source_count_collapses_symmetry_copies(self):
         members = [
@@ -91,6 +123,56 @@ class CavityReportTests(unittest.TestCase):
         self.assertEqual(REPORT.multi_site_source_pairs(groups), set())
         text = REPORT.format_pdb_ligand_evidence(rows["P1"]["members"])
         self.assertEqual(text.count("4U7Q/3EM"), 1)
+
+    def test_evidence_table_counts_sources_for_each_region(self):
+        direct = {'entry': '4CPH', 'ligand': 'LH4', 'matched_cavity': 2}
+        grouped = {'entry': '6AUE', 'ligand': 'OL3'}
+        unassigned = {'entry': '1STP', 'ligand': 'BTN'}
+        ligand_only = {'entry': '3WZO', 'ligand': 'PGE'}
+        evidence = {'evidence': [direct, grouped, unassigned], 'ligand_site_groups': [
+            {'pocket_recovery': {'best_matching_pocket': 2}, 'members': [direct, grouped]},
+            {'site_identity': {'canonical_label': 'L1'}, 'members': [ligand_only, ligand_only]},
+        ]}
+        regions = [{
+            'box_label': 'B1', 'site_source': 'input_bound_ligand',
+            'site_group': {'members': [{'label': 'P1', 'pocket_prediction': {'pocket_file': 'pocket1_atm.pdb'}}],
+                           'ligands': [{'observation': {'ligand': 'BTN A:300'}}]},
+        }]
+        self.assertEqual(REPORT.pocket_evidence_table_data(evidence, regions), [
+            {'label': 'P1', 'deposited': ['BTN A:300'], 'direct': 0, 'entry_count': 0, 'single_source': None},
+            {'label': 'P2', 'deposited': [], 'direct': 1, 'entry_count': 2, 'single_source': None},
+            {'label': 'L1', 'deposited': [], 'direct': 0, 'entry_count': 1, 'single_source': '3WZO / PGE'},
+        ])
+        self.assertEqual(REPORT.pdb_structure_inventory(evidence)[0][-1], 'Unassigned')
+        self.assertEqual(REPORT.pdb_structure_inventory(evidence)[2][-1], 'P2 (direct)')
+        self.assertEqual(REPORT.pdb_structure_inventory(evidence)[3][-1], 'P2')
+
+    def test_box_sizing_note_uses_retained_p2rank_geometry(self):
+        region = {'box_label': 'P2', 'geometry': {'size_x': 26., 'size_y': 27.052, 'size_z': 26.}}
+        detection = {
+            'box_sizing': {'P2': {'basis': 'p2rank_surface_atoms'}},
+            'box_policy': {'minimum_size_angstrom': 26., 'surface_atom_margin_angstrom': 1.},
+        }
+        note = REPORT.docking_box_sizing_note(region, detection)
+        self.assertIn('26 Å per axis', note)
+        self.assertIn('1 Å on each side', note)
+        self.assertIn('Only the Y axis exceeds the minimum', note)
+        self.assertEqual(REPORT.docking_box_sizing_note(region, {}), '')
+        self.assertIn('deposited ligand heavy atoms', REPORT.docking_box_sizing_note(
+            {'site_source': 'input_bound_ligand'}, detection))
+
+    def test_experimental_ligand_label_uses_only_the_matching_component_name(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            diagram = root / 'diagram.png'
+            ligand = root / 'BTN_experimental.sdf'
+            diagram.with_suffix('.manifest.json').write_text(json.dumps({'ligand': str(ligand)}))
+            metadata = ligand.with_suffix('.manifest.json')
+            metadata.write_text(json.dumps({'ligand_id': 'BTN:A:300', 'ccd': {'id': 'BTN', 'name': 'BIOTIN'}}))
+            pair = {'diagram': diagram}
+            self.assertEqual(REPORT.experimental_ligand_label(pair, {}, None), 'Biotin (BTN)')
+            metadata.write_text(json.dumps({'ligand_id': 'BTN:A:300', 'ccd': {'id': 'OTHER', 'name': 'OTHER'}}))
+            self.assertEqual(REPORT.experimental_ligand_label(pair, {}, None), 'BTN')
 
     def test_repeated_source_in_different_sites_is_position_disambiguated(self):
         groups = [
@@ -172,11 +254,6 @@ class CavityReportTests(unittest.TestCase):
             self.assertFalse(REPORT.has_retained_docking_results(study))
             empty.write_text("energy_rank,cluster_id\n1,1\n")
             self.assertTrue(REPORT.has_retained_docking_results(study))
-
-    def test_control_appendix_detail_break_is_conditional(self):
-        flowable = REPORT.docking_detail_section_break()
-        self.assertEqual(flowable.__class__.__name__, "CondPageBreak")
-        self.assertAlmostEqual(flowable.height, 7.6 * 72)
 
     def test_package_version_uses_source_or_installed_version_file(self):
         expected = (SCRIPT.parent.parent / "VERSION").read_text().strip()

@@ -118,7 +118,7 @@ class ProtocolWorkflowRunner:
             raise ActiveStageError("A known-ligand control requires a new study")
         allowed = {"input_structure", "output_directory", "ligand_resname", "ligand_chain_id",
                    "ligand_residue_number", "ligand_insertion_code", "engine", "control_tier",
-                   "geostd_library", "pdb_pocket_evidence", "pocket_engine", "predict_pockets_with_ligand"}
+                   "geostd_library", "pdb_pocket_evidence", "maximum_ca_rmsd_angstrom", "pocket_engine", "predict_pockets_with_ligand"}
         allowed.add("meeko_template_file")
         unknown = set(payload) - allowed
         if unknown:
@@ -131,8 +131,26 @@ class ProtocolWorkflowRunner:
             raise FileNotFoundError("A deposited PDB or mmCIF complex is required for control redocking")
         if output.exists() and not output.is_dir():
             raise ValueError("Control study output must be a directory")
-        if (output / "preparation").exists() or (output / "control").exists():
+        preparation = output / "preparation"
+        control = output / "control"
+        if preparation.is_symlink() or control.is_symlink() or control.exists():
             raise ValueError("Control study already contains preparation/control outputs; choose a new study folder")
+        if preparation.exists():
+            # Input normalization can retain the original mmCIF before a
+            # preflight failure. That verified copy is safe to reuse.
+            digest = sha256(source)
+            cache = preparation / ".docking-universal-inputs"
+            input_dir = cache / digest
+            retained = input_dir / source.name
+            allowed_directories = {cache, input_dir}
+            if not retained.is_file() or any(
+                path.is_symlink() or not (
+                    (path in allowed_directories and path.is_dir())
+                    or (path == retained and path.is_file() and sha256(path) == digest)
+                )
+                for path in preparation.rglob("*")
+            ):
+                raise ValueError("Control study already contains preparation outputs; choose a new study folder")
         if payload.get("geostd_library"):
             geostd_library = Path(str(payload["geostd_library"])).resolve()
         else:
@@ -181,6 +199,8 @@ class ProtocolWorkflowRunner:
                 "geostd_library": str(geostd_library),
                 "meeko_template_file": payload.get("meeko_template_file"),
                 "pdb_pocket_evidence": payload.get("pdb_pocket_evidence", "related-structures"),
+                **({"maximum_ca_rmsd_angstrom": payload["maximum_ca_rmsd_angstrom"]}
+                   if "maximum_ca_rmsd_angstrom" in payload else {}),
             }, request_id=request_id, expected_revision=expected_revision,
             control_setup={"pathway": "control", "site_review_first": True,
                            "engine": engine, "control_tier": tier,
@@ -398,7 +418,7 @@ class ProtocolWorkflowRunner:
                  'ligand_insertion_code', 'ligand_altloc', 'feedback_level', 'cavity_mode',
                  'max_pockets', 'center_mode', 'centroid_mode', 'pdbfixer',
                  'preparation_backend', 'pocket_engine', 'meeko_templates',
-                 'meeko_template_file', 'geostd_library', 'pdb_pocket_evidence',
+                 'meeko_template_file', 'geostd_library', 'pdb_pocket_evidence', 'maximum_ca_rmsd_angstrom',
                  'predict_pockets_with_ligand')
         payload = {name: setup[name] for name in names if name in setup}
         payload.update(input_pdb=str(source), working_directory=setup['working_directory'],
@@ -451,7 +471,7 @@ class ProtocolWorkflowRunner:
             "meeko_templates",
             "meeko_template_file",
             "geostd_library",
-            "pdb_pocket_evidence",
+            "pdb_pocket_evidence", "maximum_ca_rmsd_angstrom",
             "predict_pockets_with_ligand",
             "explore_sites_first",
         }
@@ -475,7 +495,14 @@ class ProtocolWorkflowRunner:
         evidence_mode = values.pop("pdb_pocket_evidence", "related-structures")
         if evidence_mode not in {"related-structures", "limited-structures", "off"}:
             raise ValueError("PDB pocket evidence must be all, limited, or off")
+        cutoff = values.pop("maximum_ca_rmsd_angstrom", None)
+        if cutoff is not None and (
+            type(cutoff) not in (int, float) or not 0.1 <= cutoff <= 20.0
+        ):
+            raise ValueError("Maximum backbone RMSD must be between 0.1 and 20 Å")
         options = ReceptorPreparationOptions(**values)
+        if options.site_mode == 'related_ligands' and (not explore_first or evidence_mode == 'off'):
+            raise ValueError('Related PDB ligand sites require coordinate-first review and enabled public-PDB search')
         is_retry = retry_site_exploration or retry_legacy_preparation
         if not is_retry:
             working = options.working_directory.resolve()
@@ -546,6 +573,10 @@ class ProtocolWorkflowRunner:
             "pdb_pocket_evidence": evidence_mode,
             "accepted_at_revision": state.revision,
         }
+        if cutoff is not None:
+            setup_record["maximum_ca_rmsd_angstrom"] = cutoff
+        if plan.structure_input.legacy_ligand_alias:
+            setup_record["legacy_ligand_alias"] = plan.structure_input.legacy_ligand_alias
         if explore_first:
             setup_record['explore_sites_first'] = True
         if control_setup:
@@ -661,7 +692,7 @@ class ProtocolWorkflowRunner:
                    'locked_setup_sha256': sha256_bytes(json.dumps(setup, sort_keys=True, separators=(',', ':')).encode()),
                    'selected_regions': [{'label': r['box_label'], 'sha256': r['box_sha256']} for r in regions]}
         if setup.get('site_mode') == 'ligand':
-            context['bound_reference'] = dict(resname=str(setup.get('ligand_resname') or ''),
+            context['bound_reference'] = dict(resname=str(setup.get('legacy_ligand_alias') or setup.get('ligand_resname') or ''),
                 chain=str(setup.get('ligand_chain_id') or ''), number=str(setup.get('ligand_residue_number') or ''),
                 insertion_code=str(setup.get('ligand_insertion_code') or ''))
         preview, derivative = preview_changes(source_path, choices, context=context)
@@ -726,6 +757,8 @@ class ProtocolWorkflowRunner:
     def prepare_reviewed_receptor(self, study_id, *, request_id, expected_revision, model_changes=None, retry=False):
         """Explicit second stage: selected sites survive a preparation failure."""
         from dataclasses import fields
+        from .services.evidence_interactions import INPUT_CACHE_DIRECTORY, RELATED_CACHE_DIRECTORY
+        from .services.pocket_space import CACHE_DIRECTORY
         from .services.site_exploration import read_exploration, parameterization_plan
         state = self.controller.get_study(study_id)
         prior = next((j for j in state.jobs if j.request_id == request_id), None)
@@ -824,12 +857,27 @@ class ProtocolWorkflowRunner:
                     '--out', str(plan.output_root))))
         if plan.output_root.exists():
             raise ValueError('Preparation output already exists; it will not be overwritten or retried automatically')
+        cavity = root / 'cavity'
+        visual_caches = {
+            cavity: {CACHE_DIRECTORY, INPUT_CACHE_DIRECTORY},
+            cavity / 'pdb_site_evidence': {RELATED_CACHE_DIRECTORY},
+        }
+
+        def ignore_visual_cache(directory, names):
+            # The viewer writes these derived caches while the reviewed
+            # detector, boxes and receptor coordinates stay immutable.
+            return set(names) & visual_caches.get(Path(directory), set())
+
         pins = {}
-        for path in root.rglob('*'):
-            if path.is_symlink():
-                raise ValueError('Site-review evidence may not contain symbolic links')
-            if path.is_file():
-                pins[str(path.relative_to(root))] = sha256(path)
+        for directory, directories, files in os.walk(root):
+            ignored = ignore_visual_cache(directory, directories + files)
+            directories[:] = [name for name in directories if name not in ignored]
+            for name in directories + files:
+                path = Path(directory) / name
+                if path.is_symlink():
+                    raise ValueError('Site-review evidence may not contain symbolic links')
+                if name not in ignored and path.is_file():
+                    pins[str(path.relative_to(root))] = sha256(path)
         def mark(latest):
             latest.workflow_data['receptor_parameterization_status'] = 'running'
             if model_record:
@@ -873,7 +921,8 @@ class ProtocolWorkflowRunner:
                     if any(not (root / name).is_file() or sha256(root / name) != digest
                            for name, digest in pins.items()):
                         raise ValueError('Reviewed site evidence changed during preparation')
-                    shutil.copytree(root / 'cavity', plan.output_root / 'cavity', dirs_exist_ok=True)
+                    shutil.copytree(cavity, plan.output_root / 'cavity',
+                                    ignore=ignore_visual_cache, dirs_exist_ok=True)
                     if model_record:
                         from .services.receptor_model_history import SCHEMA, normalize_preparation
                         if sha256(Path(model_record['model_path'])) != model_record['model_input_sha256']:
@@ -1332,6 +1381,7 @@ class ProtocolWorkflowRunner:
                     Path(plan.request.command[1]), tuple(ordered_pocket_boxes(cavity)), evidence_root,
                     progress_callback=progress, stop_requested=stop_event.is_set,
                     max_entries=max_entries,
+                    maximum_ca_rmsd_angstrom=setup.get("maximum_ca_rmsd_angstrom", 2.0),
                 )
                 status = collected.get("status", "completed")
                 coverage = lookup_coverage(collected)
@@ -1753,9 +1803,21 @@ class ProtocolWorkflowRunner:
         # reference-only input-ligand box.
         if reference_only:
             boxes = ()
-        if not boxes and not bound_review:
-            raise FileNotFoundError(f"Preparation produced no retained docking boxes in {cavity}")
         evidence = cavity / "pdb_site_evidence" / "pdb_ligand_site_evidence.json"
+        if not boxes and not bound_review:
+            from .services.molecule_inspection import split_ligand_site_groups
+            retained = json.loads(evidence.read_text()) if evidence.is_file() else {}
+            ligand_groups, _ = split_ligand_site_groups(retained.get('ligand_site_groups') or [])
+            if not ligand_groups:
+                if setup.get('site_mode') == 'related_ligands':
+                    status = state.workflow_data.get('pdb_pocket_evidence') or {}
+                    if status.get('detail'):
+                        raise ValueError('Related PDB ligand search: ' + str(status['detail']))
+                    raise ValueError('The related-PDB search found no usable ligand sites under the recorded criteria.')
+                raise ValueError(
+                    'No selectable docking region was found. Restart study setup to try another detector '
+                    'or define a region from an experimental ligand.'
+                )
         scenes = sorted(cavity.glob("*_all_retained_pockets_review.pml"))
         if bound_review:
             source = next((row for row in state.artifacts if row.kind == "normalized_receptor_input"), None)

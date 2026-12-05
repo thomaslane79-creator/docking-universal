@@ -10,6 +10,8 @@ from unittest import mock
 from rdkit import Chem
 from rdkit.Chem import AllChem
 
+from docking_universal.services.reclustering import CURRENT_CLUSTERING_METHOD
+
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("figures", ROOT / "libexec/docking-universal-report-figures.py")
 figures = importlib.util.module_from_spec(spec)
@@ -88,6 +90,7 @@ class ControlLandscapeTests(unittest.TestCase):
         (root / "pose_inventory.csv").write_text(
             "pose_id,cluster_id,seed,conformer,model,energy_kcal_per_mol\n"
             "1,1,10,conf1,1,-12\n2,1,10,conf1,2,-10\n3,99,11,conf2,1,-5\n")
+        (root / "clustering_manifest.json").write_text(json.dumps({"method": CURRENT_CLUSTERING_METHOD}))
         return reference
 
     def test_all_poses_no_fit_and_same_cluster_disagreement_are_preserved(self):
@@ -102,6 +105,22 @@ class ControlLandscapeTests(unittest.TestCase):
             self.assertAlmostEqual(points[2]["rmsd_angstrom"], 12, places=3)
             self.assertEqual(min(points, key=lambda p: p["energy_kcal_per_mol"])["pose_id"], 1)
             self.assertEqual(min(points, key=lambda p: p["rmsd_angstrom"])["pose_id"], 2)
+
+    def test_control_plot_rejects_unverified_retained_clustering(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.fixture(root)
+            manifest = root / "clustering_manifest.json"
+            output = root / "control_panel_A_cluster.png"
+            for method in ("Butina clustering", "unknown method", None):
+                with self.subTest(method=method):
+                    if method is None:
+                        manifest.unlink()
+                    else:
+                        manifest.write_text(json.dumps({"method": method}))
+                    with self.assertRaisesRegex(ValueError, "Recluster the retained poses"):
+                        figures.plot_clusters(root, output, root / "reference.sdf", "test ligand")
+                    self.assertFalse(output.exists())
 
     def test_render_exports_every_cluster_and_independent_member_minima(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -128,16 +147,11 @@ class ControlLandscapeTests(unittest.TestCase):
             caption = pdf_report.control_landscape_description(output, "test ligand")
             self.assertEqual(audit["plot_scope"], "top20_control_clusters_independent_minima")
             self.assertEqual(audit["plotted_pose_count"], 3)
-            self.assertIn("2 control pose clusters", caption)
-            self.assertIn("may belong to different poses", caption)
+            self.assertIn("2 control clusters", caption)
+            self.assertIn("symmetry-aware heavy-atom matching", caption)
             self.assertEqual(audit["highlight_style"], "energy_rank_colors")
             self.assertEqual(audit["highlighted_cluster_ids"], [1, 99])
-            self.assertIn("Red, blue, and gold", caption)
-            self.assertIn("number of docked poses", caption)
-            self.assertNotIn("one actual globally lowest-RMSD evaluable pose", caption)
-            self.assertNotIn("diamond", caption)
-            self.assertNotIn("star", caption)
-            self.assertIn("top 20 clusters by lowest energy", caption)
+            self.assertIn("log16", audit["point_size"])
 
     def test_all_pose_plot_remains_a_separate_explicit_diagnostic(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -152,18 +166,79 @@ class ControlLandscapeTests(unittest.TestCase):
 
     def test_cluster_graph_states_independent_minima_on_the_figure(self):
         from matplotlib.figure import Figure
+        from PIL import Image
 
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             self.fixture(root)
+            plot, overlay, combined = (root / name for name in ('clusters.png', 'overlay.png', 'combined.png'))
+            self.assertTrue(figures.plot_clusters(root, plot, root / 'reference.sdf', 'test ligand'))
+            Image.new('RGB', (80, 60), 'blue').save(overlay)
             with mock.patch.object(Figure, "text", autospec=True, side_effect=Figure.text) as text:
-                self.assertTrue(figures.plot_clusters(root, root / "clusters.png",
-                                                     root / "reference.sdf", "test ligand"))
+                self.assertTrue(figures.combine_docking_cluster_panels(plot, overlay, combined, control=True))
             labels = [call.args[3] for call in text.call_args_list if len(call.args) > 3]
-            self.assertIn("Each circle shows the cluster's minimum energy and minimum experimental RMSD;\n"
-                          "these values may come from different poses within the same cluster.", labels)
+            legend_note = next(call for call in text.call_args_list if len(call.args) > 3
+                               and call.args[3] == "Energy and RMSD minima can come from different poses.")
+            values = next(call for call in text.call_args_list if len(call.args) > 3
+                          and "kcal/mol" in call.args[3])
+            self.assertLess(legend_note.args[2], values.args[2])
+            self.assertIn("Lowest-energy representatives", labels)
+            with plot.with_suffix('.csv').open(newline='') as handle:
+                clusters = list(csv.DictReader(handle))
+            for cluster in clusters:
+                if int(cluster["energy_rank"]) <= 3:
+                    count = int(cluster["pose_count"])
+                    noun = "pose" if count == 1 else "poses"
+                    self.assertIn(f"Cluster {cluster['cluster_id']} ({count} {noun})", labels)
+            rows = pdf_report.control_cluster_table_rows(clusters)
+            self.assertEqual(rows[0][1:3], ["Lowest energy", "Lowest RMSD"])
+            self.assertEqual(rows[1][0].getPlainText(), "Cluster 1")
+            self.assertIn("#d62728", rows[1][0].text)
+            self.assertEqual(rows[1][1:], ["-12.00 kcal/mol", "0.40 Å"])
+            self.assertEqual(len(rows), len(clusters) + 1)
 
-    def test_original_circle_population_and_axis_contract(self):
+    def test_full_study_paired_view_uses_closest_pose_from_a_different_cluster(self):
+        with tempfile.TemporaryDirectory() as directory:
+            control = Path(directory)
+            report = control / 'report'
+            analysis = report / 'control_pose_analysis'
+            analysis.mkdir(parents=True)
+            self.fixture(analysis)
+            (report / 'control_panel_A_cluster.csv').write_text(
+                'cluster_id,energy_rank,lowest_energy_pose_id\n1,1,1\n99,2,2\n')
+            (report / 'control_panel_A_cluster.json').write_text(json.dumps(
+                {'closest_to_crystal_pose': {'cluster_id': 99, 'pose_id': 2}}))
+            closest = report / 'closest.sdf'
+            with Chem.SDWriter(str(closest)) as writer:
+                writer.write(list(Chem.SDMolSupplier(str(analysis / 'all_poses.sdf')))[1])
+
+            def view(name, ligand, kind):
+                folder = report / name
+                folder.mkdir()
+                (folder / 'complex_plip_all_in_one.pml').touch()
+                return {'coordinate_kind': kind, 'interactions': folder / 'report.xml', 'ligand': ligand}
+
+            experimental = view('experimental', analysis / 'reference.sdf', 'experimental')
+            (experimental['interactions'].parent / 'run_manifest.json').write_text(json.dumps(
+                {'ligand_filter': {'resname': 'BTN', 'chain': 'A', 'position': '300'}}))
+            closest_view = view('closest', closest, 'docked')
+
+            def render(scene_script, ligand, reference, diagram, scene, *args, **kwargs):
+                diagram.touch()
+                scene.touch()
+
+            with mock.patch('docking_universal.pose_visuals.read_pose_view',
+                            side_effect=[experimental, closest_view]) as read, \
+                 mock.patch.object(figures, 'render_paired_contact_views', side_effect=render) as render_view:
+                figures.build_control_paired_views(control, 'pymol', include_all=True,
+                                                  include_energy_comparison=False)
+            self.assertEqual(read.call_count, 2)
+            self.assertEqual(render_view.call_args.args[1], closest)
+            pairs = json.loads((report / 'control_paired_interactions.json').read_text())['pairs']
+            self.assertEqual([row['role'] for row in pairs], ['experimental', 'lowest_rmsd'])
+            self.assertEqual(pairs[1]['heading'], 'Cluster 99 · Lowest-RMSD control pose')
+
+    def test_control_uses_shared_log_population_scale(self):
         from matplotlib.axes import Axes
 
         with tempfile.TemporaryDirectory() as directory:
@@ -177,7 +252,7 @@ class ControlLandscapeTests(unittest.TestCase):
             self.assertEqual(call.args[1], [-12, -5])
             self.assertAlmostEqual(call.args[2][0], .4, places=3)
             self.assertAlmostEqual(call.args[2][1], 12, places=3)
-            self.assertEqual(call.kwargs["s"], [86, 78])  # Two poses versus one.
+            self.assertEqual(call.kwargs["s"], [70, 30])  # Two poses versus one.
             self.assertEqual(call.kwargs["c"], list(figures.TOP_COLORS[:2]))
             self.assertEqual(call.kwargs["marker"], "o")
     def test_no_top_twenty_cluster_prefilter(self):
@@ -216,7 +291,7 @@ class ControlLandscapeTests(unittest.TestCase):
             self.assertEqual(audit["highlighted_cluster_ids"], [25, 24, 23])
             self.assertEqual(scatter.call_count, 1)
             self.assertEqual(scatter.call_args_list[0].kwargs["c"], list(figures.TOP_COLORS) + ["#b8c0c8"] * 17)
-            self.assertEqual(scatter.call_args_list[0].kwargs["s"], [78] * 20)
+            self.assertEqual(scatter.call_args_list[0].kwargs["s"], [30] * 20)
             self.assertEqual(audit["closest_to_crystal_pose_id"], 1)  # Retained in the full CSV.
             self.assertIsNone(audit["rmsd_cutoff"])
 
@@ -241,7 +316,7 @@ class ControlLandscapeTests(unittest.TestCase):
             self.assertEqual([row["pose_id"] for row in audit["poses"]], [1, 3])
             self.assertEqual(audit["closest_to_crystal_pose"]["energy_kcal_per_mol"], -10)
             output.with_suffix(".manifest.json").write_text(json.dumps(audit))
-            self.assertIn("one lowest-energy representative", pdf_report.control_overlay_description(output))
+            self.assertIn("lowest-energy pose from each highlighted cluster", pdf_report.control_overlay_description(output))
 
     def test_2d_interactions_use_global_closest_pose_not_lowest_energy_pose(self):
         with tempfile.TemporaryDirectory() as directory:

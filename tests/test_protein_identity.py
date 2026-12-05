@@ -57,6 +57,30 @@ class ProteinIdentityTests(unittest.TestCase):
         self.assertNotIn("[structure", target)
         self.assertNotIn("Escherichia", species)
 
+    def test_deposited_structure_title_is_the_fallback_when_protein_name_is_missing(self):
+        from docking_universal.services.protein_identity import report_target_heading
+        retained = {'structure_id': '1SWE', 'structure_title': 'CORE-STREPTAVIDIN WITH BIOTIN', 'proteins': []}
+        with tempfile.TemporaryDirectory() as directory:
+            actual = REPORT.report_target_identity(Path(directory), {}, {'target_identity': retained}, None, '')
+        self.assertEqual(actual, retained)
+        self.assertEqual(report_target_heading(actual, '1SWE'), 'Core-streptavidin with biotin (1SWE)')
+        self.assertEqual(target_identity_text(actual, '1SWE')[0], 'Core-streptavidin with biotin [1SWE]')
+
+    def test_report_normalizes_uppercase_without_changing_deposited_identity(self):
+        from docking_universal.services.protein_identity import report_target_heading
+
+        protein = {
+            "name": "POL PROTEIN (HIV-1 PROTEASE SUBTYPE C, UNP RESIDUES 1-99)",
+            "source_species": ["HUMAN IMMUNODEFICIENCY VIRUS 1"],
+        }
+        identity = {"structure_id": "2R8N", "proteins": [protein]}
+        self.assertEqual(
+            report_target_heading(identity, "input"),
+            "Pol protein (HIV-1 protease subtype C, UNP residues 1-99) (2R8N)",
+        )
+        self.assertEqual(target_identity_text(identity, "input")[1], "Human immunodeficiency virus 1")
+        self.assertTrue(protein["name"].isupper())
+
     def test_natural_and_synthetic_sources_remain_per_entity(self):
         metadata = {
             "entity": {"id": ["1", "2"], "pdbx_description": ["Protein X", "Protein Y"]},

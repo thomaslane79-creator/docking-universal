@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 from .qt import QtCore, QtGui, QtWidgets
-from ..pocket_metadata import POCKET_COLORS, candidate_pocket_number, candidate_display_label
+from ..pocket_metadata import POCKET_COLORS, candidate_pocket_number, candidate_display_labels
 from .pocket_evidence import (
     conformation_summary, has_obstruction_warning,
     LIGAND_EVIDENCE_COLOR, OBSTRUCTION_COLOR, OBSTRUCTION_BACKGROUND,
@@ -90,7 +90,9 @@ class PocketScorePlot(QtWidgets.QWidget):
         self.experimental_sites = set()
         self.supporting_counts = {}
         self.input_ligand_sites = set()
-        for index, candidate in enumerate(candidates if candidates is not None else state.workflow_data.get("pocket_candidates", [])):
+        candidates_to_display = candidates if candidates is not None else state.workflow_data.get("pocket_candidates", [])
+        display_labels = candidate_display_labels(candidates_to_display)
+        for index, candidate in enumerate(candidates_to_display):
             if candidates is None:
                 if hasattr(state, 'artifacts'):
                     from ..services.preparation_site_issues import candidate_with_model_change_review
@@ -99,7 +101,7 @@ class PocketScorePlot(QtWidgets.QWidget):
                     from ..services.pocket_review import candidate_with_input_ligand_evidence
                     candidate = candidate_with_input_ligand_evidence(state, candidate)
             identity = str(candidate["id"])
-            self.display_labels[identity] = candidate_display_label(candidate)
+            self.display_labels[identity] = display_labels[identity]
             evidence = candidate.get("evidence", {})
             group = evidence.get('site_group') or evidence.get('site_group_presentation')
             from ..pocket_sites import site_prediction_sources
@@ -252,19 +254,31 @@ class PocketScorePlot(QtWidgets.QWidget):
 
     def _plot_width(self):
         # Don't spread a small number of sites across a very wide window.
-        space = self.width() - (55 if self._legend_below() else 230)
+        space = self.width() - (55 if not self._legend_entries() or self._legend_below() else 230)
         return max(1, min(max(1, len(self.points)) * 82, space))
 
     def _legend_below(self):
-        return self.top_count is not None and self.width() < 230 + max(1, len(self.points)) * 65
+        return bool(self._legend_entries()) and self.top_count is not None and self.width() < 230 + max(1, len(self.points)) * 65
+
+    def _legend_entries(self):
+        displayed = {identity for identity, _, _ in self.points}
+        evidence = {identity for identity in displayed if self.evidence_counts.get(identity)}
+        entries = (
+            ('ligand', 'Possible ligand', evidence),
+            ('input', 'Selected input ligand', displayed & self.input_ligand_sites),
+            ('obstruction', 'Possible obstruction', displayed & self.conflicts),
+            ('removed', 'Removed in box', displayed & self.removed_components.keys()),
+            ('support', 'Supporting component',
+             any(self.supporting_counts.get(identity) for identity in displayed - evidence)),
+        )
+        return [(kind, label) for kind, label, present in entries if present]
 
     def _legend_columns(self):
         font = QtGui.QFont(self.font())
         font.setPointSizeF(10)
         metrics = QtGui.QFontMetricsF(font)
-        widest = max(metrics.horizontalAdvance(label) for label in (
-            'Possible ligand', 'Selected input ligand', 'Possible obstruction',
-            'Removed in box', 'Supporting component')) + 27
+        widest = max((metrics.horizontalAdvance(label)
+                      for _, label in self._legend_entries()), default=0) + 27
         return 2 if self.width() >= 24 + 2 * widest else 1
 
     def paintEvent(self, event):
@@ -334,7 +348,7 @@ class PocketScorePlot(QtWidgets.QWidget):
         self._draw_legend(painter)
 
     def _adjust_plot_height(self):
-        rows = math.ceil(5 / self._legend_columns()) if self._legend_below() else 0
+        rows = math.ceil(len(self._legend_entries()) / self._legend_columns()) if self._legend_below() else 0
         height = 250 + rows * 22 if rows else 235
         if self.height() != height:
             self.setFixedHeight(height)
@@ -346,13 +360,13 @@ class PocketScorePlot(QtWidgets.QWidget):
 
     def _draw_legend(self, painter):
         """Place the key next to the compact, horizontally scrollable plot."""
+        entries = self._legend_entries()
+        if not entries:
+            return
         legend_font = painter.font()
         below = self._legend_below()
         legend_font.setPointSizeF(10 if below else 11.25)
         painter.setFont(legend_font)
-        entries = [('ligand', 'Possible ligand'), ('input', 'Selected input ligand'),
-                   ('obstruction', 'Possible obstruction'), ('removed', 'Removed in box'),
-                   ('support', 'Supporting component')]
         x = 12 if below else 40 + self._plot_width() + 20
         painter.setPen(QtGui.QColor('#222222'))
         painter.drawText(QtCore.QPointF(x, 240 if below else 55), 'Key')

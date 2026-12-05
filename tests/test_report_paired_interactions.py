@@ -10,6 +10,24 @@ report = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(report)
 
 class PairedInteractionTests(unittest.TestCase):
+    def style(self, scene, diagram, xml, **crop):
+        from PIL.PngImagePlugin import PngInfo
+        from docking_universal.pose_visuals import PAIRED_CONTACT_PALETTE
+        from docking_universal.poseedit_renderer import LAYOUT_REVISION
+
+        with Image.open(scene) as image:
+            rendered = image.copy()
+        info = PngInfo()
+        info.add_text('du_contact_palette', PAIRED_CONTACT_PALETTE)
+        rendered.save(scene, pnginfo=info)
+        diagram.with_suffix('.manifest.json').write_text(report.json.dumps({
+            'schema_name': 'docking-universal-poseedit-render',
+            'renderer_policy': 'approved-poseedit-local-v1',
+            'layout_revision': LAYOUT_REVISION,
+            'plip_xml': str(xml),
+            'crop': crop or {'height': 60, 'diagramOnlyHeight': 60},
+        }))
+
     def test_large_report_image_keeps_display_size_and_source_resolution(self):
         with tempfile.TemporaryDirectory() as directory:
             source = Path(directory) / 'large.png'
@@ -33,15 +51,50 @@ class PairedInteractionTests(unittest.TestCase):
             Image.new('RGB', (80, 80), (0, 255, 0)).save(b)
             pair = {'scene': str(a), 'diagram': str(b), 'color': '#d62728',
                     'energy_rank': 1, 'cluster_id': 6, 'score': '-13.574'}
+            self.assertFalse(report.combine_paired_interaction(pair, out))
+            xml = root / 'report.xml'
+            xml.write_text('<report><bindingsite><interactions><hydrogen_bonds>'
+                           '<hydrogen_bond/></hydrogen_bonds></interactions></bindingsite></report>')
+            self.style(a, b, xml)
             self.assertTrue(report.combine_paired_interaction(pair, out))
             with Image.open(out) as result:
                 colors = set(result.getdata())
                 self.assertIn((255, 0, 255), colors)
                 self.assertIn((0, 255, 0), colors)
-                self.assertIn((77, 77, 255), colors)
-                self.assertIn((0, 128, 255), colors)
+                self.assertIn((116, 59, 181), colors)
+                self.assertIn((140, 154, 168), colors)
+                self.assertEqual(result.getpixel((15, result.height // 2)), (214, 39, 40))
+            self.assertTrue(report.combine_paired_interaction(pair, out, screening_control_reference=True))
+            with Image.open(out) as result:
+                self.assertEqual(result.getpixel((15, result.height // 2)), (255, 255, 255))
+                self.assertEqual(result.getpixel((95, 72)), (255, 255, 255))
             b.unlink()
             self.assertFalse(report.combine_paired_interaction(pair, out))
+
+    def test_legend_uses_only_detected_contact_types_and_matched_colors(self):
+        from PIL.PngImagePlugin import PngInfo
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scene, diagram, output = (root / name for name in ('scene.png', 'diagram.png', 'out.png'))
+            style = PngInfo()
+            style.add_text('du_contact_palette', 'poseedit-v3')
+            Image.new('RGB', (40, 40), 'black').save(scene, pnginfo=style)
+            artwork = Image.new('RGB', (40, 40), 'white')
+            artwork.paste((255, 0, 255), (0, 30, 40, 40))
+            artwork.save(diagram)
+            xml = root / 'report.xml'
+            xml.write_text('<report><bindingsite><interactions><hydrogen_bonds>'
+                           '<hydrogen_bond/></hydrogen_bonds></interactions></bindingsite></report>')
+            self.style(scene, diagram, xml, height=40, diagramOnlyHeight=30)
+            pair = {'scene': str(scene), 'diagram': str(diagram), 'color': '#d62728',
+                    'energy_rank': 1, 'cluster_id': 1}
+            self.assertTrue(report.combine_paired_interaction(pair, output))
+            with Image.open(output) as figure:
+                self.assertIn((71, 126, 199), {pixel for _, pixel in figure.getcolors(maxcolors=100000)})
+                colors = figure.getcolors(maxcolors=100000)
+                self.assertFalse({(0, 155, 73), (51, 204, 204), (255, 0, 255)}
+                                 & {pixel for _, pixel in colors})
 
     def test_control_pair_uses_explicit_pose_heading(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -51,4 +104,30 @@ class PairedInteractionTests(unittest.TestCase):
             Image.new('RGB', (20, 20), 'red').save(b)
             pair = {'scene': str(a), 'diagram': str(b), 'color': '#b638a0',
                     'energy_rank': 1, 'heading': 'Experimental reference'}
+            xml = root / 'report.xml'
+            xml.write_text('<report><bindingsite><interactions/></bindingsite></report>')
+            self.style(a, b, xml)
             self.assertTrue(report.combine_paired_interaction(pair, root/'control.png'))
+
+    def test_verified_empty_site_does_not_show_plip_contact_swatch(self):
+        from PIL.PngImagePlugin import PngInfo
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scene, diagram, output = (root / name for name in ('scene.png', 'diagram.png', 'out.png'))
+            palette = PngInfo()
+            palette.add_text('du_contact_palette', 'poseedit-v3')
+            Image.new('RGB', (60, 60), 'black').save(scene, pnginfo=palette)
+            Image.new('RGB', (90, 60), 'black').save(diagram)
+            xml = root / 'report.xml'
+            xml.write_text('<report><bindingsite><interactions><hydrogen_bonds/>'
+                           '</interactions></bindingsite></report>')
+            self.style(scene, diagram, xml)
+            pair = {'scene': str(scene), 'diagram': str(diagram), 'color': '#d62728',
+                    'energy_rank': 1, 'cluster_id': 1}
+            self.assertEqual(report.paired_plip_contact_kinds(diagram), set())
+            self.assertTrue(report.combine_paired_interaction(pair, output))
+            with Image.open(output) as figure:
+                colors = {pixel for _, pixel in figure.getcolors(maxcolors=100000)}
+                self.assertNotIn((116, 59, 181), colors)
+                self.assertIn((140, 154, 168), colors)

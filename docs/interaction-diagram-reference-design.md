@@ -22,7 +22,7 @@ repository under the [data-privacy boundary](data-privacy.md).
   orders, aromaticity, heteroatoms, and stereochemical marks are preserved.
 - An interacting protein residue is shown with the relevant complete side chain.
   A main-chain interaction instead includes the relevant backbone atoms.
-- Hydrogen bonds are light-blue dashed atom-to-atom connectors.
+- Hydrogen bonds are muted-blue dashed atom-to-atom connectors.
 - Pi interactions use PoseEdit-style cyan centroid markers and dashed centroid
   connectors. Their legend entry is `π–π stacking`.
 - Hydrophobic contacts use smooth green boundary segments. Every displayed
@@ -78,6 +78,18 @@ The renderer must satisfy all of these rules:
 6. If a valid collision-free layout cannot be found, the renderer reports a
    layout failure. It must not silently emit an overlapping figure while claiming
    zero overlaps.
+
+## Report rendering
+
+- New screening reports and selected-run re-exports use the same cluster plot
+  and panel compositor in `docking-universal-report-figures.py`. The cluster
+  legend sits below the panels, outside both axes.
+- Screening and control use `render_paired_contact_views` for the paired
+  artwork. The PDF compositor requires the current palette and 2D artwork crop
+  from the retained render metadata, then places one shared key below the pair.
+- Re-export can render older pairs from their retained coordinates and PLIP
+  evidence in temporary storage. Missing required data fails report generation.
+  A verified ligand site with zero contacts is labeled as such.
 
 ## Validation contract
 

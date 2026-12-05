@@ -107,7 +107,15 @@ def recovery_input(state):
             if not artifact.sha256 or not Path(artifact.path).is_file() or sha256(Path(artifact.path)) != artifact.sha256:
                 raise ValueError('Registered original receptor input changed before model review')
     working = Path(setup['working_directory'])
-    normalized = normalize_structure_input(source, working / '.docking-universal-model-review-inputs')
+    bound_reference = None
+    if setup.get('legacy_ligand_alias'):
+        bound_reference = (setup['ligand_resname'], setup['ligand_chain_id'],
+                           setup['ligand_residue_number'] + (setup.get('ligand_insertion_code') or ''))
+    normalized = normalize_structure_input(
+        source, working / '.docking-universal-model-review-inputs',
+        bound_reference=bound_reference,
+        receptor_projection=setup.get('site_mode') == 'pockets' and not setup.get('ligand_resname'),
+    )
     if normalized.source_sha256 != expected:
         raise ValueError('Original receptor source changed during model review')
     existing = Path(setup.get('input_pdb') or '')
@@ -332,6 +340,19 @@ def recovery_guidance(state, source_path):
             for key, lines in source_atoms.items():
                 if any(line[76:78].strip().lower() == element.lower() for line in lines):
                     reported.setdefault(key, 'Unsupported element ' + element)
+        if result['diagnosis_code'] == 'repair_geometry':
+            identifiers = set()
+            for group in re.findall(r'Template matching failed for:\s*\[([^\]]*)\]', text):
+                identifiers.update(re.findall(r"""['"]([^'"]+)['"]""", group))
+            matches = {}
+            for key in source_atoms:
+                _, chain, number, insertion = key
+                identifier = f'{chain}:{number}{insertion}'
+                if identifier in identifiers:
+                    matches.setdefault(identifier, []).append(key)
+            for keys in matches.values():
+                if len(keys) == 1:
+                    reported.setdefault(keys[0], 'Template matching failed during receptor preparation')
         result['prefer_guarded_sidechain_repair'] = bool(repair_exclusion_keys & source_atoms.keys())
         result['affected_residues'] = [
             dict(zip(('resname', 'chain', 'number', 'insertion_code'), key), reason=reported[key])
@@ -422,6 +443,8 @@ def prepare_failed_receptor_changes(runner, state, model_changes, *, request_id,
     record_path = model_root / 'reviewed_model.json'
     record_path.write_text(json.dumps(model_record, indent=2) + '\n')
     record_hash = sha256(record_path)
+    if original.structure_input.legacy_ligand_alias:
+        values['ligand_resname'] = original.structure_input.legacy_ligand_alias
     values.update(input_pdb=model, working_directory=model_root / 'preparation', pdbfixer=repair_mode,
                   reduce2='off', protonation='off',
                   preparation_backend=preview['preparation_backend'])

@@ -19,6 +19,10 @@ different examples to demonstrate workflows, decisions, and edge cases. Keep
 shared feature explanations, terminology, and troubleshooting on reference
 pages that examples can link to directly.
 
+Use the first fresh-input GUI acceptance run as the source for the first wiki
+chapter. The [reference-study walkthrough](reference-study-walkthrough.md)
+defines the evidence to retain and how to review it before publication.
+
 ### Compound lookup from the molecule inspector (future)
 
 Let users look up the selected deposited component by its identifier to see

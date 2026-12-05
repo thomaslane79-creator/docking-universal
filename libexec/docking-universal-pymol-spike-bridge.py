@@ -123,105 +123,104 @@ class BridgeCore:
             name = self._name(payload.get("object_name", "du_evidence_ligand"))
             if not path.is_file() or path.suffix.lower() != ".pdb":
                 raise ValueError("Evidence ligand must name an existing retained PDB")
-            receptor_path = Path(str(payload.get("receptor_path", ""))).expanduser().resolve()
-            if receptor_path.is_file() and receptor_path.suffix.lower() in SAFE_SUFFIXES:
-                # Rebuild from coordinates, rather than trying to identify every
-                # generated surface/box object in an arbitrary report session.
-                if hasattr(self.cmd, "reinitialize"):
-                    self.cmd.reinitialize()
-                else:
-                    self.cmd.delete("all")
-                self.cmd.load(str(receptor_path), "receptor")
-            self.cmd.hide("everything", "all")
-            # Report sessions may use generated names for cavity surfaces and
-            # boxes, so pattern deletion alone is insufficient. Preserve the
-            # receptor object and remove every other object before loading the
-            # one evidence ligand requested by the user.
-            if hasattr(self.cmd, "get_names"):
-                for object_name in list(self.cmd.get_names("objects") or []):
-                    if object_name != "receptor":
-                        self.cmd.delete(object_name)
-            self.cmd.show("cartoon", "receptor")
-            self.cmd.color("gray70", "receptor")
-            # Replace, rather than accumulate, experimental observations when
-            # the user double-clicks different evidence rows.  The wildcard
-            # also clears suffixed variants left by repeated scene loads.
-            for stale_name in (
-                f"{name}*", "supporting_ligand*", "representative_ligand*",
-                "evidence_ligand*", "du_pocket*", "du_box*", "docking_box*",
-                "selected_pocket*", "cavity_core*", "pocket_surface*",
-            ):
-                self.cmd.delete(stale_name)
-            self.cmd.load(str(path), name)
-            self.cmd.hide("everything", name)
-            self.cmd.show("sticks", name)
-            self.cmd.color("green", f"{name} and elem C")
-            self.cmd.set("stick_radius", 0.32, name)
-            # Recenter on the complete receptor so repeated evidence choices
-            # never leave a ligand-only, tightly magnified camera.
-            self.cmd.orient("receptor")
-            selection = " or ".join(f"du_evidence_ligand_{i}" for i in range(1, len(paths) + 1))
-            self.cmd.zoom(selection, buffer=2, complete=0, animate=0)
-            self.cmd.set("clip_mode", 0)
-            self.cmd.clip("near", 0)
-            self.cmd.clip("far", 0)
-            return {"object_name": name, "path": str(path), "atoms": int(self.cmd.count_atoms(name))}
+            view = self.cmd.get_view()
+            try:
+                receptor_path = Path(str(payload.get("receptor_path", ""))).expanduser().resolve()
+                if receptor_path.is_file() and receptor_path.suffix.lower() in SAFE_SUFFIXES:
+                    # Rebuild from coordinates, rather than trying to identify every
+                    # generated surface/box object in an arbitrary report session.
+                    if hasattr(self.cmd, "reinitialize"):
+                        self.cmd.reinitialize()
+                    else:
+                        self.cmd.delete("all")
+                    self.cmd.load(str(receptor_path), "receptor", zoom=0)
+                self.cmd.hide("everything", "all")
+                # Report sessions may use generated names for cavity surfaces and
+                # boxes, so pattern deletion alone is insufficient. Preserve the
+                # receptor object and remove every other object before loading the
+                # one evidence ligand requested by the user.
+                if hasattr(self.cmd, "get_names"):
+                    for object_name in list(self.cmd.get_names("objects") or []):
+                        if object_name != "receptor":
+                            self.cmd.delete(object_name)
+                self.cmd.show("cartoon", "receptor")
+                self.cmd.color("gray70", "receptor")
+                # Replace, rather than accumulate, experimental observations when
+                # the user double-clicks different evidence rows.  The wildcard
+                # also clears suffixed variants left by repeated scene loads.
+                for stale_name in (
+                    f"{name}*", "supporting_ligand*", "representative_ligand*",
+                    "evidence_ligand*", "du_pocket*", "du_box*", "docking_box*",
+                    "selected_pocket*", "cavity_core*", "pocket_surface*",
+                ):
+                    self.cmd.delete(stale_name)
+                self.cmd.load(str(path), name, zoom=0)
+                self.cmd.hide("everything", name)
+                self.cmd.show("sticks", name)
+                self.cmd.color("green", f"{name} and elem C")
+                self.cmd.set("stick_radius", 0.32, name)
+                return {"object_name": name, "path": str(path), "atoms": int(self.cmd.count_atoms(name))}
+            finally:
+                self.cmd.set_view(view)
         if operation == "show_evidence_ligands":
             paths = [Path(str(value)).expanduser().resolve() for value in (payload.get("paths") or [])]
             if not paths or any(not path.is_file() or path.suffix.lower() != ".pdb" for path in paths):
                 raise ValueError("Evidence comparison requires existing retained PDB ligands")
-            receptor_path = Path(str(payload.get("receptor_path", ""))).expanduser().resolve()
-            if receptor_path.is_file() and receptor_path.suffix.lower() in SAFE_SUFFIXES:
-                if hasattr(self.cmd, "reinitialize"):
-                    self.cmd.reinitialize()
-                else:
-                    self.cmd.delete("all")
-                self.cmd.load(str(receptor_path), "receptor")
-            # Start from a clean evidence presentation.  Hiding everything
-            # first guarantees stale surfaces/boxes cannot remain visible even
-            # if a scene used an unexpected generated object name.
-            self.cmd.hide("everything", "all")
-            if hasattr(self.cmd, "get_names"):
-                for object_name in list(self.cmd.get_names("objects") or []):
-                    if object_name != "receptor":
-                        self.cmd.delete(object_name)
-            self.cmd.show("cartoon", "receptor")
-            self.cmd.color("gray70", "receptor")
-            for index, path in enumerate(paths, 1):
-                name = f"du_evidence_ligand_{index}"
-                self.cmd.load(str(path), name)
-                self.cmd.hide("everything", name)
-                self.cmd.show("sticks", name)
-                self.cmd.color("green", f"{name} and elem C")
-                self.cmd.set("stick_radius", 0.32, name)
-            self.cmd.orient("receptor")
-            self.cmd.zoom("receptor", buffer=12)
-            self.cmd.set("clip_mode", 0)
-            self.cmd.clip("near", 0)
-            self.cmd.clip("far", 0)
-            return {"object_names": [f"du_evidence_ligand_{index}" for index in range(1, len(paths) + 1)]}
+            view = self.cmd.get_view()
+            try:
+                receptor_path = Path(str(payload.get("receptor_path", ""))).expanduser().resolve()
+                if receptor_path.is_file() and receptor_path.suffix.lower() in SAFE_SUFFIXES:
+                    if hasattr(self.cmd, "reinitialize"):
+                        self.cmd.reinitialize()
+                    else:
+                        self.cmd.delete("all")
+                    self.cmd.load(str(receptor_path), "receptor", zoom=0)
+                # Start from a clean evidence presentation.  Hiding everything
+                # first guarantees stale surfaces/boxes cannot remain visible even
+                # if a scene used an unexpected generated object name.
+                self.cmd.hide("everything", "all")
+                if hasattr(self.cmd, "get_names"):
+                    for object_name in list(self.cmd.get_names("objects") or []):
+                        if object_name != "receptor":
+                            self.cmd.delete(object_name)
+                self.cmd.show("cartoon", "receptor")
+                self.cmd.color("gray70", "receptor")
+                for index, path in enumerate(paths, 1):
+                    name = f"du_evidence_ligand_{index}"
+                    self.cmd.load(str(path), name, zoom=0)
+                    self.cmd.hide("everything", name)
+                    self.cmd.show("sticks", name)
+                    self.cmd.color("green", f"{name} and elem C")
+                    self.cmd.set("stick_radius", 0.32, name)
+                return {"object_names": [f"du_evidence_ligand_{index}" for index in range(1, len(paths) + 1)]}
+            finally:
+                self.cmd.set_view(view)
         if operation == "sync_evidence_ligands":
             paths = [Path(str(value)).expanduser().resolve() for value in (payload.get("paths") or [])]
             if any(not path.is_file() or path.suffix.lower() != ".pdb" for path in paths):
                 raise ValueError("Evidence selection contains a missing PDB")
-            # Keep the report scene loaded, but visually push all prior content
-            # into the background while the evidence browser has focus.
-            self.cmd.hide("everything", "all")
-            self.cmd.show("cartoon", "receptor")
-            self.cmd.color("gray70", "receptor")
-            # Keep the report receptor/pockets/boxes intact; only replace the
-            # evidence objects managed by this interaction panel.
-            for object_name in list(self.cmd.get_names("objects") or []):
-                if object_name.startswith("du_evidence_ligand"):
-                    self.cmd.delete(object_name)
-            for index, path in enumerate(paths, 1):
-                name = f"du_evidence_ligand_{index}"
-                self.cmd.load(str(path), name)
-                self.cmd.hide("everything", name)
-                self.cmd.show("sticks", name)
-                self.cmd.color("green", f"{name} and elem C")
-                self.cmd.set("stick_radius", 0.32, name)
-            return {"object_names": [f"du_evidence_ligand_{i}" for i in range(1, len(paths) + 1)]}
+            view = self.cmd.get_view()
+            try:
+                # Keep the report scene loaded, but visually push all prior content
+                # into the background while the evidence browser has focus.
+                self.cmd.hide("everything", "all")
+                self.cmd.show("cartoon", "receptor")
+                self.cmd.color("gray70", "receptor")
+                # Keep the report receptor/pockets/boxes intact; only replace the
+                # evidence objects managed by this interaction panel.
+                for object_name in list(self.cmd.get_names("objects") or []):
+                    if object_name.startswith("du_evidence_ligand"):
+                        self.cmd.delete(object_name)
+                for index, path in enumerate(paths, 1):
+                    name = f"du_evidence_ligand_{index}"
+                    self.cmd.load(str(path), name, zoom=0)
+                    self.cmd.hide("everything", name)
+                    self.cmd.show("sticks", name)
+                    self.cmd.color("green", f"{name} and elem C")
+                    self.cmd.set("stick_radius", 0.32, name)
+                return {"object_names": [f"du_evidence_ligand_{i}" for i in range(1, len(paths) + 1)]}
+            finally:
+                self.cmd.set_view(view)
         if operation == "load_pocket":
             path = Path(str(payload.get("path", ""))).expanduser().resolve()
             name = self._name(payload.get("object_name", ""))
@@ -345,6 +344,14 @@ class BridgeCore:
                 "visible_associated": sorted(visible_associated),
             }
             return {"name": name, **self.boxes[name]}
+        if operation == "set_pockets_hidden":
+            from docking_universal.viewer.scene_style import hide_pocket_objects
+
+            hidden = bool(payload.get("hidden"))
+            self._temporarily_hidden_pockets = hide_pocket_objects(
+                self.cmd, hidden, getattr(self, "_temporarily_hidden_pockets", set()),
+            )
+            return {"hidden": hidden}
         if operation == "set_site_review_visibility":
             visible = bool(payload.get("has_selection") and payload.get("show_boxes"))
             for name in self.cmd.get_names("objects"):
@@ -353,6 +360,15 @@ class BridgeCore:
                 elif name == "du_box":
                     (self.cmd.enable if visible else self.cmd.disable)(name)
             return {"visible": visible}
+        if operation == "show_removed_residue_markers":
+            from docking_universal.viewer.scene_style import show_removed_residue_markers
+
+            self._removed_marker_float_labels = show_removed_residue_markers(
+                self.cmd, payload["markers"],
+                labels_visible=bool(payload.get("labels_visible", True)),
+                previous_float_labels=getattr(self, "_removed_marker_float_labels", None),
+            )
+            return {}
         if operation == "center_review_point":
             center = payload.get("center")
             if not isinstance(center, list) or len(center) != 3 or not all(math.isfinite(float(v)) for v in center):

@@ -3,7 +3,10 @@ import path from 'node:path';
 
 const outputRoot = process.argv[2];
 const assetsRoot = process.argv[3];
-if (!outputRoot || !assetsRoot) throw new Error('usage: build_page.mjs OUTPUT_ROOT ASSETS_ROOT');
+const contactColors = JSON.parse(process.argv[4] || 'null');
+if (!outputRoot || !assetsRoot || !contactColors) {
+  throw new Error('usage: build_page.mjs OUTPUT_ROOT ASSETS_ROOT CONTACT_COLORS_JSON');
+}
 
 fs.mkdirSync(outputRoot, {recursive: true});
 for (const name of [
@@ -43,10 +46,10 @@ html,body{margin:0;background:#fff;font-family:Arial,sans-serif}
 #wrap{width:920px;height:620px;position:relative;overflow:hidden;background:#fff}
 #draw-area{width:920px;height:565px;display:block}
 #legend{position:absolute;z-index:2;left:50%;bottom:10px;transform:translateX(-50%);padding:7px 10px;border:1px solid #d9e2f3;border-radius:7px;background:#f7f9fd;color:#355a93;display:flex;gap:18px;align-items:center;white-space:nowrap;font:13px Arial}
-.hbond{display:inline-block;width:28px;border-top:2px dashed #5f92ff;margin-right:6px;vertical-align:middle}
-.hydro{display:inline-block;width:28px;border-top:2px solid #009b49;margin-right:6px;vertical-align:middle}
-.pipi{display:inline-block;width:28px;border-top:3px double #33cccc;margin-right:6px;vertical-align:middle}
-</style></head><body><div id="wrap"><svg id="draw-area"></svg><div id="legend"><span><i class="hbond"></i>Hydrogen bond</span><span><i class="hydro"></i>Hydrophobic contact</span><span id="pi-legend"><i class="pipi"></i>π–π stacking</span></div></div>
+.hbond{display:inline-block;width:28px;border-top:2px dashed ${contactColors.hydrogen_bond};margin-right:6px;vertical-align:middle}
+.hydro{display:inline-block;width:28px;border-top:2px solid ${contactColors.hydrophobic_interaction};margin-right:6px;vertical-align:middle}
+.pipi{display:inline-block;width:28px;border-top:3px double ${contactColors.pi_stack};margin-right:6px;vertical-align:middle}
+</style></head><body><div id="wrap"><svg id="draw-area"></svg><div id="legend"><span id="hbond-legend"><i class="hbond"></i>Hydrogen bond</span><span id="hydro-legend"><i class="hydro"></i>Hydrophobic contact</span><span id="pi-legend"><i class="pipi"></i>π–π stacking</span></div></div>
 <script src="d3.min.js"></script><script src="fraction.min.js"></script>
 <script src="smiles-drawer.min.js"></script><script src="interaction-drawer.js"></script>
 <script src="actual-pose-data.js"></script><script src="plip-conversion-data.js"></script><script src="hydrophobic-layout-data.js"></script><script src="residue-scale.js"></script><script src="pack-scene.js"></script><script>
@@ -58,7 +61,12 @@ try {
       text: contact.residueName[0] + contact.residueName.slice(1).toLowerCase() + contact.residueNumber + contact.chain,
       residue: {name: contact.residueName, number: contact.residueNumber, chain: contact.chain}
     }));
-  if (!(plip.piStackings || []).length) document.getElementById('pi-legend').remove();
+  for (const [kind, id] of Object.entries({
+    hydrogenBonds: 'hbond-legend', hydrophobicContacts: 'hydro-legend', piStackings: 'pi-legend'
+  })) {
+    if (!(plip[kind] || []).length) document.getElementById(id).remove();
+  }
+  if (!document.getElementById('legend').children.length) document.getElementById('legend').remove();
   const templates = window.InteractionDrawerTemplates;
   const byAtom = Object.fromEntries(scene.structures[0].atoms.map(atom => [atom.id, atom]));
   const residueTargets = [];
@@ -210,13 +218,71 @@ try {
   // placement can fail at larger fonts even though the actual drawing is valid.
   const drawer = new window.InteractionDrawerClass('draw-area', {
     allowInteraction:false, ...window.poseDiagramStyle,
+    colors: {
+      atomPairInteractions: '${contactColors.hydrogen_bond}',
+      hydrophobicContacts: '${contactColors.hydrophobic_interaction}',
+      piStackings: '${contactColors.pi_stack}',
+      RingCenterColor: '${contactColors.pi_stack}'
+    },
     allowedStructureRepresentations:{default:['default']}
   });
   drawer.addByJSON(JSON.stringify({scene}));
+  const residueNames = new Set(window.__contactLabels.map(contact => contact.text));
+  const inkCanvas = document.createElement('canvas');
+  inkCanvas.width = 768;
+  inkCanvas.height = 160;
+  const ink = inkCanvas.getContext('2d', {willReadFrequently: true});
+  const scale = 4;
+  for (const label of document.querySelectorAll('#draw-area text')) {
+    if (!residueNames.has(label.textContent.trim()) ||
+        label.closest('[id*="_dbg"],[id*="_sc"]')) continue;
+    const bounds = label.getBBox();
+    if (!bounds.width || !bounds.height) continue;
+    const style = getComputedStyle(label);
+    if (style.display === 'none' || style.visibility === 'hidden') continue;
+    ink.clearRect(0, 0, inkCanvas.width, inkCanvas.height);
+    ink.font = [style.fontWeight, parseFloat(style.fontSize) * scale + 'px', style.fontFamily].join(' ');
+    const baseline = 96;
+    const inset = 16;
+    const text = label.textContent.trim();
+    const metrics = ink.measureText(text);
+    ink.fillText(text, inset, baseline);
+    const pixels = ink.getImageData(0, 0, inkCanvas.width, inkCanvas.height).data;
+    let weight = 0, moment = 0;
+    for (let y = 0; y < inkCanvas.height; y++) {
+      for (let x = 0; x < inkCanvas.width; x++) {
+        const alpha = pixels[(y * inkCanvas.width + x) * 4 + 3];
+        weight += alpha;
+        moment += (y + 0.5) * alpha;
+      }
+    }
+    const cx = bounds.x + bounds.width / 2;
+    const cy = bounds.y + bounds.height / 2;
+    const inkCenter = weight ? (moment / weight - baseline) / scale : 0;
+    const inkWidth = (metrics.actualBoundingBoxLeft + metrics.actualBoundingBoxRight) / scale;
+    const halfHeight = Math.max(metrics.actualBoundingBoxAscent / scale + inkCenter,
+                                metrics.actualBoundingBoxDescent / scale - inkCenter) + 0.8;
+    const frame = document.createElementNS(label.namespaceURI, 'rect');
+    frame.setAttribute('class', 'pose-residue-label');
+    frame.setAttribute('x', cx - inkWidth / 2 - 1.4);
+    frame.setAttribute('y', cy - halfHeight);
+    frame.setAttribute('width', inkWidth + 2.8);
+    frame.setAttribute('height', halfHeight * 2);
+    frame.setAttribute('rx', 1.1);
+    frame.setAttribute('fill', 'white');
+    frame.setAttribute('stroke', style.fill);
+    frame.setAttribute('stroke-width', 0.35);
+    label.before(frame);
+    label.style.textAnchor = 'start';
+    label.style.dominantBaseline = 'alphabetic';
+    label.setAttribute('x', cx + (metrics.actualBoundingBoxLeft - metrics.actualBoundingBoxRight) / (2 * scale));
+    label.setAttribute('y', cy - inkCenter);
+  }
   window.__sceneJson = drawer.getJson();
   window.__renderDone = true;
 } catch (error) {
-  document.getElementById('legend').textContent = 'Render error: ' + error;
+  const legend = document.getElementById('legend');
+  if (legend) legend.textContent = 'Render error: ' + error;
   window.__renderError = String(error.stack || error);
 }
 </script></body></html>`;

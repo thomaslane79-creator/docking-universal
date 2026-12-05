@@ -6,6 +6,7 @@ import re
 
 from .qt import QtCore, QtWidgets
 from .explanations import ExplanationLabel
+from .navigation_table import enable_table_sorting
 
 
 def study_id_from_name(name: str) -> str:
@@ -54,6 +55,7 @@ class StudyLauncherDialog(QtWidgets.QDialog):
         self.studies.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.studies.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
         self.studies.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        enable_table_sorting(self.studies)
         self.studies.horizontalHeader().setStretchLastSection(True)
         self.studies.itemSelectionChanged.connect(self._selection_changed)
         self.studies.itemDoubleClicked.connect(lambda _item: self.open_selected())
@@ -129,6 +131,12 @@ class StudyLauncherDialog(QtWidgets.QDialog):
 
     def reload(self) -> None:
         values = self.store.list_studies()
+        selected = self.studies.selectedItems()
+        selected_id = selected[0].data(QtCore.Qt.ItemDataRole.UserRole) if selected else None
+        blocker = QtCore.QSignalBlocker(self.studies)
+        sorting = self.studies.isSortingEnabled()
+        self.studies.setSortingEnabled(False)
+        self.studies.clearSelection()
         self.studies.setRowCount(len(values))
         self.studies.setVisible(bool(values) and self.mode != "create")
         self.empty_notice.setVisible(not values and self.mode != "create")
@@ -139,6 +147,13 @@ class StudyLauncherDialog(QtWidgets.QDialog):
                 if column == 0:
                     item.setData(QtCore.Qt.ItemDataRole.UserRole, state.study_id)
                 self.studies.setItem(row, column, item)
+        self.studies.setSortingEnabled(sorting)
+        if selected_id is not None:
+            for row in range(self.studies.rowCount()):
+                if self.studies.item(row, 0).data(QtCore.Qt.ItemDataRole.UserRole) == selected_id:
+                    self.studies.selectRow(row)
+                    break
+        del blocker
         self.studies.resizeColumnsToContents()
         self._selection_changed()
 

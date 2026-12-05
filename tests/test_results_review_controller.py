@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,6 +32,11 @@ class ResultsReviewControllerTests(unittest.TestCase):
         cache.mkdir(parents=True)
         diagram = cache / "interaction_diagram.png"
         diagram.write_bytes(b"png")
+        self.assertEqual(self.decide().action, "request")
+        diagram.with_suffix(".manifest.json").write_text(json.dumps({
+            "schema_name": "docking-universal-poseedit-render",
+            "renderer_policy": "approved-poseedit-local-v1",
+        }))
         decision = self.decide()
         self.assertEqual(decision.action, "cached")
         self.assertEqual(decision.diagram, diagram)

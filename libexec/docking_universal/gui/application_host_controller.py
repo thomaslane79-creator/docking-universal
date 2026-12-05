@@ -39,6 +39,12 @@ class ApplicationHostController:
     def reopen_site_review(self, revision):
         return self._request('reopen_site_review', {}, revision)
 
+    def restart_study_setup(self, revision):
+        return self._request('restart_study_setup', {}, revision)
+
+    def discard_unsaved_study(self, revision):
+        return self._request('discard_unsaved_study', {}, revision)
+
     def start_preparation(self, payload, revision):
         return self._request("start_receptor_preparation", payload, revision)
 

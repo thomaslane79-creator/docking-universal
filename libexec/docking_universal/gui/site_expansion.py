@@ -1,6 +1,7 @@
 """Exact box-expansion preview, before the existing region-approval decision."""
 from .qt import QtCore, QtWidgets
 from .explanations import ExplanationLabel
+from .navigation_table import enable_table_sorting, numeric_cell
 
 
 class SiteExpansionDialog(QtWidgets.QDialog):
@@ -34,6 +35,7 @@ class SiteExpansionDialog(QtWidgets.QDialog):
         self.geometry_table = QtWidgets.QTableWidget(3, 5)
         self.geometry_table.setHorizontalHeaderLabels(('Axis', 'Old center (Å)', 'New center (Å)', 'Old size (Å)', 'New size (Å)'))
         self.geometry_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        enable_table_sorting(self.geometry_table)
         self.geometry_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
         self.geometry_table.setMaximumHeight(140)
         layout.addWidget(self.geometry_table)
@@ -50,6 +52,8 @@ class SiteExpansionDialog(QtWidgets.QDialog):
         layout.addWidget(buttons)
 
         def refresh():
+            sorting = self.geometry_table.isSortingEnabled()
+            self.geometry_table.setSortingEnabled(False)
             try:
                 self.preview = preview(self.base.currentText())
                 old, new = self.preview['original_geometry'], self.preview['geometry']
@@ -57,8 +61,8 @@ class SiteExpansionDialog(QtWidgets.QDialog):
                     values = (axis.upper(), old['center_' + axis], new['center_' + axis],
                               old['size_' + axis], new['size_' + axis])
                     for col, value in enumerate(values):
-                        self.geometry_table.setItem(row, col, QtWidgets.QTableWidgetItem(
-                            value if isinstance(value, str) else f'{value:.3f}'))
+                        self.geometry_table.setItem(row, col,
+                            QtWidgets.QTableWidgetItem(value) if col == 0 else numeric_cell(value, f'{value:.3f}'))
                 lines = [f"{len(self.preview['ligands'])} complete experimental ligand(s); 4 Å margin."]
                 for axis, faces in self.preview['face_extensions'].items():
                     lines.append(f"{axis.upper()} faces: −{faces['lower_extension_angstrom']:.3f} Å / +{faces['upper_extension_angstrom']:.3f} Å outward")
@@ -74,6 +78,8 @@ class SiteExpansionDialog(QtWidgets.QDialog):
                 self.preview = None
                 self.geometry_table.clearContents()
                 self.details.setPlainText(str(exc))
+            finally:
+                self.geometry_table.setSortingEnabled(sorting)
             self.show_box.setEnabled(bool(show_box and self.preview))
             self.use_box.setEnabled(bool(self.preview and self.rationale.text().strip()))
 

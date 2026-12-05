@@ -71,7 +71,7 @@ class ReclusteringTests(unittest.TestCase):
     def test_looser_cutoff_changes_grouping_not_scores(self):
         result, tight = self.run_worker('1.0', self.root/'tight')
         self.assertEqual(result.returncode, 0, result.stderr)
-        result, loose = self.run_worker('2.0', self.root/'loose')
+        result, loose = self.run_worker('2.5', self.root/'loose')
         self.assertEqual(result.returncode, 0, result.stderr)
         a = json.loads((tight/'clustering_manifest.json').read_text())
         b = json.loads((loose/'clustering_manifest.json').read_text())
@@ -79,6 +79,14 @@ class ReclusteringTests(unittest.TestCase):
         for folder in (tight, loose):
             with (folder/'pose_inventory.csv').open() as handle:
                 self.assertEqual([float(r['energy_kcal_per_mol']) for r in csv.DictReader(handle)], [-6,-5,-4])
+
+    def test_cutoff_applies_to_lowest_energy_representative(self):
+        result, out = self.run_worker('2.0')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        with (out / 'pose_inventory.csv').open(newline='') as handle:
+            first, second, third = list(csv.DictReader(handle))
+        self.assertEqual(first['cluster_id'], second['cluster_id'])
+        self.assertNotEqual(first['cluster_id'], third['cluster_id'])
 
     def test_old_output_is_never_overwritten(self):
         output = self.root/'existing'; output.mkdir(); (output/'keep').write_text('original')

@@ -39,6 +39,7 @@ def inspect_protocol_bundle(source):
     if source.suffix.lower() != '.duprotocol' or not source.is_file():
         raise ValueError('Choose an existing .duprotocol bundle')
     before = _digest(source)
+    identity = {}
     try:
         with zipfile.ZipFile(source) as archive:
             members = archive.infolist()
@@ -104,6 +105,22 @@ def inspect_protocol_bundle(source):
                 verify_locked(region.get('box'), region.get('box_sha256'), 'region')
             if regions and locked.get('boxes') and regions != locked['boxes']:
                 raise ValueError('Protocol contains inconsistent locked region inventories')
+            identity = record.get('target_identity') or {}
+            if not identity:
+                from .protein_identity import read_protein_identity
+
+                coordinate = record.get('coordinate_source') or {}
+                if coordinate.get('structure'):
+                    name = str(base / str(coordinate['structure']))
+                    suffix = PurePosixPath(name).suffix.lower()
+                    if (suffix in {'.cif', '.mmcif', '.pdb'} and name in inventory
+                            and inventory[name] == coordinate.get('structure_sha256')
+                            and paths[name].file_size <= 64 * 1024**2):
+                        with tempfile.TemporaryDirectory() as directory:
+                            deposited = Path(directory) / ('structure' + suffix)
+                            with archive.open(name) as source_file, deposited.open('wb') as target_file:
+                                shutil.copyfileobj(source_file, target_file)
+                            identity = read_protein_identity(deposited)
     except (OSError, KeyError, TypeError, AttributeError, zipfile.BadZipFile, RuntimeError) as exc:
         raise ValueError('Invalid protocol bundle: ' + str(exc)) from None
     if _digest(source) != before:
@@ -120,7 +137,8 @@ def inspect_protocol_bundle(source):
         raise ValueError('Protocol lacks complete conformer and repeat settings')
     return {
         'source': str(source), 'sha256': before, 'protocol_type': protocol_type(record),
-        'target': record.get('target') or 'Not recorded', 'target_identity': record.get('target_identity') or {},
+        'target': record.get('target') or identity.get('structure_id') or 'Not recorded',
+        'target_identity': identity,
         'engine': engine, 'parameters': parameters, 'region_count': len(regions) or 1,
         'regions': regions, 'verified_files': len(inventory),
         'exploratory_authorization_required': protocol_type(record) != 'control-validated',

@@ -1,21 +1,20 @@
 """Engine-neutral residue callouts for saved PLIP report figures."""
 
 
-def round_contact_label_backgrounds(rendered, unlabeled, callouts):
+def round_contact_label_backgrounds(rendered, unlabeled, callouts, *, paired_palette=False):
     """Replace ray-traced rectangular callouts with foreground rounded badges.
 
-    The second image restores the same molecular pixels behind each label;
-    then the foreground leaders and badges are drawn at the export resolution.
+    Draw foreground leaders and badges on the clean molecular render so
+    native label pixels cannot show through around a badge.
     """
     from pathlib import Path
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
 
-    original = Image.open(rendered)
-    mode, dpi = original.mode, original.info.get('dpi')
-    picture = original.convert('RGBA')
-    base = Image.open(unlabeled).convert('RGBA')
-    if picture.size != base.size:
-        raise ValueError('Label-free render does not match the labeled image')
+    with Image.open(rendered) as original, Image.open(unlabeled) as base:
+        mode, dpi = original.mode, original.info.get('dpi')
+        if original.size != base.size:
+            raise ValueError('Label-free render does not match the labeled image')
+        picture = base.convert('RGBA')
     width, height = picture.size
     font_size = 40
     fonts = ['/System/Library/Fonts/Supplemental/Arial Bold.ttf', 'arialbd.ttf', 'DejaVuSans-Bold.ttf']
@@ -34,22 +33,32 @@ def round_contact_label_backgrounds(rendered, unlabeled, callouts):
         cx, cy = (x + 1) * width / 2, (1 - y) * height / 2
         label = row['label']
         text_box = draw.textbbox((0, 0), label, font=font)
-        text_width, text_height = text_box[2] - text_box[0], text_box[3] - text_box[1]
-        half_w, half_h = text_width / 2 + 11, text_height / 2 + 9
-        rect = (int(cx-half_w), int(cy-half_h), int(cx+half_w), int(cy+half_h))
-        # Include the old rectangular background, whose padding is slightly
-        # larger than the rounded outline, before painting the new badge.
-        restore = (max(0, rect[0]-24), max(0, rect[1]-24), min(width, rect[2]+24), min(height, rect[3]+24))
-        picture.paste(base.crop(restore), restore)
-        badges.append((row, cx, cy, rect,
-                       (cx-text_width/2-text_box[0], cy-text_height/2-text_box[1])))
+        glyphs = Image.new('L', (text_box[2] - text_box[0], text_box[3] - text_box[1]))
+        ImageDraw.Draw(glyphs).text((-text_box[0], -text_box[1]), label, font=font, fill=255)
+        ink = glyphs.getbbox()
+        if ink is not None:
+            glyphs = glyphs.crop(ink)
+        text_width, text_height = glyphs.size
+        left = round(cx - (text_width - 1) / 2) - 11
+        top = round(cy - (text_height - 1) / 2) - 9
+        rect = (left, top, left + text_width + 21, top + text_height + 17)
+        # Balance the text by its visible ink. Descenders can extend the
+        # measured bounds below the main body without adding much visual weight.
+        row_weights = glyphs.resize((1, text_height), Image.Resampling.BOX).tobytes()
+        ink_weight = sum(row_weights)
+        vertical_adjustment = 0
+        if ink_weight:
+            ink_center = sum(y * weight for y, weight in enumerate(row_weights)) / ink_weight
+            vertical_adjustment = round((text_height - 1) / 2 - ink_center)
+            vertical_adjustment = max(-4, min(4, vertical_adjustment))
+        badges.append((row, cx, cy, rect, glyphs, vertical_adjustment))
     if any(row.get('anchor_screen_point') is not None for row, *_ in badges):
         # Supersample the overlay alone, leaving the ray-traced scene untouched.
         scale = 3
         leaders = Image.new('RGBA', (width * scale, height * scale))
         leader_draw = ImageDraw.Draw(leaders)
         stroke = max(2, round(width / 450)) * scale
-        for row, cx, cy, _, _ in badges:
+        for row, cx, cy, *_ in badges:
             anchor = row.get('anchor_screen_point')
             if anchor is None:
                 continue
@@ -59,10 +68,17 @@ def round_contact_label_backgrounds(rendered, unlabeled, callouts):
             leader_draw.line(points, fill='white', width=stroke + max(2 * scale, stroke // 2))
             leader_draw.line(points, fill='#252525', width=stroke)
         picture.alpha_composite(leaders.resize(picture.size, Image.Resampling.LANCZOS))
-    for row, _, _, rect, origin in badges:
+    for _, _, _, rect, glyphs, vertical_adjustment in badges:
         draw.rounded_rectangle(rect, radius=10, fill='white', outline='#333333', width=2)
-        draw.text(origin, row['label'], font=font, fill='black')
-    picture.convert('RGBA' if mode == 'RGBA' else 'RGB').save(Path(rendered), **({'dpi': dpi} if dpi else {}))
+        origin = (rect[0] + 11, rect[1] + 9 + vertical_adjustment)
+        picture.paste('black', origin, glyphs)
+    options = {'dpi': dpi} if dpi else {}
+    if paired_palette:
+        from ..pose_visuals import PAIRED_CONTACT_PALETTE
+        info = PngImagePlugin.PngInfo()
+        info.add_text('du_contact_palette', PAIRED_CONTACT_PALETTE)
+        options['pnginfo'] = info
+    picture.convert('RGBA' if mode == 'RGBA' else 'RGB').save(Path(rendered), **options)
 
 
 def label_contact_residues(cmd, *, size=40, viewport=None):

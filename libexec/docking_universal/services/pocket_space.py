@@ -7,6 +7,7 @@ import math
 from pathlib import Path
 
 VERSION = 'pocket-space-2.6-alpha-unfilled-v1'
+CACHE_DIRECTORY = 'pocket_space_visuals'
 
 
 def sha(path):
@@ -41,7 +42,7 @@ def inputs(state):
     key = hashlib.sha256((VERSION + receptor_hash + predictions_hash).encode()).hexdigest()[:24]
     return dict(receptor=str(receptor_path.resolve()), predictions=str(source.resolve()),
                 receptor_sha256=receptor_hash, predictions_sha256=predictions_hash,
-                cache=str((cavity / 'pocket_space_visuals' / key).resolve()), version=VERSION)
+                cache=str((cavity / CACHE_DIRECTORY / key).resolve()), version=VERSION)
 
 
 def validate_output(record):

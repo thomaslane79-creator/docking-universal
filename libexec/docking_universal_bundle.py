@@ -153,6 +153,18 @@ def create_bundle(
         packaged_control = root / ("control" if kind == CONTROL_VALIDATED else "protocol")
         assets = packaged_control / "assets"
         reference_figures = protocol.get('report_reference_figures') or {}
+        if kind == CONTROL_VALIDATED:
+            from docking_universal.report_figure_layout import experimental_reference_files
+            for parent in protocol_path.parents:
+                if parent != control_root and control_root not in parent.parents:
+                    break
+                retained = experimental_reference_files(parent / 'report')
+                if retained:
+                    for key, source in retained.items():
+                        reference_figures.setdefault(key, {'path': str(source.resolve()), 'sha256': sha256(source)})
+                    break
+        if reference_figures:
+            protocol['report_reference_figures'] = reference_figures
         for key, item in reference_figures.items():
             source = Path(str(item.get('path') or '')).expanduser().resolve()
             if not source.is_file() or not item.get('sha256') or sha256(source) != item['sha256']:

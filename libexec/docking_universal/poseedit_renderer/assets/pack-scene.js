@@ -24,6 +24,11 @@ window.packScene = function(scene) {
   }
   const contourBoxes=scene.hydrophobicContacts.flatMap(c=>c.controlPoints.slice(1).flatMap((p,i)=>line(c.controlPoints[i],p).map(pointBox)));
   const occupied=geometry(scene.structures[0]).concat(contourBoxes);
+  const left=Math.min(...occupied.map(box=>box.l));
+  const right=Math.max(...occupied.map(box=>box.r));
+  const top=Math.min(...occupied.map(box=>box.t));
+  const bottom=Math.max(...occupied.map(box=>box.b));
+  const preferVertical=right-left>1.5*(bottom-top);
   const connectors=[];
   const ligand=scene.structures[0];
   const center=(s,ids)=>{
@@ -40,7 +45,7 @@ window.packScene = function(scene) {
     const endpoint=pi?center(s,s.rings.find(r=>r.id===pi.to).atoms):s.atoms.find(a=>a.id===hb.to).coordinates;
     const original=s.atoms.map(a=>({...a.coordinates}));
     let best=null;
-    for(const radius of [65,85,105,130,160,200]) {
+    for(const radius of [35,45,55,65,85,105,130,160,200]) {
       for(let k=0;k<72;k++) for(let rotation=0;rotation<8;rotation++) {
         const angle=k*Math.PI/36, turn=rotation*Math.PI/4, c=Math.cos(turn),sn=Math.sin(turn);
         const target={x:source.x+radius*Math.cos(angle),y:source.y+radius*Math.sin(angle)};
@@ -59,7 +64,16 @@ window.packScene = function(scene) {
         for(const p of route.filter(p=>Math.hypot(p.x-source.x,p.y-source.y)>27)) {
           if(occupied.some(o=>hit(pointBox(p),o))) collisions++;
         }
-        const score=geometryHits*1000000+(collisions-geometryHits)*1000+radius+Math.abs(target.y)*0.06;
+        // Use room above and below long ligands before widening the drawing.
+        // Collision checks and the shortest clear connector still take priority.
+        const horizontalOverflow=preferVertical
+          ? Math.max(0,left-Math.min(...boxes.map(box=>box.l)))+
+            Math.max(0,Math.max(...boxes.map(box=>box.r))-right)
+          : 0;
+        const placement=preferVertical
+          ? horizontalOverflow+Math.abs(target.x-source.x)*0.25
+          : Math.abs(target.y)*0.06;
+        const score=geometryHits*1000000+(collisions-geometryHits)*1000+radius+placement;
         if(!best||score<best.score)best={score,collisions,geometryHits,coords:s.atoms.map(a=>({...a.coordinates})),route,boxes};
       }
       if(best.collisions===0)break;

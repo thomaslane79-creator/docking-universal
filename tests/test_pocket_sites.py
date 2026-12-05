@@ -418,7 +418,7 @@ class PocketSiteTests(unittest.TestCase):
             'member_ids': ['P2', 'P11', 'B1']}}}
         self.assertEqual(site_display_label(candidate), 'P2')
         self.assertEqual(candidate['id'], 'B1')
-        self.assertEqual(site_display_label({'id': 'B2', 'evidence': {}}), 'B2')
+        self.assertEqual(site_display_label({'id': 'B2', 'evidence': {}}), 'L2')
 
     def test_tampered_group_source_is_rejected_before_approval(self):
         state = self.pending([('P1', (0., 0., .5156), 26), ('B1', (0., 0., 0.), 26)], ligand=(-1., 1.))

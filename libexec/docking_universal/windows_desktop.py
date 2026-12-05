@@ -108,6 +108,8 @@ def preparation_options(source, working, environment, *, allow_ligand=False):
             ('ligand_chain_id', 'DOCKING_UNIVERSAL_LIGAND_CHAIN'), ('ligand_residue_number', 'DOCKING_UNIVERSAL_LIGAND_RESSEQ'),
             ('ligand_insertion_code', 'DOCKING_UNIVERSAL_LIGAND_ICODE'), ('ligand_altloc', 'DOCKING_UNIVERSAL_LIGAND_ALTLOC')):
             values[field] = environment.get(variable, '')
+        values['ligand_resname'] = environment.get(
+            'DOCKING_UNIVERSAL_DEPOSITED_LIGAND_RESNAME') or values['ligand_resname']
     for field, variable, default in (("feedback_level", "FEEDBACK_LEVEL", "guided"),
         ("center_mode", "DOCKING_UNIVERSAL_CENTER_MODE", "deepest"),
         ("pdbfixer", "DOCKING_UNIVERSAL_PDBFIXER", "auto"),

@@ -45,15 +45,13 @@ def _safe_id(value: str) -> str:
 
 def attach_report_reference_figures(protocol, report_root, state):
     """Retain portable figures, pairing the control images by exact pose identity."""
-    from docking_universal.pose_visuals import approved_interaction_diagram, read_pose_view
-    from .screening import read_protocol_record
     import shutil
-    import subprocess
-    import sys
+    from docking_universal.report_figure_layout import experimental_reference_files
 
     refs = {}
     report_root = Path(report_root)
     for key, name in [('docking_box_overview', 'cavity_panel_B_structure.png'),
+                      ('candidate_site_plot', 'cavity_panel_A_selection.png'),
                       ('selected_docking_boxes', 'cavity_selected_box.png'),
                       ('candidate_site_overview', 'cavity_panels_AB.png'),
                       ('candidate_site_overview_metadata', 'cavity_panels_AB.metadata.json')]:
@@ -67,40 +65,12 @@ def attach_report_reference_figures(protocol, report_root, state):
             source = Path(artifact.path)
             if artifact.kind not in {'control_protocol_bundle', 'protocol_bundle'} or not source.is_file() or sha256(source) != expected_bundle:
                 continue
-            control = read_protocol_record(source)
-            top = control.get('global_top_ranked_pose') or {}
-            comparison = Path(str(top.get('summary') or '')).parent
-            visuals = comparison.parent.parent.parent / 'selected_visuals'
-            control_root = source.parent / 'control'
-            diagram = control_root / 'report' / 'control_top_ranked_plip2d.png'
-            image3d = visuals / 'top_ranked_interactions.png'
-            view = read_pose_view(diagram) if approved_interaction_diagram(diagram) else None
-            if (view and image3d.is_file() and view['ligand'] == (comparison / 'top_score_pose.sdf').resolve()
-                    and view['interactions'] == (visuals / 'top_ranked_interactions' / 'report.xml').resolve()):
+            for key, image in experimental_reference_files(source.parent / 'control' / 'report').items():
                 destination = report_root / 'reference_figures_source'
                 destination.mkdir(parents=True, exist_ok=True)
-                for key, image in [('control_top_2d', diagram),
-                                   ('control_top_2d_metadata', diagram.with_suffix('.manifest.json')),
-                                   ('control_top_3d', image3d)]:
-                    copied = destination / (key + image.suffix)
-                    shutil.copy2(image, copied)
-                    if key == 'control_top_3d':
-                        # Regenerate from the exact verified control interaction
-                        # scene so newly bundled references use current labels.
-                        scenes = sorted(view['interactions'].parent.glob('*_plip_all_in_one.pml'))
-                        renderer = Path(__file__).resolve().parents[2] / 'docking-universal-render3d.py'
-                        pymol = shutil.which('pymol') or str(Path(sys.executable).parent / 'pymol')
-                        if len(scenes) == 1 and renderer.is_file() and Path(pymol).is_file():
-                            updated = destination / 'control_top_3d_refreshed.png'
-                            try:
-                                result = subprocess.run([sys.executable, str(renderer), str(scenes[0]),
-                                    '--out', str(updated), '--contact-residue-labels', '--pymol', pymol],
-                                    capture_output=True, text=True)
-                            except OSError:
-                                result = None
-                            if result is not None and result.returncode == 0 and updated.is_file():
-                                shutil.copy2(updated, copied)
-                    refs[key] = {'path': str(copied.resolve()), 'sha256': sha256(copied)}
+                copied = destination / (key + image.suffix)
+                shutil.copy2(image, copied)
+                refs[key] = {'path': str(copied.resolve()), 'sha256': sha256(copied)}
             break
     if refs:
         protocol['report_reference_figures'] = refs

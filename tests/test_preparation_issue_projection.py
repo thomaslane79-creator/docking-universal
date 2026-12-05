@@ -64,16 +64,17 @@ class LaterBoxProjectionTests(unittest.TestCase):
         self.box.write_text(''.join(f'center_{axis} = {center if axis == "x" else 0}\nsize_{axis} = 4\n'
                                    for axis in 'xyz'))
 
-    def shown(self):
-        return candidate_with_model_change_review(self.state, self.candidate)['evidence']['receptor_model_review']
+    def shown(self, **options):
+        return candidate_with_model_change_review(self.state, self.candidate, **options)['evidence']['receptor_model_review']
 
     def test_prebox_exclusion_is_located_and_warns_inside_the_generated_box(self):
-        shown = self.shown()
+        shown = self.shown(include_original_positions=True)
         self.assertEqual(shown['status'], 'prepared_with_reviewed_model_changes')
         self.assertTrue(shown['changes_inside_box'])
         self.assertEqual(shown['severity'], 'high')
         self.assertEqual(shown['residues'][0]['number'], '200A')
         self.assertTrue(shown['residues'][0]['removed'])
+        self.assertEqual(shown['residues'][0]['original_position'], [1.0, 0.0, 0.0])
         self.assertIn('NAG B:200A', shown['warning'])
         self.assertIn('inside this box', shown['warning'])
         self.assertNotIn('receptor_model_review', self.candidate['evidence'])
@@ -82,9 +83,10 @@ class LaterBoxProjectionTests(unittest.TestCase):
     def test_later_box_outside_the_omission_keeps_warning_and_actual_distance(self):
         self.set_box(100)
         self.state.artifacts[-1].sha256 = digest(self.box)
-        shown = self.shown()
+        shown = self.shown(include_original_positions=True)
         self.assertFalse(shown['changes_inside_box'])
         self.assertEqual(shown['residues'][0]['minimum_distance_to_box_angstrom'], 97)
+        self.assertEqual(shown['residues'][0]['original_position'], [1.0, 0.0, 0.0])
         self.assertTrue(shown['persistent_warning_required'])
         self.assertFalse(shown['distance_is_permission_to_ignore'])
 

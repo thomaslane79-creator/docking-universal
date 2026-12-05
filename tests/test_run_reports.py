@@ -1,6 +1,7 @@
 import json
 import tempfile
 import unittest
+from itertools import product
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -66,11 +67,12 @@ class RunReportsTests(unittest.TestCase):
         def generate(command, **kwargs):
             quality = command[command.index('--pdf-quality') + 1]
             self.assertEqual(quality, 'high-resolution')
+            self.assertIn('--include-control-appendix', command)
             self.assertNotEqual(Path(command[-1]).parent, source.parent)
             pdf = canvas.Canvas(command[-1]); pdf.drawString(100, 700, quality); pdf.save()
             return SimpleNamespace(returncode=0, stdout='', stderr='')
         with patch('docking_universal.services.run_reports.subprocess.run', side_effect=generate):
-            export_report(source, output, 'python', 'report.py', 'high-resolution')
+            export_report(source, output, 'python', 'report.py', 'high-resolution', full_study=True)
         self.assertIn('high-resolution', PdfReader(output).pages[0].extract_text())
         self.assertEqual(source.read_bytes(), original)
 
@@ -97,15 +99,25 @@ class RunReportsTests(unittest.TestCase):
         dialog.mode.setCurrentIndex(dialog.mode.findData('merged'))
         self.assertEqual(dialog.quality.currentData(), 'compressed')
         self.assertFalse(dialog.quality.model().item(0).isEnabled())
-        self.assertTrue(dialog.buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).isEnabled())
+        continue_button = dialog.buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok)
+        self.assertTrue(continue_button.isEnabled())
         path = self.runs[1] / 'study_manifest.json'
-        manifest = json.loads(path.read_text()); manifest['configured_engine_version'] = 'different'
-        path.write_text(json.dumps(manifest))
-        dialog._update()
-        self.assertFalse(dialog.buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).isEnabled())
-        self.assertIn('do not have exactly matching', dialog.status.text())
-        dialog.mode.setCurrentIndex(dialog.mode.findData('sections'))
-        self.assertTrue(dialog.buttons.button(QtWidgets.QDialogButtonBox.StandardButton.Ok).isEnabled())
+        manifest = json.loads(path.read_text())
+        for matching in (True, False):
+            manifest['configured_engine_version'] = '1' if matching else 'different'
+            path.write_text(json.dumps(manifest))
+            for mode, quality in product(('individual', 'sections', 'merged'),
+                                         ('saved', 'compressed', 'high-resolution')):
+                if mode == 'merged' and quality == 'saved':
+                    continue  # Selecting merged already checks the saved-to-compressed transition above.
+                with self.subTest(matching=matching, mode=mode, quality=quality):
+                    dialog.mode.setCurrentIndex(dialog.mode.findData(mode))
+                    dialog.quality.setCurrentIndex(dialog.quality.findData(quality))
+                    self.assertEqual(dialog.quality.currentData(), quality)
+                    can_continue = matching or mode != 'merged'
+                    self.assertEqual(continue_button.isEnabled(), can_continue)
+                    if not can_continue:
+                        self.assertIn('do not have exactly matching', dialog.status.text())
         dialog.close()
 
     def test_full_merge_separates_duplicate_ids_and_keeps_source_runs_unchanged(self):
@@ -127,5 +139,9 @@ class RunReportsTests(unittest.TestCase):
             return SimpleNamespace(returncode=0, stdout='', stderr='')
         with patch('docking_universal.services.run_reports.subprocess.run', side_effect=generate):
             build_merged_report(self.runs, reports, output, 'python', 'report.py')
-        self.assertEqual(len(PdfReader(output).pages), 2)
+        pdf = PdfReader(output)
+        self.assertEqual(len(pdf.pages), 2)
+        cover = pdf.pages[0].extract_text()
+        self.assertIn('identical recorded methods', cover)
+        self.assertNotIn(require_matching_methods(self.runs), cover)
         self.assertEqual([(root / 'report' / 'study_summary.json').read_bytes() for root in self.runs], original)

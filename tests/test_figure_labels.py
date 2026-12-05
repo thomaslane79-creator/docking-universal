@@ -31,14 +31,16 @@ class FakeCommand:
 
 class FigureLabelTests(unittest.TestCase):
     def test_rounded_callout_restores_scene_at_corners(self):
-        from PIL import Image
+        from PIL import Image, ImageDraw
         with tempfile.TemporaryDirectory() as temporary:
             base, result = Path(temporary)/'base.png', Path(temporary)/'result.png'
             Image.new('RGB', (400, 300), 'blue').save(base)
-            Image.new('RGB', (400, 300), 'blue').save(result)
+            labeled = Image.new('RGB', (400, 300), 'blue')
+            ImageDraw.Draw(labeled).rectangle((250, 140, 285, 160), fill='white')
+            labeled.save(result)
             round_contact_label_backgrounds(result, base, [{'label': 'A1', 'screen_point': [0, 0, -1]}])
             with Image.open(result) as picture:
-                self.assertEqual(picture.getpixel((20, 20)), (0, 0, 255))
+                self.assertEqual(picture.getpixel((270, 150)), (0, 0, 255))
                 self.assertEqual(picture.getpixel((200, 137)), (255, 255, 255))
 
     def test_foreground_leader_connects_to_projected_atom(self):

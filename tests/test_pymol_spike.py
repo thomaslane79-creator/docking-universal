@@ -38,7 +38,7 @@ class FakeCmd:
         self.view = tuple(float(i) for i in range(18))
         self.auto_zoom = 1
 
-    def load(self, path, name=None):
+    def load(self, path, name=None, zoom=1):
         self.loaded.append((path, name))
 
     def count_atoms(self, _name):
@@ -165,6 +165,28 @@ class PymolSpikeTests(unittest.TestCase):
             core.dispatch('show_box', {'name': 'du_box', 'center': center, 'size': [10, 12, 14]})
             self.assertEqual(cmd.get_view(), view)
             self.assertEqual(cmd.auto_zoom, 1)
+
+    def test_evidence_display_and_sync_keep_the_companion_camera(self):
+        fake = FakeCmd()
+        core = self.bridge.BridgeCore(fake)
+        before = fake.get_view()
+        fixture = Path(__file__).parent / 'fixtures' / 'pymol_selection_identity.pdb'
+        original_load = fake.load
+
+        def load_and_simulate_auto_zoom(path, name=None, zoom=1):
+            original_load(path, name, zoom)
+            if zoom:
+                fake.set_view([100.0] * 18)
+
+        fake.load = load_and_simulate_auto_zoom
+        for operation, payload in (
+            ('show_evidence_ligand', {'path': str(fixture), 'receptor_path': str(fixture)}),
+            ('show_evidence_ligands', {'paths': [str(fixture)]}),
+            ('sync_evidence_ligands', {'paths': [str(fixture)]}),
+        ):
+            with self.subTest(operation=operation):
+                core.dispatch(operation, payload)
+                self.assertEqual(fake.get_view(), before)
 
     def test_pocket_loading_accepts_only_coordinate_files_and_known_colors(self):
         with tempfile.TemporaryDirectory() as directory:

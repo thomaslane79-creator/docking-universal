@@ -1,3 +1,4 @@
+import math
 import os
 import copy
 import hashlib
@@ -26,9 +27,11 @@ class PocketPlotTests(unittest.TestCase):
         self.addCleanup(panel.close)
         self.addCleanup(plot.close)
         state = SimpleNamespace(workflow_data={})
+        self.assertTrue(panel.fragment_filter.isHidden())
         with patch('docking_universal.services.molecule_inspection.ligand_display_role', return_value='fragment_screening'):
             panel.set_candidate(candidate)
             self.assertEqual(panel.table.rowCount(), 0)
+            self.assertFalse(panel.fragment_filter.isHidden())
             self.assertIn('(1)', panel.fragment_toggle.text())
             plot.set_study(state, [candidate])
             self.assertNotIn('P1', plot.experimental_sites)
@@ -38,6 +41,11 @@ class PocketPlotTests(unittest.TestCase):
             self.assertEqual(panel.table.rowCount(), 1)
             self.assertIn('fragment', panel.table.item(0, 0).text())
             self.assertIn('P1', plot.experimental_sites)
+            panel.set_candidate(None)
+            self.assertTrue(panel.fragment_filter.isHidden())
+            panel.set_candidate(candidate)
+            self.assertFalse(panel.fragment_filter.isHidden())
+            self.assertEqual(panel.table.rowCount(), 1)
     def test_outside_group_observations_are_not_in_box_evidence_table(self):
         panel = PocketEvidencePanel()
         self.addCleanup(panel.close)
@@ -56,12 +64,18 @@ class PocketPlotTests(unittest.TestCase):
         self.addCleanup(plot.close)
         candidates = [{'id': f'P{i}', 'evidence': {'score': 10 - i}} for i in range(1, 6)]
         plot.set_study(SimpleNamespace(workflow_data={}), candidates)
+        self.assertEqual(plot._legend_entries(), [])
+        plot.input_ligand_sites.add('P1')
+        plot.evidence_counts['P1'] = 1
+        plot.supporting_counts['P1'] = 1  # The ligand ring takes precedence on the plot.
+        plot.conflicts.add('P99')  # A hidden candidate cannot contribute to the key.
+        self.assertEqual([kind for kind, _ in plot._legend_entries()], ['ligand', 'input'])
         plot.resize(360, 400)
         plot.show()
         QtWidgets.QApplication.processEvents()
         self.assertEqual(plot.minimumWidth(), 0)
         self.assertTrue(plot._legend_below())
-        self.assertGreaterEqual(plot.height(), 250 + 22 * 5)
+        self.assertEqual(plot.height(), 250 + 22 * math.ceil(2 / plot._legend_columns()))
         self.assertLessEqual(plot.positions()[-1].x() + 13, plot.width())
         plot.resize(700, 400)
         QtWidgets.QApplication.processEvents()
@@ -75,9 +89,19 @@ class PocketPlotTests(unittest.TestCase):
                                          'source_ligand_id': 'input/V06/A/609'}]}}}
         panel = PocketEvidencePanel()
         self.addCleanup(panel.close)
+        self.assertTrue(panel.additional_input_toggle.isHidden())
         panel.set_candidate(candidate)
         self.assertEqual(panel.table.rowCount(), 0)
+        self.assertFalse(panel.additional_input_toggle.isHidden())
+        self.assertIn('(1)', panel.additional_input_toggle.text())
         panel.additional_input_toggle.setChecked(True)
+        self.assertEqual(panel.table.rowCount(), 1)
+        empty_candidate = {'id': 'P6', 'evidence': {}}
+        panel.set_candidate(empty_candidate)
+        self.assertTrue(panel.additional_input_toggle.isHidden())
+        self.assertEqual(panel.table.rowCount(), 0)
+        panel.set_candidate(candidate)
+        self.assertFalse(panel.additional_input_toggle.isHidden())
         self.assertEqual(panel.table.rowCount(), 1)
         plot = PocketScorePlot()
         self.addCleanup(plot.close)
@@ -211,7 +235,7 @@ class PocketPlotTests(unittest.TestCase):
         self.assertIn('inside this box', panel.preparation_issues.toPlainText())
         self.assertEqual(panel.preparation_issues.height(), height)
         panel.set_candidate({'id': 'P1', 'evidence': {}})
-        self.assertTrue(panel.preparation_issues.isHidden())
+        self.assertTrue(panel.preparation_row.isHidden())
         self.assertEqual(panel.preparation_issues.toPlainText(), '')
 
     def test_removed_cofactor_in_box_is_explicit_and_other_changes_are_not_called_removed(self):
@@ -228,7 +252,7 @@ class PocketPlotTests(unittest.TestCase):
         self.assertIn('originally inside this docking box', panel._preparation_detail_text)
         self.assertIn('Docking will not include interactions with them', panel._preparation_detail_text)
         self.assertNotIn('Removed HIS', panel._preparation_detail_text)
-        self.assertFalse(panel.preparation_details_button.isHidden())
+        self.assertFalse(panel.preparation_row.isHidden())
         self.assertIn('#fff1e8', panel.preparation_issues.styleSheet())
         panel.set_candidate({'id': 'P1', 'evidence': {}})
         self.assertEqual(panel.preparation_issues.styleSheet(), '')
@@ -294,7 +318,12 @@ class PocketPlotTests(unittest.TestCase):
         self.assertFalse(plot.removed_component_marker_rect(center).intersects(plot.obstruction_marker_rect(center)))
         selected = []
         plot.candidateActivated.connect(selected.append)
-        QTest.mouseMove(plot, removal)
+        hover = QtGui.QMouseEvent(
+            QtCore.QEvent.Type.MouseMove, QtCore.QPointF(removal),
+            QtCore.QPointF(plot.mapToGlobal(removal)), QtCore.Qt.MouseButton.NoButton,
+            QtCore.Qt.MouseButton.NoButton, QtCore.Qt.KeyboardModifier.NoModifier,
+        )
+        self.app.sendEvent(plot, hover)
         self.assertIn('COH B:603', plot.toolTip())
         self.assertIn('Docking will not include interactions', plot.toolTip())
         QTest.mouseClick(plot, QtCore.Qt.MouseButton.LeftButton, pos=removal)
@@ -313,7 +342,7 @@ class PocketPlotTests(unittest.TestCase):
         self.assertIn('NAG A:1 excluded', panel._preparation_detail_text)
         self.assertIn('13.44 Å', panel._preparation_detail_text)
         self.assertNotIn('Old failed', panel.preparation_issues.toPlainText())
-        self.assertFalse(panel.preparation_issues.isHidden())
+        self.assertFalse(panel.preparation_row.isHidden())
 
     def test_obstruction_statuses_do_not_claim_absence_of_rotamer_changes(self):
         cases = [
@@ -474,6 +503,8 @@ class PocketPlotTests(unittest.TestCase):
                       {'id': 'B1', 'evidence': {'kind': 'ligand_defined'}}]
         plot.set_study(SimpleNamespace(workflow_data={'pocket_candidates': candidates}))
         self.assertEqual([p[0] for p in plot.points], ['P2', 'P9', 'L1', 'B1'])
+        self.assertEqual(plot.display_labels['B1'], 'L2')
+        self.assertEqual(plot.display_labels['L1'], 'L1')
         self.assertEqual([row['id'] for row in candidates], ['L1', 'P9', 'P2', 'B1'])
 
     def test_compact_graph_keeps_top_five_all_ligand_evidence_and_selected_site(self):

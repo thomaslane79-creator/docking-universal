@@ -17,15 +17,18 @@ def exploration_request(preparation_plan, options):
     worker = Path(preparation_plan.request.command[0]).with_name('docking-universal-explore-sites.py')
     if not worker.is_file():
         raise FileNotFoundError('Coordinate-only site exploration worker is unavailable')
-    engine = ('none' if options.site_mode == 'ligand' and not options.predict_pockets_with_ligand
-              else 'p2rank' if options.pocket_engine == 'auto' else options.pocket_engine)
+    ligand_only = (options.site_mode == 'related_ligands'
+                   or (options.site_mode == 'ligand' and not options.predict_pockets_with_ligand))
+    engine = ('none' if ligand_only else 'p2rank' if options.pocket_engine == 'auto' else options.pocket_engine)
     if engine not in {'p2rank', 'none'}:
-        raise ValueError('Site-first exploration currently requires P2Rank or the exact input-ligand site')
+        raise ValueError('Coordinate-first exploration supports P2Rank or ligand-based site evidence')
+    definition = 'related_pdb_ligands' if options.site_mode == 'related_ligands' else 'input_bound_ligand'
     return ProcessRequest(
         command=(sys.executable, str(worker), '--input', str(preparation_plan.structure_input.engine_pdb_path),
                  '--source-sha256', sha256(preparation_plan.structure_input.engine_pdb_path),
                  '--out', str(exploration_root(preparation_plan)), '--target', preparation_plan.receptor_pdb.stem,
-                 '--engine', engine, '--maximum-pockets', str(options.max_pockets)),
+                 '--engine', engine, '--ligand-site-definition', definition,
+                 '--maximum-pockets', str(options.max_pockets)),
         cwd=preparation_plan.request.cwd, environment=preparation_plan.request.environment,
         log_directory=preparation_plan.request.log_directory,
         log_name=preparation_plan.request.log_name + '-site-exploration', check=False)

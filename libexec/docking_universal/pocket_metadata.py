@@ -58,10 +58,37 @@ def candidate_pocket_number(candidate):
     return None
 
 
+def ligand_only_display_label(label):
+    """Present a stored bound-ligand box as a ligand-defined site."""
+    label = str(label or '')
+    match = re.fullmatch(r'B(\d+)', label, re.I)
+    return f'L{int(match.group(1))}' if match else label
+
+
 def candidate_display_label(candidate):
     """Name a merged site for its pocket; keep its stored identifier intact."""
     number = candidate_pocket_number(candidate)
-    return f'P{number}' if number else str(candidate.get('label') or candidate.get('id') or '')
+    if number:
+        return f'P{number}'
+    return candidate.get('display_label') or ligand_only_display_label(candidate.get('label') or candidate.get('id'))
+
+
+def candidate_display_labels(candidates):
+    """Reserve existing L labels when presenting an older B-labeled site."""
+    labels = {str(candidate['id']): candidate_display_label(candidate) for candidate in candidates}
+    return _unique_ligand_labels(labels)
+
+
+def _unique_ligand_labels(labels):
+    occupied = {label for identity, label in labels.items() if not re.fullmatch(r'B\d+', identity, re.I)}
+    for identity, label in labels.items():
+        if re.fullmatch(r'B\d+', identity, re.I) and re.fullmatch(r'L\d+', label):
+            number = int(label[1:])
+            while f'L{number}' in occupied:
+                number += 1
+            labels[identity] = f'L{number}'
+            occupied.add(labels[identity])
+    return labels
 
 
 def region_pocket_number(region):
@@ -78,6 +105,20 @@ def region_pocket_number(region):
         return None
     match = re.fullmatch(r'P(\d+)', str(region.get('box_label') or ''), re.I)
     return int(match.group(1)) if match else None
+
+
+def region_display_label(region):
+    """Name approved regions from retained pocket membership or a ligand label."""
+    number = region_pocket_number(region)
+    if number:
+        return f'P{number}'
+    return ligand_only_display_label(region.get('box_label') or region.get('site_number') or 'unlabeled')
+
+
+def region_display_labels(regions):
+    """Map locked box IDs to the public pocket or ligand-region labels."""
+    labels = {str(region['box_label']): region_display_label(region) for region in regions if region.get('box_label')}
+    return _unique_ligand_labels(labels)
 
 
 def _number(value):

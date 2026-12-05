@@ -7,6 +7,7 @@ import html
 
 from .qt import QtCore, QtGui, QtWidgets
 from .explanations import ExplanationLabel, ExplanationWindow
+from .navigation_table import enable_table_sorting, numeric_cell
 
 from ..pocket_metadata import LIGAND_EVIDENCE_GREEN as LIGAND_EVIDENCE_COLOR
 OBSTRUCTION_COLOR = "#a85b00"
@@ -113,6 +114,15 @@ class EvidenceText(QtWidgets.QPlainTextEdit):
 class EvidenceSelectionTable(QtWidgets.QTableWidget):
     """A second plain click hides a viewed ligand; modifiers retain Qt semantics."""
 
+    def __init__(self, rows, columns, parent=None):
+        super().__init__(rows, columns, parent)
+        # Let the table frame supply the palette background. An opaque viewport
+        # lets Qt copy old row pixels when it scrolls beside the OpenGL canvas.
+        self.setBackgroundRole(QtGui.QPalette.ColorRole.Base)
+        self.setAutoFillBackground(True)
+        self.viewport().setAutoFillBackground(False)
+        self.viewport().setAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent, False)
+
     def mousePressEvent(self, event):
         index = self.indexAt(event.position().toPoint())
         self._hiding_row = bool(
@@ -154,8 +164,14 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
         self.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
         content = QtWidgets.QWidget()
         self.setWidget(content)
+        # QScrollArea enables autofill when it takes the widget. Keep the
+        # moving content transparent so Qt repaints it within the viewport.
+        content.setAutoFillBackground(False)
+        self.paint_scope = self
         layout = QtWidgets.QVBoxLayout(content)
         layout.setSizeConstraint(QtWidgets.QLayout.SizeConstraint.SetMinimumSize)
+        layout.setContentsMargins(8, 8, 8, 8)
+        layout.setSpacing(8)
         self.content_layout = layout
         self.evidence_header = QtWidgets.QWidget()
         header_layout = QtWidgets.QHBoxLayout(self.evidence_header)
@@ -199,8 +215,8 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
             f"QFrame#ligand_evidence_summary {{background:#effaf4;border:1px solid {LIGAND_EVIDENCE_COLOR};border-radius:4px;}}"
             "QFrame#ligand_evidence_summary QLabel {color:#1d3b2a;background:transparent;border:none;}"
         )
-        summary_layout = QtWidgets.QVBoxLayout(self.evidence_summary)
-        summary_layout.setContentsMargins(6, 6, 6, 6)
+        summary_layout = QtWidgets.QHBoxLayout(self.evidence_summary)
+        summary_layout.setContentsMargins(8, 7, 8, 7)
         self.lookup_status = ExplanationLabel('', 'Public PDB lookup coverage', '')
         self.lookup_status.setWordWrap(True)
         self.lookup_status.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Minimum)
@@ -210,21 +226,28 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
         self.preparation_issues = QtWidgets.QPlainTextEdit()
         self.preparation_issues.setObjectName('box_receptor_preparation_issues')
         self.preparation_issues.setReadOnly(True)
-        self.preparation_issues.setFixedHeight(self.fontMetrics().lineSpacing() * 3 + 16)
-        self.preparation_issues.hide()
-        layout.addWidget(self.preparation_issues)
-        self.preparation_details_button = QtWidgets.QPushButton('Receptor change details…')
+        self.preparation_issues.setFixedHeight(self.fontMetrics().lineSpacing() * 2 + 22)
+        self.preparation_issues.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
+        self.preparation_row = QtWidgets.QWidget()
+        preparation_layout = QtWidgets.QHBoxLayout(self.preparation_row)
+        preparation_layout.setContentsMargins(0, 0, 0, 0)
+        preparation_layout.setSpacing(6)
+        preparation_layout.addWidget(self.preparation_issues, 1)
+        self.preparation_details_button = QtWidgets.QPushButton('Receptor changes…')
         self.preparation_details_button.setObjectName('receptor_change_details')
         self.preparation_details_button.clicked.connect(self.show_preparation_details)
-        self.preparation_details_button.hide()
-        layout.addWidget(self.preparation_details_button, 0, QtCore.Qt.AlignmentFlag.AlignRight)
+        preparation_layout.addWidget(self.preparation_details_button)
+        self.preparation_row.hide()
+        layout.addWidget(self.preparation_row)
         self._preparation_details_window = None
         self._preparation_detail_text = ''
         summary_layout.setSpacing(4)
+        title_width = self.evidence_title.fontMetrics().horizontalAdvance('Supporting components')
+        self.evidence_header.setMinimumWidth(title_width + 26)
         summary_layout.addWidget(self.evidence_header)
-        summary_layout.addWidget(self.heading)
+        summary_layout.addWidget(self.heading, 1)
         self.evidence_summary.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
-        self.evidence_summary.setFixedHeight(self.evidence_header.height() + self.heading.height() + 16)
+        self.evidence_summary.setFixedHeight(max(self.evidence_header.height(), self.heading.height()) + 14)
         self.warning = EvidenceText()
         self.warning.setReadOnly(True)
         self.warning.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
@@ -250,7 +273,7 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
         self.highlight_obstruction_button = QtWidgets.QPushButton("Highlight obstructing residues")
         self.highlight_obstruction_button.setObjectName("highlight_evidence_residues_button")
         self.highlight_obstruction_button.setCheckable(True)
-        self.highlight_obstruction_button.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
+        self.highlight_obstruction_button.setSizePolicy(QtWidgets.QSizePolicy.Policy.Preferred, QtWidgets.QSizePolicy.Policy.Fixed)
         self.highlight_obstruction_button.setToolTip(
             "Click to show the recorded residue(s); click again to remove this highlight. "
             "Keeps camera and colors unchanged; does not change docking inputs. "
@@ -260,27 +283,25 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
         # Reserve a stable row so P1/P2 navigation cannot move the evidence
         # table when only one candidate has a residue-highlight action.
         self.highlight_row = QtWidgets.QWidget()
-        highlight_layout = QtWidgets.QVBoxLayout(self.highlight_row)
+        highlight_layout = QtWidgets.QHBoxLayout(self.highlight_row)
         highlight_layout.setContentsMargins(0, 0, 0, 0)
         highlight_layout.setSpacing(4)
         highlight_layout.addWidget(self.highlight_obstruction_button)
         self.guide_button = QtWidgets.QPushButton("Guide…")
         self.guide_button.setToolTip("Walk through pocket, ligand and residue evidence review")
         self.guide_button.clicked.connect(self.show_review_guide)
-        help_row = QtWidgets.QHBoxLayout()
-        help_row.addStretch()
+        highlight_layout.addStretch()
         self.obstruction_details_button = QtWidgets.QPushButton("Details…")
         self.obstruction_details_button.setToolTip("How the obstruction rule works and what this candidate's evidence shows")
         self.obstruction_details_button.clicked.connect(self.show_obstruction_details)
-        help_row.addWidget(self.obstruction_details_button)
-        help_row.addWidget(self.guide_button)
-        highlight_layout.addLayout(help_row)
-        self.highlight_row.setFixedHeight(self.highlight_obstruction_button.sizeHint().height()
-                                         + self.guide_button.sizeHint().height() + 4)
+        highlight_layout.addWidget(self.obstruction_details_button)
+        highlight_layout.addWidget(self.guide_button)
+        self.highlight_row.setFixedHeight(self.guide_button.sizeHint().height())
         self.highlight_row.hide()
         self.highlight_obstruction_button.hide()
         self.table = EvidenceSelectionTable(0, 6)
         self.table.setHorizontalHeaderLabels(("Class", "PDB", "Ligand", "Cα RMSD (Å)", "Identity", "Coverage"))
+        enable_table_sorting(self.table)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
         self.table.setToolTip('Click to show or hide a ligand. Double-click to center it without changing zoom.')
@@ -319,14 +340,31 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
         self.supporting_toggle.toggled.connect(self._refresh_supporting_components)
         self.supporting_toggle.hide()
         layout.addWidget(self.supporting_toggle)
-        self.additional_input_toggle = QtWidgets.QCheckBox('Show other ligands in input structure')
-        self.additional_input_toggle.setToolTip('Include other deposited ligand instances. A ligand inside a docking box does not necessarily occupy its predicted pocket.')
+        self.additional_input_toggle = QtWidgets.QCheckBox('Other input ligands inside this box')
+        self.additional_input_toggle.hide()
+        self.additional_input_toggle.setToolTip(
+            'Adds other ligands from the loaded structure that fit inside the selected docking box. '
+            'Click an added row in the evidence list to show the ligand in 3D.'
+        )
         self.additional_input_toggle.toggled.connect(self._refresh_supporting_components)
         layout.addWidget(self.additional_input_toggle)
-        self.fragment_toggle = QtWidgets.QCheckBox('Show fragment-screening ligands')
-        self.fragment_toggle.setToolTip('Show compounds identified as experimental fragments by their deposited structure and publication titles. Their presence does not establish inhibition.')
+        self.fragment_filter = QtWidgets.QWidget()
+        self.fragment_filter.hide()
+        fragment_layout = QtWidgets.QVBoxLayout(self.fragment_filter)
+        fragment_layout.setContentsMargins(0, 0, 0, 0)
+        fragment_layout.setSpacing(2)
+        self.fragment_toggle = QtWidgets.QCheckBox('Include fragments from related PDB entries')
+        fragment_help = QtWidgets.QLabel(
+            'The count is for this site. A ligand qualifies if the PDB structure title names it '
+            'and either the structure or publication title contains “fragment”.'
+        )
+        fragment_help.setWordWrap(True)
+        fragment_help.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Preferred)
+        self.fragment_toggle.setAccessibleDescription(fragment_help.text())
         self.fragment_toggle.toggled.connect(self._refresh_supporting_components)
-        layout.addWidget(self.fragment_toggle)
+        fragment_layout.addWidget(self.fragment_toggle)
+        fragment_layout.addWidget(fragment_help)
+        layout.addWidget(self.fragment_filter)
         layout.addWidget(self.compare_button)
         layout.addWidget(self.render_2d_button)
         layout.addWidget(self.note)
@@ -341,7 +379,7 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
         self._update_residue_action()
         if embedded:
             self.note.setText(
-                "Click a ligand to show it; click again to hide it. Ctrl/Cmd-click selects several. Viewing is not approval."
+                "Click to show or hide a ligand. Ctrl/Cmd-click selects several."
             )
         else:
             self.note.setText(
@@ -376,16 +414,25 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
             return
         # Replace a candidate as one paint transaction, not a sequence of
         # empty table, new text, resized columns, and filled table frames.
-        self.setUpdatesEnabled(False)
-        try:
-            self._display_candidate = candidate
-            self._render_candidate(candidate)
-            self._candidate_fingerprint = fingerprint
-        finally:
-            self.setUpdatesEnabled(True)
+        self._display_candidate = candidate
+        self._repaint_candidate()
+        self._candidate_fingerprint = fingerprint
 
     def _refresh_supporting_components(self, *_):
-        self._render_candidate(getattr(self, '_display_candidate', None))
+        self._repaint_candidate()
+
+    def _repaint_candidate(self):
+        # In the main window the fixed action footer is outside this scroll
+        # area. Repaint the table and footer as one update when options change.
+        scope = self.paint_scope
+        updates_enabled = scope.updatesEnabled()
+        if updates_enabled:
+            scope.setUpdatesEnabled(False)
+        try:
+            self._render_candidate(getattr(self, '_display_candidate', None))
+        finally:
+            if updates_enabled:
+                scope.setUpdatesEnabled(True)
 
     def select_site_representative(self):
         """Show one retained observation for an evidence-defined site on entry."""
@@ -454,6 +501,9 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
             label = f"{row['residue']} {row['chain'] or '(blank)'}:{row['number']}"
             lines.append(f"Removed {label} — original location {location}" if row.get('removed')
                          else f"{label} — {location}")
+        if any(row.get('removed') and row.get('inside_box') and row.get('original_position') is not None
+               for row in issues.get('residues', [])):
+            lines.append('Purple markers identify removals inside this docking box when you focus on this pocket in 3D.')
         if issues and not issues.get('residues'):
             lines.append('Distances to this box are not retained; the model-change warning still applies.'
                          if evidence.get('receptor_model_review') else
@@ -474,14 +524,17 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
             self.preparation_issues.setPlainText(summary)
         else:
             self.preparation_issues.setPlainText(self._preparation_detail_text)
-        self.preparation_issues.setVisible(bool(issues or reference_review))
-        self.preparation_details_button.setVisible(bool(issues or reference_review))
+        self.preparation_issues.setToolTip(self.preparation_issues.toPlainText())
+        self.preparation_row.setVisible(bool(issues or reference_review))
         experimental = evidence.get("experimental_ligand_evidence") or {}
         local = evidence.get('input_ligand_evidence') or {}
         from ..services.molecule_inspection import split_component_observations
+        extra_input = local.get('additional_observations') or []
+        self.additional_input_toggle.setText(f'Other input ligands inside this box ({len(extra_input)})')
+        self.additional_input_toggle.setVisible(bool(extra_input))
         local_all = list(local.get('observations') or [])
         if self.additional_input_toggle.isChecked():
-            local_all += list(local.get('additional_observations') or [])
+            local_all.extend(extra_input)
         related_primary = list(experimental.get('observations') or [])
         related_all = related_primary + list((experimental.get('supporting_components') or {}).get('observations') or [])
         local_possible, local_supporting = split_component_observations(local_all)
@@ -489,7 +542,8 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
         from ..services.molecule_inspection import ligand_display_role
         fragments = [item for item in related_possible if ligand_display_role(item) == 'fragment_screening']
         related_possible = [item for item in related_possible if ligand_display_role(item) != 'fragment_screening']
-        self.fragment_toggle.setText(f'Show fragment-screening ligands ({len(fragments)})')
+        self.fragment_toggle.setText(f'Include fragments from related PDB entries ({len(fragments)})')
+        self.fragment_filter.setVisible(bool(fragments))
         if self.fragment_toggle.isChecked():
             related_possible += fragments
         supporting = local_supporting + related_supporting
@@ -563,7 +617,11 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
         self._update_residue_action()
         self.warning.set_conformation_text(conformation)
         self.warning_scroll.verticalScrollBar().setValue(0)
+        sorting = self.table.isSortingEnabled()
+        self.table.setSortingEnabled(False)
+        self.table.clearSelection()
         self.table.setRowCount(len(observations))
+        numeric_fields = ('ca_rmsd_angstrom', 'sequence_identity', 'query_coverage')
         for row, item in enumerate(observations):
             values = (
                 'supporting component' if item in supporting else str(item.get("evidence_class", "")).replace("_", " "), item.get("entry", ""),
@@ -571,7 +629,8 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
                 self._percent(item.get("sequence_identity")), self._percent(item.get("query_coverage")),
             )
             for column, value in enumerate(values):
-                cell = QtWidgets.QTableWidgetItem(str(value))
+                cell = (numeric_cell(item.get(numeric_fields[column - 3]), str(value)) if column >= 3
+                        else QtWidgets.QTableWidgetItem(str(value)))
                 role = item.get('evidence_role')
                 if role == 'input ligand inside docking box; not proof of a predicted pocket':
                     cell.setToolTip('This ligand is present in the input structure and fits in this docking box. '
@@ -602,12 +661,20 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
                         cell.setText(cell.text() + ' · role unknown')
                         cell.setToolTip((cell.toolTip() + '\n' if cell.toolTip() else '') + 'The retained metadata does not establish this compound’s biological role.')
                 cell.setData(QtCore.Qt.ItemDataRole.UserRole, item.get("aligned_ligand_pdb"))
-                cell.setData(QtCore.Qt.ItemDataRole.UserRole + 1, item)
+                if column == 0:
+                    cell.setData(QtCore.Qt.ItemDataRole.UserRole + 1, item)
                 self.table.setItem(row, column, cell)
+        self.table.setSortingEnabled(sorting)
+        paths = set(previous_paths)
+        selection = self.table.selectionModel()
+        for row in range(self.table.rowCount()):
+            if self.table.item(row, 0).data(QtCore.Qt.ItemDataRole.UserRole) in paths:
+                selection.select(self.table.model().index(row, 0),
+                    QtCore.QItemSelectionModel.SelectionFlag.Select | QtCore.QItemSelectionModel.SelectionFlag.Rows)
         del blocker
         self.compare_button.setEnabled(bool(self._selected_paths()))
         self._update_2d_action()
-        if previous_paths != self._selected_paths():
+        if paths != set(self._selected_paths()):
             self._selection_changed()
         self.verticalScrollBar().setValue(scroll_position)
 
@@ -631,8 +698,8 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
         self.highlight_obstruction_button.setChecked(available and self._residue_highlighted)
         prefix = "Hide " if self._residue_highlighted else "Highlight "
         self.highlight_obstruction_button.setText(
-            f"{prefix}{labels}" if labels and len(labels) <= 35 else
-            ("Hide residue highlight" if self._residue_highlighted else "Highlight obstructing residues")
+            f"{prefix}{labels}" if labels and len(labels) <= 15 else
+            ("Hide highlight" if self._residue_highlighted else "Highlight residues")
         )
 
     def sync_residue_highlight(self, adapter):

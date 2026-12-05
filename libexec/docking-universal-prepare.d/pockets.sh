@@ -201,8 +201,18 @@ resolve_pocket_search_policy() {
 # ranked-selection, ligand-merge, and receptor-route tests.
 classify_and_select_fpocket_sites() {
 log "Entering Step 3: filtering pockets from $FP_OUT"
+FPOCKET_APPLIED_SCORE_THRESHOLD="$SCORE_THRESHOLD"
 classify_fpocket_candidates "$FP_OUT" "$FROZEN_DIR" "$POCKET_DIAG" \
-  "$SCORE_THRESHOLD" "$POCKET_WARN_ATOMS" "$POCKET_WARN_BBOX" "$STRICT_LOCAL_POCKETS"
+  "$FPOCKET_APPLIED_SCORE_THRESHOLD" "$POCKET_WARN_ATOMS" "$POCKET_WARN_BBOX" "$STRICT_LOCAL_POCKETS"
+if [ "$LIG_PRESENT" -eq 0 ] && [ ! -s "$FROZEN_DIR/eligible.list" ] \
+    && [ -s "$FROZEN_DIR/eligible_all.list" ] \
+    && awk -v cutoff="$SCORE_THRESHOLD" 'BEGIN { exit !(cutoff == 0.10) }'; then
+  FPOCKET_APPLIED_SCORE_THRESHOLD=0.05
+  cp "$POCKET_DIAG" "${POCKET_DIAG%.tsv}.primary.tsv"
+  log "No eligible fpocket results at $SCORE_THRESHOLD; applying the 0.05 score cutoff with the same geometry checks"
+  classify_fpocket_candidates "$FP_OUT" "$FROZEN_DIR" "$POCKET_DIAG" \
+    "$FPOCKET_APPLIED_SCORE_THRESHOLD" "$POCKET_WARN_ATOMS" "$POCKET_WARN_BBOX" "$STRICT_LOCAL_POCKETS"
+fi
 
 log "Pocket diagnostics written to $POCKET_DIAG"
 ELIGIBLE_COUNT=$(wc -l < "$FROZEN_DIR/eligible.list" | tr -d " ")

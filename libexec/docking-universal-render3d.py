@@ -79,9 +79,13 @@ def main():
             "import sys, json",
             f"sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})",
             "from docking_universal.viewer.figure_labels import label_contact_residues",
+            "from docking_universal.viewer.plip_contacts import style_paired_report_contacts",
+            "style_paired_report_contacts(cmd)",
             f"residue_callouts = label_contact_residues(cmd, viewport=({args.width}, {args.height}))",
             "cmd.set('dash_width', 3.0)",
             "cmd.set('dash_radius', 0.085)",
+            "cmd.set('ray_interior_color', 'gray80')",
+            "cmd.hide('nonbonded', 'all')",
             f"open({str(output.with_suffix('.residue-labels.json'))!r}, 'w').write(json.dumps(residue_callouts, indent=2))",
         ])
     commands.extend([
@@ -107,7 +111,7 @@ def main():
             import json
             from docking_universal.viewer.figure_labels import round_contact_label_backgrounds
             callouts = json.loads(output.with_suffix('.residue-labels.json').read_text())
-            round_contact_label_backgrounds(output, base_image, callouts)
+            round_contact_label_backgrounds(output, base_image, callouts, paired_palette=True)
     if result.returncode != 0 or not output.is_file() or output.stat().st_size == 0:
         detail = result.stderr.strip() or result.stdout.strip() or "PyMOL did not create the PNG"
         raise SystemExit(f"Render failed: {detail}")

@@ -86,9 +86,14 @@ class ExplanationLabel(QtWidgets.QLabel):
     def show_explanation(self, _link=None):
         if not self.details_text:
             return
+        owner = self.window()
         if self.explanation_window is None:
-            self.explanation_window = ExplanationWindow(self.explanation_title, self)
+            parent = owner if owner.isModal() else self
+            self.explanation_window = ExplanationWindow(self.explanation_title, parent)
         self.explanation_window.set_content(self.details_text)
-        self.explanation_window.show()
+        if owner.isModal():
+            self.explanation_window.open()
+        else:
+            self.explanation_window.show()
         self.explanation_window.raise_()
         self.explanation_window.activateWindow()

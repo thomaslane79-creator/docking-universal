@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -130,25 +131,53 @@ def read_protein_identity(source: Path | str | None = None, *, evidence=None) ->
     return retained
 
 
+_REPORT_ACRONYMS = {
+    "ATP", "ADP", "DNA", "RNA", "HIV", "HTLV", "SARS", "MERS", "PDB",
+    "UNP", "FERM", "EGFR", "BRCA", "GTP", "GDP", "NAD", "NADH", "FAD",
+    "I", "II", "III", "IV", "VI", "VII", "VIII", "IX", "XI", "XII",
+}
+
+
+def _display_annotation(text: str) -> str:
+    """Use sentence case for legacy uppercase annotations, preserving scientific identifiers."""
+    if not text.isupper():
+        return text
+    first = True
+
+    def word_case(match):
+        nonlocal first
+        word = match.group()
+        start, first = first, False
+        if word == "PH":
+            return "pH"
+        if (word in _REPORT_ACRONYMS or len(word) == 1
+                or any(char.isdigit() for char in word)):
+            return word
+        return word.capitalize() if start else word.lower()
+
+    return re.sub(r"[A-Z][A-Z0-9]*", word_case, text)
+
+
 def target_identity_text(identity: dict[str, Any], fallback: str) -> tuple[str, str]:
     """Plain text, escaped by the renderer; species remain tied to their protein."""
     proteins = identity.get("proteins") or []
     names, organisms = [], []
     for protein in proteins:
-        name = protein.get("name") or "Protein name not recorded"
+        name = _display_annotation(protein.get("name") or "Protein name not recorded")
         if protein.get("fragment"):
-            name += f" ({protein['fragment']})"
+            name += f" ({_display_annotation(protein['fragment'])})"
         chain = ",".join(protein.get("chains") or [])
         if len(proteins) > 1:
             name += f" [chains {chain or 'not recorded'}]"
         names.append(name)
-        species = "; ".join(protein.get("source_species") or []) or "Not recorded in the supplied structure"
+        species = "; ".join(_display_annotation(name) for name in protein.get("source_species") or []) or "Not recorded in the supplied structure"
         organisms.append((f"Chains {chain or '?'}: " if len(proteins) > 1 else "") + species)
-    target = "; ".join(names) if names else fallback
+    title = _display_annotation(str(identity.get("structure_title") or "").strip())
+    target = "; ".join(names) if names else title or fallback
     structure_id = identity.get("structure_id")
     if structure_id and structure_id != target:
         target += f" [{structure_id}]"
-    if not names:
+    if not names and not title:
         target += " (protein name not recorded in the supplied structure)"
     return target, "; ".join(organisms) or "Not recorded in the supplied structure"
 
@@ -156,7 +185,8 @@ def target_identity_text(identity: dict[str, Any], fallback: str) -> tuple[str, 
 def report_target_heading(identity: dict[str, Any], fallback: str) -> str:
     """Name the deposited target in a heading, leaving construct details to provenance."""
     names = _unique(protein.get("name", "") for protein in identity.get("proteins") or [])
-    heading = " / ".join(names) or fallback
+    title = _display_annotation(str(identity.get("structure_title") or "").strip())
+    heading = " / ".join(map(_display_annotation, names)) or title or fallback
     structure = identity.get("structure_id")
     if structure and structure.casefold() != heading.casefold():
         return f"{heading} ({structure})"

@@ -22,6 +22,22 @@ class ExplicitApprovalRequired(RuntimeError):
     pass
 
 
+def setup_restart_blocker(state: StudyState, *, require_setup: bool = True) -> str | None:
+    setup = state.workflow_data.get('study_setup') or {}
+    if state.workflow_data.get('removed_from_library_at'):
+        return 'This study has already been removed from the library.'
+    if (setup.get('pathway') == 'reuse'
+            or any(a.kind in {'protocol_bundle', 'control_protocol_bundle', 'imported_protocol_bundle'}
+                   for a in state.artifacts)
+            or any(job.stage in {'screening', 'pose_interaction'} for job in state.jobs)):
+        return 'This study already has a saved protocol or screening results.'
+    if require_setup and not setup:
+        return 'This study has no retained setup to restart.'
+    if any(job.status in {JobStatus.QUEUED, JobStatus.RUNNING} for job in state.jobs):
+        return 'Finish or cancel the current calculation first.'
+    return None
+
+
 class StudyController:
     """Own state transitions; CLI and GUI clients only present them."""
 
@@ -44,6 +60,68 @@ class StudyController:
     def get_study(self, study_id: str) -> StudyState:
         return self.store.load(study_id)
 
+    def restart_study_setup(self, study_id: str, *, expected_revision: int, request_id: str | None = None) -> StudyState:
+        """Open editable setup for another attempt under the same study ID."""
+        state = self.get_study(study_id)
+        if request_id and state.workflow_data.get('setup_restart_request_id') == request_id:
+            return state
+
+        def restart(latest):
+            reason = setup_restart_blocker(latest)
+            if reason:
+                raise ValueError(reason)
+            setup = latest.workflow_data['study_setup']
+            source = next((a for a in latest.artifacts if a.kind == 'source_receptor_structure'
+                           and Path(a.path).is_file() and a.sha256 == setup.get('input_structure_sha256')), None)
+            input_path = source.path if source else setup.get('input_structure') or setup.get('input_pdb') or ''
+            if not Path(input_path).is_file():
+                raise ValueError('The original structure file is missing. Restore it before restarting setup.')
+            identity = {
+                'resname': setup.get('ligand_resname') or '',
+                'chain_id': setup.get('ligand_chain_id') or '',
+                'residue_number': setup.get('ligand_residue_number') or '',
+                'insertion_code': setup.get('ligand_insertion_code') or '',
+                'altloc': setup.get('ligand_altloc') or '',
+            }
+            draft = {
+                'input_pdb': input_path,
+                'site_mode': setup.get('site_mode', 'pockets'),
+                'pathway': setup.get('pathway', 'exploratory'),
+                'control_engine': setup.get('engine', 'vina'),
+                'control_tier': setup.get('control_tier', 'quick'),
+                'ligand_identity': identity,
+                'reference_source_sha256': (setup.get('input_structure_sha256') or '')
+                if all(identity[key] for key in ('resname', 'chain_id', 'residue_number')) else '',
+                'pocket_engine_choice': setup.get('pocket_engine', 'auto'),
+                'predict_with_ligand': setup.get('predict_pockets_with_ligand', False),
+                'pdb_pocket_evidence': setup.get('pdb_pocket_evidence', 'off'),
+                'maximum_ca_rmsd_angstrom': setup.get('maximum_ca_rmsd_angstrom', 2.5),
+            }
+            history = [*latest.workflow_data.get('previous_setup_revisions', []), latest.revision]
+            creation_request_id = latest.workflow_data.get('creation_request_id')
+            latest.workflow_data = {
+                'creation_request_id': creation_request_id,
+                'setup_restart_request_id': request_id,
+                'previous_setup_revisions': history,
+                'restart_setup_draft': draft,
+            }
+            latest.completion_status = CompletionStatus.DRAFT
+            latest.scientific_authority = ScientificAuthority.NOT_ESTABLISHED
+            latest.current_stage = None
+            latest.selected_pocket_ids.clear()
+            latest.decisions.clear()
+            latest.approvals.clear()
+            latest.jobs.clear()
+            latest.artifacts.clear()
+            latest.events.clear()
+
+        try:
+            state, _ = self.store.update(study_id, restart, expected_revision=expected_revision,
+                                         archive_previous_setup=True)
+        except OSError as exc:
+            raise RuntimeError(f'Could not retain the previous setup attempt: {exc}') from exc
+        return state
+
     def remove_study_from_library(self, study_id: str, *, override_stale_job: bool = False) -> StudyState:
         """Remove an idle or paused study without deleting its outputs."""
         state = self.get_study(study_id)
@@ -52,6 +130,19 @@ class StudyController:
                 f"Study {study_id} has an unfinished stage recorded; confirm removal to override this record"
             )
         return self.store.remove_from_library(study_id)
+
+    def discard_unsaved_study(self, study_id: str, *, expected_revision: int) -> StudyState:
+        def discard(state):
+            reason = setup_restart_blocker(state, require_setup=False)
+            if reason:
+                raise ValueError(reason)
+            state.workflow_data.update({
+                'removed_from_library_at': utc_now(),
+                'removed_from_library_policy': 'external_scientific_outputs_preserved',
+            })
+
+        state, _ = self.store.update(study_id, discard, expected_revision=expected_revision)
+        return state
 
     def event_view(self, study_id: str, detail: ScientificDetail) -> list[dict]:
         return [event.presented(detail) for event in self.get_study(study_id).events]

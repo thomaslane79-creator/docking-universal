@@ -13,7 +13,7 @@ Poses are not aligned onto one another before measurement. The same ligand confo
 
 ## How the cluster count is determined
 
-The user does not request a particular number of clusters. RDKit Butina clustering determines the count from the pairwise RMSD distribution and the selected cutoff.
+The number of clusters depends on the selected RMSD cutoff. The lowest-energy remaining pose starts a cluster. Each subsequent pose joins the nearest representative within the cutoff or starts a new cluster. Representatives from the same chemical state are farther apart than the cutoff.
 
 | RMSD cutoff | Practical interpretation |
 | ---: | --- |
@@ -22,7 +22,7 @@ The user does not request a particular number of clusters. RDKit Butina clusteri
 | 2.0 Å | Loose; may combine modest variations of one mode |
 | 2.5–3.0 Å | Broad; may combine scientifically distinct poses |
 
-Butina clustering is center-based. Membership does not require every pair of peripheral poses in a cluster to be within the cutoff of each other. Docking Universal records the cutoff and method in `clustering_manifest.json` so the result can be interpreted and reproduced.
+The cutoff applies between a pose and its cluster representative. Two peripheral poses in the same cluster can be farther apart. Docking Universal records the cutoff and method in `clustering_manifest.json`.
 
 The GUI offers Tight (1.0 Å), Default (1.5 Å), Loose (2.0 Å), and Custom with
 the number always visible. Categories describe granularity, not accuracy.
@@ -35,15 +35,8 @@ authoritative.
 
 Each cluster representative is its lowest-energy member. Clusters are ranked by representative energy, and the three lowest-energy distinct clusters are analyzed by default.
 
-The prospective cluster graph displays the top 20 energy-ranked clusters, with
-the top three colored red, blue, and gold and the remainder gray. Experimental
-control graphs retain the top 20 cluster summaries and also include
-the actual globally lowest-RMSD evaluable pose at its own binding
-energy, even if its cluster is outside that set. This circle with a green outline
-represents one pose, not its cluster's population or independent minima.
-Its fill follows its cluster's top-three energy color, otherwise gray. The
-closest ligand also keeps its cluster's energy color in the 3D overlay, and is
-green only when its cluster is outside the top three.
+The screening graph displays the top 20 energy-ranked clusters. The top three are colored red, blue, and gold. The control overview plots the top 20 clusters in panel A. Each point combines the cluster’s lowest binding energy and lowest experimental RMSD, which may come from different poses. Panel B shows the lowest-energy representative of each highlighted cluster and the experimental ligand. The control table gives both minima for every retained cluster and identifies the pose for each value.
+
 The same identities and ligand colors are used in the GUI's embedded/detached
 linked 2D/3D review and exported comparisons. Control diagrams include exact
 top-three representatives and the actual closest pose; the experimental
@@ -52,12 +45,7 @@ an old image from linking to changed coordinates. Existing saved reports need
 regeneration from retained outputs; no redocking is necessary.
 Per-seed redocking browsers are explicitly local diagnostics (global cluster
 ranks do not exist yet at that stage), not substitutes for the final landscape.
-All points are circles;
-circle size indicates the number of docked poses in the cluster, not the number
-of different compounds. For experimental controls, a point combines the
-cluster's lowest binding energy and lowest experimental RMSD, which may belong
-to different member poses. This is distinct from the three representatives
-receiving detailed 3D and interaction analysis by default.
+Point area follows the logarithm of the number of docked poses in each cluster.
 
 Energy is kept separate from repeatability. Every cluster also reports:
 

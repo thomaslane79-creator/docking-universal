@@ -29,6 +29,36 @@ def _assert_reference_not_scored(receptor_pdbqt, ligand):
                   'coordinates must remain retained; no component was automatically removed.')
 
 
+def _reference_heavy_atoms(source: Path, ligand: tuple[str, str, str]):
+    """Read exact reference coordinates from the deposited file's own format."""
+    if source.suffix.lower() in {".cif", ".mmcif"}:
+        import gemmi
+
+        structure = gemmi.read_structure(str(source))
+        matches = [
+            residue for model in structure for chain in model for residue in chain
+            if residue.het_flag == "H"
+            and (residue.name, chain.name or "_", str(residue.seqid.num)) == ligand
+            and not residue.seqid.icode.strip()
+        ]
+        if len(matches) > 1:
+            raise ValueError("Selected experimental control ligand is ambiguous in the retained mmCIF")
+        if not matches:
+            return []
+        return [(atom.pos.x, atom.pos.y, atom.pos.z) for atom in matches[0]
+                if atom.element.name not in {"H", "D"}]
+
+    coordinates = []
+    for line in source.read_text().splitlines():
+        if line.startswith(("ATOM  ", "HETATM")) and (
+            line[17:20].strip(), line[21:22].strip() or "_", line[22:26].strip()
+        ) == ligand and not line[26:27].strip():
+            element = line[76:78].strip().upper()
+            if element not in {"H", "D"}:
+                coordinates.append([float(line[start:start + 8]) for start in (30, 38, 46)])
+    return coordinates
+
+
 def reviewed_control_inputs(state) -> dict:
     setup = state.workflow_data.get("study_setup") or {}
     if setup.get("pathway") != "control" or not setup.get("site_review_first"):
@@ -45,15 +75,9 @@ def reviewed_control_inputs(state) -> dict:
         assets[name] = {"path": artifact.path, "sha256": artifact.sha256}
     ligand = (str(setup["ligand_resname"]), str(setup["ligand_chain_id"]),
               str(setup["ligand_residue_number"]))
-    _assert_reference_not_scored(assets['receptor_pdbqt']['path'], ligand)
-    coordinates = []
-    for line in Path(assets["source_pdb"]["path"]).read_text().splitlines():
-        if line.startswith(("ATOM  ", "HETATM")) and (
-            line[17:20].strip(), line[21:22].strip() or "_", line[22:26].strip()
-        ) == ligand and not line[26:27].strip():
-            element = line[76:78].strip().upper()
-            if element not in {"H", "D"}:
-                coordinates.append([float(line[start:start + 8]) for start in (30, 38, 46)])
+    pdb_ligand = (setup.get("legacy_ligand_alias") or ligand[0], *ligand[1:])
+    _assert_reference_not_scored(assets['receptor_pdbqt']['path'], pdb_ligand)
+    coordinates = _reference_heavy_atoms(Path(assets["source_structure"]["path"]), ligand)
     if not coordinates:
         raise ValueError("Selected experimental control ligand is missing from the retained input")
     containing = [region for region in regions if ligand_box_relationship(
@@ -72,7 +96,9 @@ def reviewed_control_inputs(state) -> dict:
     assets["box"] = {"path": tested["box"], "sha256": tested["box_sha256"]}
     return {"schema_name": "docking-universal-reviewed-control-inputs", "schema_version": 1,
             "study_id": state.study_id, "approval_id": approval.id,
-            "ligand_id": ":".join(ligand), "engine": setup["engine"],
+            "ligand_id": ":".join(ligand),
+            **({"pdb_ligand_id": ":".join(pdb_ligand)} if pdb_ligand != ligand else {}),
+            "engine": setup["engine"],
             "assets": assets, "tested_box_label": tested["box_label"],
             "selected_regions": regions,
             "untested_box_labels": [region["box_label"] for region in regions if region is not tested],
@@ -96,7 +122,10 @@ def read_reviewed_control_inputs(path, *, complex_path=None, ligand_id=None, eng
     selected_ligand = record.get('ligand_id', '').split(':')
     if len(selected_ligand) != 3 or any(not item for item in selected_ligand):
         raise ValueError('Reviewed control lacks an exact experimental reference identity')
-    _assert_reference_not_scored(record['assets']['receptor_pdbqt']['path'], selected_ligand)
+    pdb_ligand = record.get("pdb_ligand_id", record["ligand_id"]).split(":")
+    if len(pdb_ligand) != 3 or pdb_ligand[1:] != selected_ligand[1:] or not pdb_ligand[0]:
+        raise ValueError("Reviewed control has an invalid PDB reference mapping")
+    _assert_reference_not_scored(record['assets']['receptor_pdbqt']['path'], pdb_ligand)
     if complex_path is not None and sha256(Path(complex_path)) != record["assets"]["source_pdb"]["sha256"]:
         raise ValueError("Control complex differs from the reviewed input")
     if ligand_id is not None and ligand_id != record["ligand_id"]:

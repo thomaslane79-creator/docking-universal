@@ -8,7 +8,7 @@ from .cluster_contacts import ContactTypeControls
 
 
 class InteractionReviewWindow(QtWidgets.QDialog):
-    def __init__(self, view, diagram_panel, viewer, adapter, parent=None):
+    def __init__(self, view, diagram_panel, viewer, adapter, parent=None, *, animation_control=None):
         super().__init__(parent, QtCore.Qt.WindowType.Window)
         self.setObjectName("paired_interaction_review_window")
         self.setWindowTitle("Docking Universal — 2D / 3D interaction review")
@@ -89,12 +89,18 @@ class InteractionReviewWindow(QtWidgets.QDialog):
         options.addWidget(self.contacts)
         self.labels = QtWidgets.QCheckBox('Residue labels')
         self.labels.setObjectName('review_residue_labels')
-        self.labels.setToolTip('Check to label all visible contact residues; uncheck to clear review labels. Click a 3D residue to toggle its label individually.')
+        self.labels.setToolTip('Check to label all visible contact residues; uncheck to clear review labels. Double-click a 3D residue to toggle its label.')
         self.labels.toggled.connect(self.toggle_labels)
         options.addWidget(self.labels)
+        self.animate_center = QtWidgets.QCheckBox('Animate centering')
+        if animation_control is not None:
+            self.animate_center.setChecked(animation_control.isChecked())
+            self.animate_center.toggled.connect(animation_control.setChecked)
+            animation_control.toggled.connect(self.animate_center.setChecked)
+        options.addWidget(self.animate_center)
         options.addStretch()
         self._viewer_tooltip = viewer.toolTip()
-        viewer.setToolTip("Click a 3D residue to show/hide its label. Click a boxed 2D residue name to center on it.")
+        viewer.setToolTip("Click a 3D residue to center on it. Double-click it to show or hide its label.")
         scroll = QtWidgets.QScrollArea()
         self.residue_scroll = scroll
         scroll.setWidgetResizable(True)
@@ -168,12 +174,13 @@ class InteractionReviewWindow(QtWidgets.QDialog):
         adapter.enable_review_picking()
         if hasattr(viewer, 'residuePicked'):
             viewer.residuePicked.connect(self.clicked_3d_residue)
+            viewer.residueDoublePicked.connect(self.double_clicked_3d_residue)
         diagram_panel.query_image.residueActivated.connect(self.clicked_residue)
         diagram_panel.query_image.activated.connect(self.clicked_ligand)
         diagram_panel.status.setText(
-            "Click a boxed residue name or ligand in the diagram to center in 3D; click a 3D residue to label/unlabel. 2D zoom stays unchanged."
+            "Click a boxed residue name or the ligand to center in 3D. Double-click a residue in 3D to show or hide its label."
             if getattr(diagram_panel.query_image, 'hit_regions', []) else
-            "Retained diagram has no verified residue links. Click the ligand in the diagram to center; click a 3D residue to label/unlabel.")
+            "The diagram has no verified residue links. Click the ligand to center in 3D. Double-click a 3D residue to toggle its label.")
 
     def set_cluster_choices(self, choices, current_diagram, on_choice):
         """Mirror the workspace's retained cluster/control choices in this review."""
@@ -202,7 +209,7 @@ class InteractionReviewWindow(QtWidgets.QDialog):
         button = self.residue_buttons.get(self.key(residue))
         if button is not None and button.isEnabled():
             try:
-                self.adapter.center_contact_residue(residue)
+                self.adapter.center_contact_residue(residue, animate=self.animate_center.isChecked())
                 self.status.setText(f"Centered on {residue['name']} {residue['chain']}:{residue['number']} · "
                                     "zoom unchanged; checkbox controls visibility" +
                                     (" (sticks remain hidden)" if not button.isChecked() else ""))
@@ -213,18 +220,28 @@ class InteractionReviewWindow(QtWidgets.QDialog):
 
     def clicked_ligand(self):
         try:
-            self.adapter.center_review_ligand()
+            self.adapter.center_review_ligand(animate=self.animate_center.isChecked())
             self.status.setText("Centered on the matching ligand · zoom and residue visibility unchanged")
         except ValueError as exc:
             self.status.setText(str(exc))
 
     def clicked_3d_residue(self, residue):
+        if residue.get('object') == 'du_review_pose':
+            self.clicked_ligand()
+            return
+        try:
+            self.adapter.center_contact_residue(residue, animate=self.animate_center.isChecked())
+            self.status.setText(f"Centered on {residue['name']} {residue['chain']}:{residue['number']}")
+        except ValueError as exc:
+            self.status.setText(str(exc))
+
+    def double_clicked_3d_residue(self, residue):
         try:
             shown = self.adapter.toggle_review_residue_label(residue)
             if shown is not None:
                 self._sync_label_checkbox()
                 self.status.setText(f"{residue['name']} {residue['chain']}:{residue['number']} "
-                                    f"label {'shown' if shown else 'hidden'} · click again to toggle")
+                                    f"label {'shown' if shown else 'hidden'}")
         except ValueError as exc:
             self.status.setText(str(exc))
 
@@ -281,5 +298,6 @@ class InteractionReviewWindow(QtWidgets.QDialog):
         self.viewer.setToolTip(self._viewer_tooltip)
         if hasattr(self.viewer, 'residuePicked'):
             self.viewer.residuePicked.disconnect(self.clicked_3d_residue)
+            self.viewer.residueDoublePicked.disconnect(self.double_clicked_3d_residue)
         self.diagram_panel.query_image.residueActivated.disconnect(self.clicked_residue)
         self.diagram_panel.query_image.activated.disconnect(self.clicked_ligand)

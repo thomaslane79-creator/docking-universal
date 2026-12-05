@@ -70,10 +70,21 @@ class DesktopWorkspaceTests(unittest.TestCase):
              patch.object(self.window, '_open_path') as opened:
             actions[0].trigger()
         opened.assert_called_once_with(second / 'report' / 'result.pdf')
-        with patch.object(self.window, '_selected_screening_compound', return_value=compound), \
-             patch.object(self.window, '_open_or_export_report') as export:
-            actions[2].trigger()
-        export.assert_called_once_with(second / 'report' / 'result.pdf', 'high-resolution')
+        by_label = {action.text(): action for action in actions}
+        resolution = by_label['Full resolution']
+        self.assertTrue(resolution.isCheckable())
+        self.assertIn(resolution, self.window.open_final_report_button.menu().actions())
+        self.assertFalse(resolution.isChecked())
+        for quality in ('compressed', 'high-resolution'):
+            with patch.object(self.window, '_selected_screening_compound', return_value=compound), \
+                 patch.object(self.window, '_open_or_export_report') as export:
+                by_label['Export PDF'].trigger()
+                by_label['Export full study PDF'].trigger()
+            self.assertEqual(export.call_args_list[0].args, (second / 'report' / 'result.pdf', quality))
+            self.assertEqual(export.call_args_list[1].args, (second / 'report' / 'result.pdf', quality))
+            self.assertEqual(export.call_args_list[1].kwargs, {'full_study': True})
+            resolution.trigger()
+        self.assertFalse(self.window.settings.value('reports/full_resolution', False, type=bool))
 
     def test_dock_more_opens_screening_with_unused_output_folder(self):
         existing = self.root / 'screen'
@@ -444,6 +455,7 @@ class DesktopWorkspaceTests(unittest.TestCase):
         state.workflow_data['pocket_candidates'].append(second)
         self.window.state = state
         self.window._render_candidates(state)
+        self.window.candidates.sortItems(1, QtCore.Qt.SortOrder.DescendingOrder)
         viewer = Mock(connected=True)
         host = Mock(available=True)
         with patch.object(self.window, 'viewer_coordinator', viewer), patch.object(self.window, 'host_controller', host), \
@@ -467,6 +479,26 @@ class DesktopWorkspaceTests(unittest.TestCase):
                 panel.dispose()
                 panel.close()
 
+    def test_region_table_and_plot_share_public_labels_for_legacy_bound_boxes(self):
+        from docking_universal.gui.qt import QtCore
+
+        state = self.store.load('desktop')
+        candidate = {'id': 'B1', 'label': 'B1', 'rank': 1, 'summary': '',
+                     'evidence': {'kind': 'ligand_defined', 'source': 'input_bound_ligand'}}
+        state.workflow_data['pocket_candidates'] = [candidate]
+        self.window.state = state
+        for label in ('L1', 'P1'):
+            if label == 'P1':
+                candidate['evidence']['site_group'] = {
+                    'representative_id': 'B1', 'member_ids': ['P1', 'B1'],
+                    'members': [{'id': 'P1', 'pocket_prediction': {'score': 12}}, {'id': 'B1'}],
+                }
+            self.window._render_candidates(state)
+            cell = self.window.candidates.item(0, 0)
+            self.assertEqual(cell.text(), label)
+            self.assertEqual(cell.data(QtCore.Qt.ItemDataRole.UserRole), 'B1')
+            self.assertEqual(self.window.pocket_score_plot.display_labels['B1'], label)
+
     def test_grouped_site_displays_the_named_prediction_cavity(self):
         from unittest.mock import Mock
         state = self.store.load('desktop')
@@ -481,7 +513,11 @@ class DesktopWorkspaceTests(unittest.TestCase):
         adapter = Mock()
         adapter.show_pocket_space.return_value = ['du_pocket_space_2', 'du_pocket_space_11']
         self.window.viewer_coordinator = Mock(adapter=adapter)
-        self.window.candidates.selectRow(0)
+        self.assertTrue(self.window.all_pockets_toggle.isChecked())
+        self.window._apply_pocket_space({'counts': {'2': 550, '11': 154, '3': 4}})
+        self.assertEqual(adapter.show_pocket_space.call_args.args[1], [2, 3, 11])
+        self.window._select_plotted_candidate('B1')
+        self.assertFalse(self.window.all_pockets_toggle.isChecked())
         self.window._apply_pocket_space({'counts': {'2': 550, '11': 154, '3': 4}})
         self.assertEqual(adapter.show_pocket_space.call_args.args[1], [2])
         self.assertIn('P2', self.window.viewer_status.text())
@@ -508,7 +544,7 @@ class DesktopWorkspaceTests(unittest.TestCase):
         adapter = Mock()
         adapter.show_pocket_space.return_value = ['du_pocket_space_5']
         self.window.viewer_coordinator = Mock(adapter=adapter)
-        self.window.candidates.selectRow(0)
+        self.window._select_plotted_candidate('P5')
         self.window._apply_pocket_space({'counts': {'5': 10, '16': 10, '18': 10}})
         self.assertEqual(adapter.show_pocket_space.call_args.args[1], [5])
 
@@ -570,6 +606,25 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.window._update_workflow_progress(state)
         self.assertTrue(self.window.running_indicator.isHidden())
 
+    def test_preparation_progress_opens_review_when_decision_arrives(self):
+        from docking_universal.models import CompletionStatus
+
+        state = self.store.load('desktop')
+        decisions = state.decisions
+        state.jobs = [Job(id='prep', stage='preparation_and_pocket_detection', status=JobStatus.COMPLETED)]
+        state.decisions = []
+        state.selected_pocket_ids = []
+        state.workflow_data['next_stage'] = 'pocket_review'
+        state.completion_status = CompletionStatus.RUNNING
+        self.window._update_workflow_progress(state)
+        self.assertEqual(self.window.workflow_navigation.currentRow(), 1)
+
+        state.decisions = decisions
+        state.completion_status = CompletionStatus.WAITING_FOR_DECISION
+        self.window._update_workflow_progress(state)
+        self.assertEqual(self.window.workflow_navigation.currentRow(), 2)
+        self.assertEqual(self.window._workflow_target, 'central')
+
     def test_progress_updates_do_not_restyle_the_running_indicator(self):
         state = self.store.load('desktop')
         state.jobs = [Job(id='prep', stage='preparation_and_pocket_detection', status=JobStatus.RUNNING)]
@@ -627,6 +682,35 @@ class DesktopWorkspaceTests(unittest.TestCase):
         client.runtime.clear()
         window.refresh()
         self.assertTrue(window.retry_site_button.isHidden())
+
+    def test_restarted_study_reopens_editable_pocket_search_with_a_fresh_folder(self):
+        controller = StudyController(self.store)
+        state = controller.create_study('restart-study', 'Restart study')
+        structure = self.root / 'demonstration-target.pdb'
+        structure.write_text('END\n')
+        previous_output = self.root / 'old-attempt'
+        previous_output.mkdir()
+        state.workflow_data['study_setup'] = {
+            'input_structure': str(structure),
+            'working_directory': str(previous_output),
+            'pocket_engine': 'p2rank',
+            'pdb_pocket_evidence': 'off',
+        }
+        self.store.save(state)
+        controller.restart_study_setup(state.study_id, expected_revision=state.revision)
+        window = StudyWindow(self.store, state.study_id, settings=self.settings)
+        self.addCleanup(window.close)
+        self.assertEqual(window.input_pdb.text(), str(structure))
+        self.assertTrue(window.pocket_engine.isEnabled())
+        self.assertEqual(window.pocket_engine.currentData(), 'p2rank')
+        self.assertFalse(window.study_setup_panel.pdb_evidence.isChecked())
+        self.assertTrue(window.output_directory.text())
+        self.assertNotEqual(window.output_directory.text(), str(previous_output))
+        fpocket = window.pocket_engine.findData('fpocket')
+        self.assertGreaterEqual(fpocket, 0)
+        window.pocket_engine.setCurrentIndex(fpocket)
+        self.assertEqual(window.pocket_engine.currentData(), 'fpocket')
+        self.assertTrue(previous_output.is_dir())
 
     def test_failed_screening_retry_uses_the_recorded_host_request(self):
         from types import SimpleNamespace
@@ -1265,7 +1349,6 @@ class DesktopWorkspaceTests(unittest.TestCase):
     def test_required_detail_and_decision_remain_visible(self):
         self.window.show()
         self.application.processEvents()
-        self.assertEqual(self.window.detail.currentText(), "Guided")
         self.assertTrue(self.window.feedback_card.isVisibleTo(self.window))
         self.assertIn("Scientific decision required", self.window.feedback_heading.text())
         self.assertIn("review the evidence", self.window.feedback_text.text().lower())
@@ -1273,8 +1356,9 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertTrue(self.window.reports_dock.isHidden())
         self.assertFalse(self.window.decision_banner.isVisibleTo(self.window))
         self.assertTrue(self.window.decision_synopsis_button.isEnabled())
-        self.window.detail.setCurrentText("Concise")
-        self.assertIn("DECISION REQUIRED", self.window.decision_banner.text())
+        self.window.scientific_detail_action.trigger()
+        self.assertTrue(self.window.workflow_detail_dock.isVisibleTo(self.window))
+        self.assertTrue(self.window.feedback_card.isVisibleTo(self.window))
         self.assertEqual(self.window.candidates.rowCount(), 1)
 
     def test_static_figure_browser_absent_before_and_after_approval(self):
@@ -1663,7 +1747,7 @@ class DesktopWorkspaceTests(unittest.TestCase):
         from docking_universal.gui.linked_pose_review import LinkedPosePanel
         from PyQt6.QtTest import QTest
         class Pair(QtWidgets.QDialog):
-            def __init__(self, view, panel, viewer, adapter, parent):
+            def __init__(self, view, panel, viewer, adapter, parent, *, animation_control):
                 super().__init__(parent)
                 self.view = view
                 self.button = QtWidgets.QPushButton('Return to workspace', self)
@@ -1689,6 +1773,7 @@ class DesktopWorkspaceTests(unittest.TestCase):
              patch.object(self.window, '_sync_residue_highlight_actions'), \
              patch.object(self.window, '_ensure_pocket_space'), \
              patch.object(self.window, 'open_full_pymol') as reopen, \
+             patch.object(QtWidgets.QMessageBox, 'warning', side_effect=lambda _parent, _title, message: self.fail(message)), \
              patch('docking_universal.gui.interaction_review_window.InteractionReviewWindow', Pair):
             self.assertTrue(self.window._open_interaction_review(view))
             pair = self.window._paired_interaction_window
@@ -1747,7 +1832,7 @@ class DesktopWorkspaceTests(unittest.TestCase):
         from docking_universal.gui.full_pymol_study import FullPyMOLStudyPanel
         candidate = self.window.state.workflow_data['pocket_candidates'][0]
         self.window.state.workflow_data['pocket_candidates'] = [dict(candidate, id='P1'), dict(candidate, id='P2')]
-        self.window.candidates.setRowCount(2)
+        self.window._render_candidates(self.window.state)
         with patch.object(self.window, '_candidate_highlight_changed'):
             browser = FullPyMOLStudyPanel(self.window)
             try:
@@ -1825,6 +1910,27 @@ class DesktopWorkspaceTests(unittest.TestCase):
             adapter.center_review_point.assert_called_once_with([2, 3, 4], animate=False)
             self.window._center_clicked_candidate(self.window.candidates.item(0, 0))
             self.assertEqual(adapter.center_review_point.call_count, 2)
+
+    def test_sorted_pocket_table_focuses_the_pocket_at_the_clicked_number(self):
+        from docking_universal.gui.qt import QtCore
+
+        window = self.window
+        candidates = [{'id': f'P{rank}', 'label': f'P{rank}', 'rank': rank, 'evidence': {}}
+                      for rank in (1, 2, 10)]
+        window.state.workflow_data['pocket_candidates'] = candidates
+        window._render_candidates(window.state)
+        window._select_candidate_ids({'P10'})
+        table = window.candidates
+        table.sortItems(1, QtCore.Qt.SortOrder.DescendingOrder)
+        self.assertEqual([window._candidate_id_at_row(row) for row in range(3)], ['P10', 'P2', 'P1'])
+        self.assertEqual(window._selected_candidate_ids(), ['P10'])
+        with patch.object(window, '_center_candidate') as center:
+            table.verticalHeader().sectionClicked.emit(0)
+            center.assert_called_once_with(candidates[2])
+        candidates[2]['summary'] = 'Updated evidence'
+        window._render_candidates(window.state)
+        self.assertEqual(window._selected_candidate_ids(), ['P10'])
+        self.assertEqual(table.item(0, 2).text(), 'Updated evidence')
 
     def test_detached_pocket_center_respects_animation_setting(self):
         from types import SimpleNamespace
@@ -1957,12 +2063,69 @@ class DesktopWorkspaceTests(unittest.TestCase):
         with patch.object(self.window, 'viewer_coordinator', SimpleNamespace(adapter=adapter, connected=True)), \
              patch.object(self.window, '_ensure_pocket_space'), patch.object(self.window, '_show_embedded_viewer'):
             self.window.candidates.clearSelection()
-            self.assertFalse(self.window.all_pockets_toggle.isChecked())
-            self.window.all_pockets_toggle.setChecked(True)
+            self.assertTrue(self.window.all_pockets_toggle.isChecked())
             self.window._apply_pocket_space(manifest)
             self.assertEqual(adapter.show_pocket_space.call_args.args[1], [1, 8, 27])
             self.assertFalse(self.window.candidates.selectionModel().hasSelection())
             self.assertFalse(self.window.site_box_toggle.isChecked())
+
+    def test_removed_residues_show_only_in_the_focused_pocket_and_can_hide_labels(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        self.window._rendered_pocket_candidates = [{'id': 'P1', 'evidence': {'receptor_model_review': {'residues': [
+            {'residue': 'ALA', 'chain': 'B', 'number': '20A', 'removed': True, 'inside_box': True,
+             'original_position': (1.0, 2.0, 3.0)},
+            {'residue': 'VAL', 'chain': 'B', 'number': '21', 'removed': True, 'inside_box': False,
+             'original_position': (4.0, 5.0, 6.0)},
+            {'residue': 'SER', 'chain': 'B', 'number': '22', 'removed': False, 'inside_box': True},
+        ]}}}]
+        show = Mock()
+        scene = Mock()
+        scene.attach_mock(show, 'show_removed_residue_markers')
+        scene.show_pocket_space.return_value = ['du_pocket_space_1']
+        adapter = SimpleNamespace(show_removed_residue_markers=show, show_pocket_space=scene.show_pocket_space)
+        expected = [{'label': 'Removed ALA B:20A', 'position': (1.0, 2.0, 3.0)}]
+        with patch.object(self.window, 'viewer_coordinator', SimpleNamespace(adapter=adapter, connected=True)):
+            self.window._apply_site_box_visibility()
+            show.assert_not_called()
+            self.assertTrue(self.window.removed_residue_labels.isHidden())
+            self.window.candidates.itemClicked.emit(self.window.candidates.item(0, 0))
+            show.assert_called_once_with(expected, labels_visible=True)
+            self.assertFalse(self.window.removed_residue_labels.isHidden())
+            scene.reset_mock()
+            self.window._apply_pocket_space({'counts': {'1': 1}})
+            self.assertEqual([entry[0] for entry in scene.mock_calls],
+                             ['show_pocket_space', 'show_removed_residue_markers'])
+            self.window.removed_residue_labels.setChecked(False)
+            show.assert_called_with(expected, labels_visible=False)
+            self.window.all_pockets_toggle.setChecked(True)
+            show.assert_called_with([], labels_visible=False)
+            self.assertTrue(self.window.removed_residue_labels.isHidden())
+            self.window.all_pockets_toggle.setChecked(False)
+            show.assert_called_with(expected, labels_visible=False)
+            self.window._activate_workflow_target('study_setup_dock')
+            show.assert_called_with([], labels_visible=False)
+
+    def test_hide_all_pockets_preserves_selection_and_blocks_surface_refresh(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        adapter = SimpleNamespace(set_pockets_hidden=Mock(), show_pocket_space=Mock())
+        with patch.object(self.window, 'viewer_coordinator', SimpleNamespace(adapter=adapter, connected=True)), \
+             patch.object(self.window, '_ensure_pocket_space') as restore:
+            selected = self.window.candidates.selectionModel().selectedRows()
+            boxes = self.window.site_box_toggle.isChecked()
+            self.window.hide_pockets_toggle.setChecked(True)
+            self.window._apply_pocket_space({'counts': {'1': 10}})
+            adapter.set_pockets_hidden.assert_called_once_with(True)
+            adapter.show_pocket_space.assert_not_called()
+            self.assertFalse(self.window.all_pockets_toggle.isEnabled())
+            self.assertEqual(self.window.candidates.selectionModel().selectedRows(), selected)
+            self.assertEqual(self.window.site_box_toggle.isChecked(), boxes)
+            self.window.hide_pockets_toggle.setChecked(False)
+            adapter.set_pockets_hidden.assert_called_with(False)
+            restore.assert_called_once()
 
     def test_detached_navigation_does_not_activate_main_window(self):
         from docking_universal.gui.qt import QtWidgets
@@ -2113,6 +2276,30 @@ class DesktopWorkspaceTests(unittest.TestCase):
                 label.palette().color(QtGui.QPalette.ColorRole.WindowText).name(), "#172b3a",
             )
 
+    def test_feedback_banner_keeps_actions_inline_and_wraps_when_narrow(self):
+        from docking_universal.gui.qt import QtWidgets
+        window = self.window
+        window.show()
+        window.restart_setup_button.show()
+        window.feedback_card.setFixedWidth(850)
+        window._layout_feedback_banner()
+        self.application.processEvents()
+        button = window.restart_setup_button
+        self.assertTrue(button.isVisibleTo(window))
+        self.assertEqual(window.feedback_contents_row.direction(), QtWidgets.QBoxLayout.Direction.LeftToRight)
+        self.assertGreater(button.mapToGlobal(button.rect().topLeft()).x(),
+                           window.feedback_text.mapToGlobal(window.feedback_text.rect().topLeft()).x())
+        self.assertLess(window.feedback_card.height(), 38)
+
+        window.review_preparation_failure_button.show()
+        window.retry_site_button.show()
+        window.feedback_card.setFixedWidth(360)
+        window._layout_feedback_banner()
+        self.application.processEvents()
+        self.assertEqual(window.feedback_contents_row.direction(), QtWidgets.QBoxLayout.Direction.TopToBottom)
+        self.assertEqual(window.feedback_action_row.direction(), QtWidgets.QBoxLayout.Direction.TopToBottom)
+        self.assertTrue(button.isVisibleTo(window))
+
     def test_preparation_shows_activity_before_submission(self):
         self.window.host_client = object()
         self.window.show()
@@ -2121,7 +2308,7 @@ class DesktopWorkspaceTests(unittest.TestCase):
             observed.append(self.window.feedback_heading.text())
             self.assertTrue(self.window.running_indicator.isVisibleTo(self.window))
             self.assertFalse(self.window.start_preparation_button.isEnabled())
-            self.assertGreaterEqual(self.window.running_indicator.height(), 20)
+            self.assertEqual(self.window.running_indicator.height(), 8)
         with patch.object(self.window, "_submit_preparation", side_effect=submit):
             self.window.start_preparation()
         self.assertEqual(len(observed), 1)
@@ -2183,9 +2370,11 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertEqual(self.store.load("desktop").revision, original_revision)
 
     def test_pose_renderer_readiness_is_always_visible_in_results_panel(self):
+        from docking_universal.gui.qt import QtWidgets
         self.assertTrue(self.window.poseedit_runtime_status.text())
-        self.assertIn("GUI Qt 6.", self.window.runtime_status.text())
-        self.assertIn("scientific host Python", self.window.runtime_status.text())
+        self.assertTrue(self.window.runtime_status.isHidden())
+        brand = self.window.runtime_brand.findChild(QtWidgets.QLabel, 'docking_universal_status_name')
+        self.assertEqual(brand.text(), 'Docking Universal')
         if self.window.poseedit_runtime["status"] == "available":
             self.assertIn("ready", self.window.poseedit_runtime_status.text().lower())
         else:
@@ -2353,12 +2542,64 @@ class DesktopWorkspaceTests(unittest.TestCase):
 
     def test_candidate_evidence_update_is_one_paint_transaction(self):
         panel = self.window.pocket_evidence_panel
-        with patch.object(panel, "_render_candidate", wraps=panel._render_candidate) as render:
+        page = self.window.pocket_evidence_page
+        render_candidate = panel._render_candidate
+
+        def render_while_paused(candidate):
+            self.assertFalse(page.updatesEnabled())
+            self.assertFalse(self.window.pocket_evidence_actions.updatesEnabled())
+            return render_candidate(candidate)
+
+        with patch.object(panel, "_render_candidate", side_effect=render_while_paused) as render:
             candidate = {"id": "P2", "evidence": {}}
             panel.set_candidate(candidate)
             panel.set_candidate(candidate)
             render.assert_called_once()
-        self.assertTrue(panel.updatesEnabled())
+        self.assertTrue(page.updatesEnabled())
+
+    def test_evidence_rows_are_clipped_above_the_fixed_footer_when_scrolling(self):
+        from docking_universal.gui.qt import QtCore
+        window = self.window
+        panel = window.pocket_evidence_panel
+        window.show()
+        panel.set_candidate({"id": "P1", "evidence": {"experimental_ligand_evidence": {
+            "observations": [{"entry": f"Test {i}", "ligand": "Fixture", "evidence_class": "same_protein"}
+                             for i in range(40)],
+        }}})
+        window.resize(1150, 700)
+        self.application.processEvents()
+        viewport = panel.table.viewport()
+        self.assertFalse(panel.widget().autoFillBackground())
+        self.assertFalse(viewport.autoFillBackground())
+        self.assertFalse(viewport.testAttribute(QtCore.Qt.WidgetAttribute.WA_OpaquePaintEvent))
+        for scrollbar in (panel.verticalScrollBar(), panel.table.verticalScrollBar()):
+            scrollbar.setValue(scrollbar.maximum())
+        self.application.processEvents()
+        visible_rows = viewport.visibleRegion().boundingRect()
+        self.assertFalse(visible_rows.isEmpty())
+        bottom = viewport.mapToGlobal(visible_rows.bottomLeft()).y()
+        actions = window.pocket_evidence_actions
+        self.assertLess(bottom, actions.mapToGlobal(actions.rect().topLeft()).y())
+
+    def test_evidence_splitter_expands_table_and_keeps_its_selection(self):
+        window = self.window
+        panel = window.pocket_evidence_panel
+        splitter = window.pocket_evidence_splitter
+        window.resize(1500, 900)
+        window.show()
+        panel.set_candidate({"id": "P1", "evidence": {"experimental_ligand_evidence": {
+            "observations": [{"entry": f"Test {i}", "ligand": "Fixture", "evidence_class": "same_protein"}
+                             for i in range(40)],
+        }}})
+        self.application.processEvents()
+        panel.table.selectRow(0)
+        height = panel.table.viewport().height()
+        current_graph_height = splitter.sizes()[0]
+        splitter.moveSplitter(current_graph_height - 100, 1)
+        self.application.processEvents()
+        self.assertGreater(panel.table.viewport().height(), height)
+        self.assertEqual(panel.table.currentRow(), 0)
+        self.assertEqual(self.settings.value("review/evidence_graph_height", type=int), splitter.sizes()[0])
 
     def test_evidence_headers_do_not_shift_between_populated_and_empty_candidates(self):
         panel = self.window.pocket_evidence_panel
@@ -2466,8 +2707,14 @@ class DesktopWorkspaceTests(unittest.TestCase):
         window._update_stage_review_visibility()
         self.assertTrue(window.pose_review_controls.isHidden())
         controls = window.pymol_controls.layout()
+        window.pymol_controls.resize(1400, 48)
+        window._layout_pocket_controls()
         self.assertEqual(controls.getItemPosition(controls.indexOf(window.detach_viewer_button))[0], 0)
         self.assertEqual(controls.itemAtPosition(0, 2).layout().indexOf(window.all_pockets_toggle), 0)
+        window.pymol_controls.resize(260, 72)
+        window._layout_pocket_controls()
+        self.assertIs(controls.itemAtPosition(1, 0).layout(), window.pocket_controls)
+        self.assertEqual(controls.getItemPosition(controls.indexOf(window.detach_viewer_button))[0], 0)
         window._workflow_target = 'screening_results_dock'
         window._update_stage_review_visibility()
         self.assertFalse(window.pose_review_controls.isHidden())
@@ -2491,7 +2738,7 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.application.processEvents()
         self.assertFalse(window.open_interaction_diagram_button.isHidden())
 
-    def test_initial_embedded_review_loads_the_already_selected_p1_once(self):
+    def test_initial_embedded_review_loads_all_pockets_with_p1_highlighted(self):
         from docking_universal.gui.qt import QtWidgets
         from unittest.mock import Mock
         receptor = self.root / "receptor.pdb"
@@ -2511,10 +2758,14 @@ class DesktopWorkspaceTests(unittest.TestCase):
         try:
             self.assertEqual(window.candidates.selectionModel().selectedRows()[0].row(), 0)
             viewer.open.assert_not_called()
-            window.show()
-            self.application.processEvents()
+            with patch('docking_universal.services.pocket_space.inputs', return_value={'cache': 'test'}), \
+                 patch('docking_universal.services.pocket_space.cached', return_value={'counts': {'1': 5, '2': 9}}):
+                window.show()
+                self.application.processEvents()
             viewer.open.assert_called_once_with(window.state)
             viewer.show_candidate.assert_called_once_with(window.state, "P1")
+            self.assertEqual(viewer.adapter.show_pocket_space.call_args.args[1], [1, 2])
+            self.assertFalse(window.site_box_toggle.isChecked())
             self.assertEqual(window.state.selected_pocket_ids, [])
             window.refresh()
             window.refresh()
@@ -2525,6 +2776,19 @@ class DesktopWorkspaceTests(unittest.TestCase):
             window._review_mode_changed(0)
             self.application.processEvents()
             self.assertEqual(viewer.show_candidate.call_count, 1)
+            self.assertTrue(window.all_pockets_toggle.isChecked())
+            # The same highlighted row must focus on an explicit click, even
+            # though Qt emits no selection-change signal for it.
+            with patch('docking_universal.services.pocket_space.inputs', return_value={'cache': 'test'}), \
+                 patch('docking_universal.services.pocket_space.cached', return_value={'counts': {'1': 5, '2': 9}}):
+                window.candidates.itemClicked.emit(window.candidates.item(0, 0))
+                self.assertFalse(window.all_pockets_toggle.isChecked())
+                self.assertEqual(viewer.adapter.show_pocket_space.call_args.args[1], [1])
+                window.all_pockets_toggle.setChecked(True)
+                self.assertEqual(viewer.adapter.show_pocket_space.call_args.args[1], [1, 2])
+                window._select_plotted_candidate("P1")
+                self.assertFalse(window.all_pockets_toggle.isChecked())
+                self.assertEqual(viewer.adapter.show_pocket_space.call_args.args[1], [1])
             # An explicit click on the default row also works if initialization
             # had been delayed (there is no itemSelectionChanged signal).
             viewer.connected = False
@@ -2592,7 +2856,7 @@ class DesktopWorkspaceTests(unittest.TestCase):
                 "Show selected pose in interactive structure",
             )
             self.assertTrue(window.pocket_evidence_panel.compare_button.isHidden())
-            self.assertIn("click again to hide it", window.pocket_evidence_panel.note.text())
+            self.assertIn("Click to show or hide a ligand", window.pocket_evidence_panel.note.text())
             visible_pymol_buttons = [
                 button.text()
                 for button in window.findChildren(QtWidgets.QPushButton)
@@ -2600,7 +2864,18 @@ class DesktopWorkspaceTests(unittest.TestCase):
             ]
             self.assertEqual(visible_pymol_buttons, ["Detach PyMOL"])
             self.assertNotIn("separate window", window.structural_view.text())
-            self.assertIn("Embedded PyMOL configured", window.runtime_status.text())
+            self.assertTrue(window.runtime_status.isHidden())
+            self.assertFalse(window.runtime_logo.pixmap().isNull())
+            brand_name = window.runtime_brand.findChild(QtWidgets.QLabel, "docking_universal_status_name")
+            self.assertEqual(brand_name.text(), "Docking Universal")
+            self.assertIn("Embedded PyMOL configured", window.runtime_brand.toolTip())
+            status_bar = window.statusBar()
+            status_bar.showMessage("Showing a docking region")
+            status_message = status_bar.findChild(QtWidgets.QLabel, "study_status_message")
+            self.assertTrue(window.runtime_brand.isVisibleTo(window))
+            self.assertEqual(status_message.text(), "Showing a docking region")
+            status_bar.clearMessage()
+            self.assertEqual(status_message.text(), "")
 
             window.detach_embedded_viewer()
             self.application.processEvents()
@@ -2639,6 +2914,9 @@ class DesktopWorkspaceTests(unittest.TestCase):
     def test_embedded_evidence_selection_never_lowers_the_gui(self):
         class Adapter:
             backend_kind = "embedded"
+
+            def frame_evidence_ligands(self, paths):
+                raise AssertionError('Evidence selection must preserve the existing zoom')
 
         class Viewer:
             backend_kind = "embedded"
@@ -2767,7 +3045,8 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertEqual(host.restarts, 1)
         self.assertTrue(self.window.host_controller.available)
         self.assertFalse(self.window.reconnect_services_button.isVisibleTo(self.window))
-        self.assertIn("docking-universal", self.window.runtime_status.text())
+        self.assertTrue(self.window.runtime_status.isHidden())
+        self.assertIn("docking-universal", self.window.runtime_brand.toolTip())
 
     def test_panels_are_floatable_without_redundant_window_fullscreen_action(self):
         from docking_universal.gui.qt import QtWidgets
@@ -3056,6 +3335,19 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertIsNone(self.window.results_review_panel.findChild(QtWidgets.QPushButton, 'detach_results_review_button'))
         self.assertFalse(any(action.text() == 'Detach Results Review' for action in self.window.view_toolbar.actions()))
         self.assertFalse(self.window.screening_results_dock.isFloating())
+
+    def test_legacy_p2rank_draft_migrates_to_automatic_and_saves_new_choices(self):
+        group = self.window._form_settings_group()
+        self.settings.setValue(f"{group}/setup/pocket_engine", "p2rank")
+        self.settings.remove(f"{group}/setup/pocket_engine_choice")
+        self.window._restore_form_values()
+        self.assertEqual(self.window.pocket_engine.currentData(), "auto")
+
+        self.window.pocket_engine.setCurrentIndex(self.window.pocket_engine.findData("p2rank"))
+        self.window._save_form_values()
+        self.window.pocket_engine.setCurrentIndex(self.window.pocket_engine.findData("auto"))
+        self.window._restore_form_values()
+        self.assertEqual(self.window.pocket_engine.currentData(), "p2rank")
 
     def test_draft_forms_restore_but_scientific_approvals_do_not(self):
         receptor = self.root / "draft receptor.pdb"
@@ -3573,14 +3865,13 @@ class DesktopWorkspaceTests(unittest.TestCase):
         try:
             window.input_pdb.setText(str(receptor))
             window.output_directory.setText(str(self.root / "output directory"))
-            window.detail.setCurrentText("Teaching")
             window.start_preparation()
             self.assertEqual(len(host.calls), 1)
             study_id, operation, payload, revision = host.calls[0]
             self.assertEqual((study_id, operation), ("setup", "start_receptor_preparation"))
             self.assertEqual(payload["site_mode"], "pockets")
             self.assertEqual(payload["max_pockets"], 0)
-            self.assertEqual(payload["feedback_level"], "verbose")
+            self.assertEqual(payload["feedback_level"], "guided")
             self.assertIsNone(payload["meeko_template_file"])
             self.assertEqual(revision, self.store.load("setup").revision)
             self.assertNotIn("command", payload)
@@ -3916,6 +4207,8 @@ class DesktopWorkspaceTests(unittest.TestCase):
         )
 
     def test_expanded_pose_review_lists_every_retained_pose_and_clears_cluster_image(self):
+        from docking_universal.gui.qt import QtCore
+
         compound = self.root / "screen/compounds/ligand_a"
         analysis = compound / "pose_analysis"
         analysis.mkdir(parents=True)
@@ -3949,6 +4242,10 @@ class DesktopWorkspaceTests(unittest.TestCase):
         )
         self.assertTrue(self.window.pose_results.isRowHidden(0))
         self.assertFalse(self.window.pose_results.isRowHidden(2))
+        self.window.pose_results.sortItems(0, QtCore.Qt.SortOrder.DescendingOrder)
+        self.assertEqual(self.window.pose_results.item(0, 0).text(), '3')
+        self.assertFalse(self.window.pose_results.isRowHidden(0))
+        self.assertTrue(self.window.pose_results.isRowHidden(2))
         self.window.pose_cluster_filter.setCurrentIndex(0)
         self.window.pose_results.selectRow(1)
         self.window.refresh()

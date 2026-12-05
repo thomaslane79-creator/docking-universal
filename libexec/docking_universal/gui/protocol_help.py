@@ -84,9 +84,10 @@ SETTINGS_HELP = {
         'The experimental profile fixes population 150, 42,000 maximum generations and '
         '300 ADADELTA local iterations. A higher cap may take longer.'),
     'approval': ('Approve exploratory use',
-        'Acknowledge that this recipe has no experimental pose-recovery control.',
+        'Acknowledge that the selected protocol is exploratory.',
         'A bound-ligand control tests whether the pipeline can recover a ligand’s known '
-        'experimental pose in this target. This exploratory route has not passed that test. '
+        'experimental pose in the tested region with the reviewed receptor and settings. '
+        'Additional regions, receptor states, or changed settings remain exploratory. '
         'Approving allows creation of this exploratory protocol; it does not validate the '
         'binding site, approve hits or establish affinity. Region approval is a separate '
         'earlier decision. Screening will require its own explicit authorization.'),

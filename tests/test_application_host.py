@@ -11,7 +11,7 @@ from pathlib import Path
 
 from docking_universal.application import StudyController
 from docking_universal.host import CommandDispatcher, reconcile_interrupted_jobs, serve_json_lines
-from docking_universal.models import CompletionStatus, Job, JobStatus, PocketCandidate
+from docking_universal.models import ArtifactRecord, CompletionStatus, Job, JobStatus, PocketCandidate
 from docking_universal.state import JsonStudyStore
 from docking_universal.viewer.messages import Command
 
@@ -45,6 +45,63 @@ class ApplicationHostTests(unittest.TestCase):
         response = self.dispatcher.dispatch(stale)
         self.assertEqual(response.status, "rejected")
         self.assertIn("changed from revision", response.error)
+
+    def test_restart_keeps_the_study_and_archives_the_previous_setup(self):
+        source = Path(self.temporary.name) / 'target.cif'
+        source.write_text('data_target\n')
+        state = self.store.load('host-study')
+        state.workflow_data['study_setup'] = {
+            'input_structure': str(source), 'pocket_engine': 'p2rank',
+            'pdb_pocket_evidence': 'off', 'working_directory': str(source.parent / 'previous'),
+        }
+        state.jobs.append(Job('review', 'pocket_review', JobStatus.WAITING_FOR_DECISION))
+        state.selected_pocket_ids = ['P1']
+        self.store.save(state)
+        revision = state.revision
+        request = command('session-1', 'restart', 'restart_study_setup', revision)
+        result = self.dispatcher.dispatch(request)
+        self.assertEqual(result.status, 'applied')
+        fresh = self.store.load('host-study')
+        self.assertEqual(fresh.completion_status, CompletionStatus.DRAFT)
+        self.assertEqual(fresh.name, state.name)
+        self.assertEqual(fresh.revision, revision + 1)
+        self.assertEqual(fresh.jobs, [])
+        self.assertEqual(fresh.selected_pocket_ids, [])
+        draft = fresh.workflow_data['restart_setup_draft']
+        self.assertEqual(draft['input_pdb'], str(source))
+        self.assertEqual(draft['pocket_engine_choice'], 'p2rank')
+        self.assertNotIn('working_directory', draft)
+        archived = self.store.path_for('host-study').parent / 'previous-setup-attempts' / f'revision-{revision}.json'
+        self.assertEqual(json.loads(archived.read_text())['selected_pocket_ids'], ['P1'])
+        self.assertEqual(CommandDispatcher(self.controller, 'session-1').dispatch(request).revision, fresh.revision)
+        self.assertTrue(source.is_file())
+
+    def test_restart_and_removal_respect_active_work_and_saved_protocols(self):
+        state = self.store.load('host-study')
+        state.workflow_data['study_setup'] = {'input_structure': 'target.cif'}
+        state.jobs.append(Job('prep', 'site_exploration', JobStatus.RUNNING))
+        self.store.save(state)
+        for operation in ('restart_study_setup', 'discard_unsaved_study'):
+            result = self.dispatcher.dispatch(command('session-1', operation, operation, state.revision))
+            self.assertIn('current calculation', result.error)
+        state.jobs[0].status = JobStatus.COMPLETED
+        state.artifacts.append(ArtifactRecord('bundle', 'protocol_bundle', 'saved.duprotocol'))
+        self.store.save(state)
+        for operation in ('restart_study_setup', 'discard_unsaved_study'):
+            result = self.dispatcher.dispatch(command('session-1', operation, operation, state.revision))
+            self.assertIn('saved protocol', result.error)
+
+    def test_remove_unsaved_study_keeps_its_files_and_record(self):
+        source = Path(self.temporary.name) / 'target.cif'
+        source.write_text('data_target\n')
+        state = self.store.load('host-study')
+        state.workflow_data['study_setup'] = {'input_structure': str(source)}
+        self.store.save(state)
+        result = self.dispatcher.dispatch(command('session-1', 'discard', 'discard_unsaved_study', state.revision))
+        self.assertEqual(result.status, 'applied')
+        self.assertEqual(self.store.list_studies(), [])
+        self.assertEqual(self.store.load('host-study').workflow_data['study_setup']['input_structure'], str(source))
+        self.assertEqual(source.read_text(), 'data_target\n')
 
     def test_concurrent_launch_attempts_create_one_stage(self):
         revision = self.store.load("host-study").revision

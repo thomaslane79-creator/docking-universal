@@ -8,6 +8,7 @@ import sys
 from .qt import QtCore, QtWidgets
 from .protocol_help import SETTINGS_HELP, INLINE_HELP, settings_guide_html
 from .explanations import ExplanationLabel, ExplanationWindow
+from .navigation_table import enable_table_sorting, numeric_cell
 from ..reproducibility import DOCKING_REPRODUCIBILITY_NOTICE
 
 
@@ -106,6 +107,7 @@ class StudySetupPanel(QtWidgets.QWidget):
         self.site_mode = QtWidgets.QComboBox()
         self.site_mode.addItem("Predicted pockets", "pockets")
         self.site_mode.addItem("Selected bound ligand", "ligand")
+        self.site_mode.addItem("Related PDB ligands only", "related_ligands")
         self.site_guidance_note = ExplanationLabel(
             'Starting point only. Review and approve one or more docking regions.',
             'Choosing docking regions',
@@ -116,12 +118,12 @@ class StudySetupPanel(QtWidgets.QWidget):
         self.site_guidance_note.setWordWrap(True)
         self.site_mode.setToolTip(self.site_guidance_note.details_text)
         self.pocket_engine = QtWidgets.QComboBox()
+        self.pocket_engine.addItem("Automatic capability selection", "auto")
         self.pocket_engine.addItem("P2Rank — primary", "p2rank")
         self.pocket_engine.addItem("fpocket — fallback", "fpocket")
-        self.pocket_engine.addItem("Automatic capability selection", "auto")
-        self.predict_with_ligand = QtWidgets.QCheckBox("Also run P2Rank to look for other pockets? (recommended)")
+        self.predict_with_ligand = QtWidgets.QCheckBox("Predict additional pockets")
         self.predict_with_ligand.setToolTip(
-            "Runs the selected pocket detector (P2Rank by default) on the prepared receptor without the ligand. "
+            "Runs the selected pocket detector (Automatic prefers P2Rank) on the prepared receptor without the ligand. "
             "The exact bound-ligand site remains available separately, without an invented prediction score. "
             "Recommended for reviewing alternative sites, but not required to use the known ligand site. "
             "Leave unchecked to skip prediction: related-structure ligand locations still provide selectable boxes. "
@@ -156,7 +158,29 @@ class StudySetupPanel(QtWidgets.QWidget):
         self.pdb_search_scope.addItem('All matching structures', 'related-structures')
         self.pdb_search_scope.addItem('First 50 matching structures · faster, incomplete', 'limited-structures')
         self.pdb_search_scope.setToolTip('A limited search may miss relevant ligand evidence.')
-        self.pdb_evidence_note = ExplanationLabel('', 'Public PDB evidence and privacy', self.pdb_evidence.toolTip())
+        self.pdb_backbone_rmsd = QtWidgets.QDoubleSpinBox()
+        self.pdb_backbone_rmsd.setRange(0.1, 20.0)
+        self.pdb_backbone_rmsd.setDecimals(2)
+        self.pdb_backbone_rmsd.setSingleStep(0.1)
+        self.pdb_backbone_rmsd.setSuffix(' Å')
+        self.pdb_backbone_rmsd.setValue(2.5)
+        rmsd_explanation = (
+            "The app aligns each matching PDB chain to the receptor and measures the root-mean-square "
+            "distance between paired Cα backbone atoms, in ångströms. Even chains with the same "
+            "sequence can have different 3D conformations.\n\n"
+            "A lower cutoff requires a closer structural match. A higher cutoff lets more structures "
+            "through to ligand-evidence review and may help identify the general site. "
+            "The default for new GUI studies is 2.50 Å. This setting applies to the backbone match. "
+            "Docked-pose RMSD is a separate measurement."
+        )
+        self.pdb_backbone_rmsd.setToolTip('Maximum Cα backbone RMSD for related PDB structures.')
+        self.pdb_backbone_rmsd_help = ExplanationLabel(
+            'Maximum backbone RMSD', 'Maximum backbone RMSD', rmsd_explanation,
+        )
+        self.pdb_evidence_note = ExplanationLabel(
+            '', 'Public PDB evidence and privacy',
+            self.pdb_evidence.toolTip() + '\n\n' + rmsd_explanation,
+        )
         self.pdb_evidence_note.setToolTip(self.pdb_evidence.toolTip())
         self.pdb_evidence.toggled.connect(self._update_evidence_note)
         self._update_evidence_note()
@@ -248,6 +272,7 @@ class StudySetupPanel(QtWidgets.QWidget):
         form.addRow("Additional site discovery", self.predict_with_ligand)
         form.addRow("Experimental evidence", self.pdb_evidence)
         form.addRow("Search scope", self.pdb_search_scope)
+        form.addRow(self.pdb_backbone_rmsd_help, self.pdb_backbone_rmsd)
         form.addRow(self.pdb_evidence_note)
         form.addRow("Bound ligand", ligand_row)
         form.addRow("Control docking engine", self.control_engine)
@@ -300,6 +325,7 @@ class StudySetupPanel(QtWidgets.QWidget):
 
     def _update_evidence_note(self):
         self.pdb_search_scope.setEnabled(self.pdb_evidence.isChecked() and not getattr(self, '_locked', False))
+        self.pdb_backbone_rmsd.setEnabled(self.pdb_search_scope.isEnabled())
         self.pdb_evidence_note.setText(
             "Sends the receptor protein sequence to RCSB PDB. Uncheck for local-only evidence."
             if self.pdb_evidence.isChecked() else
@@ -401,11 +427,12 @@ class StudySetupPanel(QtWidgets.QWidget):
             if control else
             "Exploratory protocol: no experimental pose-recovery control."
         )
+        related_only = not reuse and not control and self.site_mode.currentData() == 'related_ligands'
+        related_index = self.site_mode.findData('related_ligands')
+        self.site_mode.model().item(related_index).setEnabled(getattr(self, '_coordinate_review_supported', False))
+        if related_only:
+            self.pdb_evidence.setChecked(True)
         ligand_site = not reuse and (control or self.site_mode.currentData() == "ligand")
-        detector = {"p2rank": "P2Rank", "fpocket": "fpocket",
-                    "auto": "pocket prediction (P2Rank preferred)"}.get(self.pocket_engine.currentData(), "P2Rank")
-        guidance = "optional fallback" if self.pocket_engine.currentData() == "fpocket" else "recommended"
-        self.predict_with_ligand.setText(f"Also run {detector} to look for other pockets? ({guidance})")
         self._form.setRowVisible(self.protocol_bundle.parentWidget(), reuse)
         self._form.setRowVisible(self.protocol_note, reuse)
         self._form.setRowVisible(self.review_protocol_button, reuse and self._locked)
@@ -418,9 +445,9 @@ class StudySetupPanel(QtWidgets.QWidget):
         self._form.setRowVisible(self.site_mode, not control and not reuse)
         self._form.setRowVisible(self.site_guidance_note, not reuse)
         self._form.setRowVisible(self.predict_with_ligand, ligand_site)
-        prediction = not ligand_site or self.predict_with_ligand.isChecked()
+        prediction = not related_only and (not ligand_site or self.predict_with_ligand.isChecked())
         self._form.setRowVisible(self.pocket_engine, not reuse and prediction)
-        for widget in (self.pdb_evidence, self.pdb_search_scope, self.pdb_evidence_note):
+        for widget in (self.pdb_evidence, self.pdb_search_scope, self.pdb_backbone_rmsd, self.pdb_evidence_note):
             self._form.setRowVisible(widget, not reuse)
         for widget in (self.control_engine, self.control_tier):
             self._form.setRowVisible(widget, control)
@@ -430,9 +457,10 @@ class StudySetupPanel(QtWidgets.QWidget):
         self._form.setRowVisible(self.ligand_resname.parentWidget(), False)
         self.site_mode.setEnabled(not control and not self._locked)
         self.pdb_search_scope.setEnabled(not reuse and self.pdb_evidence.isChecked() and not self._locked)
+        self.pdb_backbone_rmsd.setEnabled(self.pdb_search_scope.isEnabled())
         self.pocket_engine.setEnabled(not reuse and prediction and not self._locked)
         self.predict_with_ligand.setEnabled(ligand_site and not self._locked and self._native_ligand_prediction_supported)
-        self.pdb_evidence.setEnabled(not reuse and not self._locked)
+        self.pdb_evidence.setEnabled(not reuse and not related_only and not self._locked)
         self.control_engine.setEnabled(control and not self._locked)
         self.control_tier.setEnabled(control and not self._locked)
         self.ligand_resname.setEnabled(ligand_site and not self._locked)
@@ -440,10 +468,19 @@ class StudySetupPanel(QtWidgets.QWidget):
         self.prepare_button.setText(
             "Review and import protocol" if reuse else
             "Prepare and review sites before control" if control else
-            'Find and review docking regions' if getattr(self, '_coordinate_review_supported', False)
-                and self.pocket_engine.currentData() in {'auto', 'p2rank'} else
+            'Find and review docking regions' if self.uses_coordinate_site_review() else
             "Prepare receptor and detect pockets"
         )
+
+    def uses_coordinate_site_review(self):
+        if not getattr(self, '_coordinate_review_supported', False) or self.pathway.currentData() == 'control':
+            return False
+        if self.site_mode.currentData() == 'related_ligands':
+            return True
+        if self.site_mode.currentData() == 'ligand' and not self.predict_with_ligand.isChecked():
+            return True
+        detector = self.pocket_engine.currentData()
+        return detector == 'p2rank' or (detector == 'auto' and getattr(self, '_coordinate_p2rank_available', True))
 
     def ligand_value(self):
         data = self.ligand_resname.currentData()
@@ -513,7 +550,8 @@ class ProtocolImportDialog(QtWidgets.QDialog):
         table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
         for row, values in enumerate(rows[1:]):
             for column, value in enumerate(values):
-                table.setItem(row, column, QtWidgets.QTableWidgetItem(str(value)))
+                table.setItem(row, column, numeric_cell(value) if column == 1 else QtWidgets.QTableWidgetItem(str(value)))
+        enable_table_sorting(table)
         layout.addWidget(table, 1)
         verification = ExplanationLabel(
             f"{preview['verified_files']} files verified. Import saves a study-owned copy.",
@@ -672,7 +710,7 @@ class ProtocolFinalizationPanel(QtWidgets.QWidget):
         self.energy_range = QtWidgets.QDoubleSpinBox(); self.energy_range.setRange(.1, 100); self.energy_range.setValue(8)
         self.ad4_runs = QtWidgets.QSpinBox(); self.ad4_runs.setRange(1,100); self.ad4_runs.setValue(20)
         self.ad4_heuristic_cap = QtWidgets.QSpinBox(); self.ad4_heuristic_cap.setRange(1000,100_000_000); self.ad4_heuristic_cap.setValue(12_000_000)
-        self.approval = QtWidgets.QCheckBox("Approve exploratory use (no pose-recovery control)")
+        self.approval = QtWidgets.QCheckBox("Approve exploratory use")
         self.approval.setObjectName("exploratory_protocol_approval")
         self.finalize_button = QtWidgets.QPushButton("Create reusable protocol and report"); self.finalize_button.setObjectName("start_protocol_finalization_button")
         self.open_report_button = QtWidgets.QPushButton("Open protocol report")

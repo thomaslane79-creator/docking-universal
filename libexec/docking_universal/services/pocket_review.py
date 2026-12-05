@@ -325,6 +325,9 @@ def candidate_with_input_ligand_evidence(state, candidate, *, boundary_tolerance
         if not atoms or len(identities) != 1:
             raise ValueError('Retained input ligand lacks one exact heavy-atom identity')
         identity = next(iter(identities))
+        setup = getattr(state, "workflow_data", {}).get("study_setup") or {}
+        if identity[0] == setup.get("legacy_ligand_alias"):
+            identity = (setup["ligand_resname"], *identity[1:])
         inside = sum(all(abs(value - geometry['center_' + axis]) <= geometry['size_' + axis] / 2 + boundary_tolerance
                          for axis, value in zip('xyz', xyz)) for xyz in atoms)
         clearance = min(geometry['size_' + axis] / 2 - abs(value - geometry['center_' + axis])
@@ -347,7 +350,9 @@ def candidate_with_input_ligand_evidence(state, candidate, *, boundary_tolerance
             if normalized and deposited:
                 local['observations'][0].update(
                     deposited_source=normalized.path, deposited_source_sha256=normalized.sha256,
-                    component_source=deposited.path, component_source_sha256=deposited.sha256)
+                    component_source=deposited.path, component_source_sha256=deposited.sha256,
+                    pdb_ligand_alias=setup.get('legacy_ligand_alias')
+                    if identity[0] == setup.get('ligand_resname') else None)
         for other_atoms, observation in _other_input_ligands(state, ligand):
             if all(all(abs(value - geometry['center_' + axis]) <= geometry['size_' + axis] / 2 + boundary_tolerance
                        for axis, value in zip('xyz', xyz)) for xyz in other_atoms):
@@ -366,12 +371,13 @@ def input_ligand_candidate(target: str, cavity: Path, setup: dict[str, Any]) -> 
     source = Path(setup["input_pdb"])
     identity = (setup["ligand_resname"], setup["ligand_chain_id"], str(setup["ligand_residue_number"]),
                 setup.get("ligand_insertion_code") or "")
+    pdb_identity = (setup.get("legacy_ligand_alias") or identity[0], *identity[1:])
     altloc = setup.get("ligand_altloc") or ""
     lines, coordinates = [], []
     for line in source.read_text().splitlines():
         if not line.startswith("HETATM") or (
             line[17:20].strip(), line[21:22].strip() or "_", line[22:26].strip(), line[26:27].strip()
-        ) != identity:
+        ) != pdb_identity:
             continue
         if line[16:17].strip() and line[16:17].strip() != altloc:
             if not altloc:
@@ -611,12 +617,13 @@ def build_labeled_candidate_mappings(
                 "evidence": {"kind": f"consolidated_{detector}", "detector": detector, "automation_eligible": True},
             })
 
-    for group in ligand_groups:
+    for index, group in enumerate(ligand_groups, 1):
         identity = group.get("site_identity") or {}
         matching_pocket = (group.get("pocket_recovery") or group.get("fpocket_recovery") or {}).get("best_matching_pocket")
         if matching_pocket and include_predicted:
             continue
-        label = identity.get("canonical_label", f"L{group.get('site_number', '?')}")
+        ligand_label = f"L{group.get('site_number') or index}"
+        label = (identity.get("canonical_label") or ligand_label) if include_predicted else ligand_label
         path = write_box_files(
             cavity / f"{target}_evidence_{_safe_label(label)}.conf",
             group["box"],
@@ -690,7 +697,8 @@ class PocketReviewService:
             [Path(path) for path in inputs.boxes],
             evidence,
             cavity,
-            include_predicted=not (inputs.bound_ligand_setup and not inputs.bound_ligand_setup.get("predict_pockets_with_ligand")),
+            include_predicted=bool(inputs.boxes) and not (
+                inputs.bound_ligand_setup and not inputs.bound_ligand_setup.get("predict_pockets_with_ligand")),
         )
         if inputs.bound_ligand_setup:
             bound = input_ligand_candidate(inputs.target, cavity, inputs.bound_ligand_setup)

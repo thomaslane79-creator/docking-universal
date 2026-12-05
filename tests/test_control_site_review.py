@@ -164,12 +164,45 @@ class ControlSiteReviewTests(unittest.TestCase):
             actor="test-user", rationale="Synthetic site-review regression", request_id="approve", expected_revision=state.revision)
         return self.store.load("workflow")
 
+    def test_control_reference_reads_long_component_id_from_mmcif(self):
+        from docking_universal.services.control_review import _reference_heavy_atoms
+        from tests.test_structure_input import MMCIF
+
+        source = self.root / "reference.cif"
+        source.write_text(MMCIF.replace("LIG", "AB123"))
+        self.assertEqual(_reference_heavy_atoms(source, ("AB123", "B", "401")), [(1.0, 1.0, 1.0)])
+        self.assertEqual(_reference_heavy_atoms(source, ("AB1", "B", "401")), [])
+
+    def test_control_retry_reuses_preflight_input_but_protects_outputs(self):
+        from docking_universal.protocol_finalization import sha256
+
+        source = Path(self.payload["input_structure"])
+        preparation = Path(self.payload["output_directory"]) / "preparation"
+        cache = preparation / ".docking-universal-inputs" / sha256(source)
+        cache.mkdir(parents=True)
+        (cache / source.name).write_bytes(source.read_bytes())
+        revision = self.store.load("workflow").revision
+        with patch.object(self.runner, "start_preparation", return_value={}) as start:
+            self.runner.start_control_validation(
+                "workflow", self.payload, request_id="retry", expected_revision=revision,
+            )
+            start.assert_called_once()
+            (preparation / "result.log").touch()
+            with self.assertRaisesRegex(ValueError, "already contains preparation outputs"):
+                self.runner.start_control_validation(
+                    "workflow", self.payload, request_id="retry-with-output", expected_revision=revision,
+                )
+            start.assert_called_once()
+
     def test_bound_control_looks_up_other_sites_and_pauses_before_search(self):
+        self.payload["maximum_ca_rmsd_angstrom"] = 2.5
         state, lookup = self.prepare()
         self.assertEqual(state.workflow_data["study_setup"]["pathway"], "control")
         self.assertEqual(state.workflow_data["study_setup"]["site_mode"], "ligand")
         self.assertFalse(state.workflow_data["study_setup"]["predict_pockets_with_ligand"])
         self.assertEqual(lookup.call_count, 1)
+        self.assertEqual(lookup.call_args.kwargs["maximum_ca_rmsd_angstrom"], 2.5)
+        self.assertEqual(state.workflow_data["study_setup"]["maximum_ca_rmsd_angstrom"], 2.5)
         self.assertEqual(Path(lookup.call_args.args[0]).resolve(), self.fixture.input.resolve())
         self.assertEqual({row["label"] for row in state.workflow_data["pocket_candidates"]}, {"B1", "L1"})
         self.assertFalse(state.selected_pocket_ids)

@@ -137,6 +137,14 @@ class PymolAdapter:
             "center": list(center), "animate": animate,
         })
 
+    def set_pockets_hidden(self, hidden):
+        self._client().request("set_pockets_hidden", {"hidden": bool(hidden)})
+
+    def show_removed_residue_markers(self, markers, *, labels_visible=True):
+        self._client().request("show_removed_residue_markers", {
+            "markers": markers, "labels_visible": labels_visible,
+        })
+
     def set_site_review_visibility(self, *, has_selection, show_boxes):
         self._client().request("set_site_review_visibility", {
             "has_selection": has_selection, "show_boxes": show_boxes,

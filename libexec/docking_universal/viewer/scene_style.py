@@ -1,9 +1,88 @@
 """Display-only scene defaults, shared by embedded and full PyMOL."""
 import math
+import re
 import sys
 
 
 SELECTED_BOX_RADIUS = 0.22
+
+
+def show_removed_residue_markers(cmd, markers, *, labels_visible=True, previous_float_labels=None):
+    """Replace the display-only markers at verified original coordinates."""
+    name = 'du_removed_residue_locations'
+    positions = [tuple(float(value) for value in item['position']) for item in markers]
+    if any(len(pos) != 3 or not all(math.isfinite(value) for value in pos) for pos in positions):
+        raise ValueError('Removed residue locations must contain three finite coordinates')
+    if name not in cmd.get_names('objects'):
+        previous_float_labels = None
+    cmd.delete(name)
+    if not markers:
+        if previous_float_labels is not None:
+            cmd.set('float_labels', previous_float_labels)
+        return None
+    camera = cmd.get_view()
+    auto_zoom = cmd.get_setting_int('auto_zoom')
+    if previous_float_labels is None:
+        previous_float_labels = cmd.get_setting_int('float_labels')
+    offsets = ((0, 3.2), (2.7, -3.2), (-2.7, -3.2), (2.7, 3.2), (-2.7, 3.2))
+    try:
+        cmd.set('auto_zoom', 0)
+        for index, (marker, position) in enumerate(zip(markers, positions), start=1):
+            cmd.pseudoatom(name, pos=list(position), label=marker['label'], vdw=0.85, resi=str(index),
+                           color='purple', state=1)
+        cmd.hide('everything', name)
+        cmd.show('spheres', name)
+        settings = {
+            'label_color': 'black',
+            'label_outline_color': 'white',
+            'label_font_id': 7,
+            'label_size': 14,
+            'label_bg_color': 'white',
+            'label_bg_transparency': 0.0,
+            'label_bg_outline': 1,
+            'label_padding': [0.17, 0.12, 0],
+            'label_position': [0, 0, 1],
+            'label_connector': 1,
+            'label_connector_color': 'gray25',
+            'label_connector_width': 1.3,
+        }
+        for setting, value in settings.items():
+            cmd.set(setting, value, name)
+        for index in range(1, len(markers) + 1):
+            ring, offset_index = divmod(index - 1, len(offsets))
+            x, y = offsets[offset_index]
+            cmd.set('label_placement_offset', [x, math.copysign(abs(y) + ring * 1.5, y), 2],
+                    f'{name} and resi {index}')
+        if labels_visible:
+            cmd.show('labels', name)
+        cmd.set('float_labels', 1 if labels_visible else previous_float_labels)
+        cmd.enable(name)
+    except Exception:
+        cmd.delete(name)
+        cmd.set('float_labels', previous_float_labels)
+        raise
+    finally:
+        cmd.set('auto_zoom', auto_zoom)
+        cmd.set_view(camera)
+    return previous_float_labels
+
+
+def hide_pocket_objects(cmd, hidden, previous, registered=()):
+    """Toggle only pocket objects and remember which ones were enabled."""
+    names = set(cmd.get_names('objects'))
+    if not hidden:
+        for name in previous & names:
+            cmd.enable(name)
+        return set()
+
+    enabled = set(cmd.get_names('objects', enabled_only=1))
+    pockets = {name for name in enabled if name in registered or re.fullmatch(
+        r'(?:du_pocket_(?:space_)?\d+|pocket_\d+_cavity|.+_pocket_\d+|cavity_(?:core|ext|pocket)\d+)',
+        name, re.IGNORECASE,
+    )}
+    for name in pockets:
+        cmd.disable(name)
+    return (previous & names) | pockets
 
 
 def apply_native_display_scale(widget, *, system=None):

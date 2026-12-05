@@ -24,6 +24,7 @@ def main() -> int:
     guard = None
     capabilities = {"scientific_stages_supported": os.name != "nt",
                     "reopen_site_review_supported": True,
+                    "restart_study_setup_supported": True,
                     "coordinate_site_review_supported": sys.platform == 'darwin',
                     "retry_site_exploration_supported": sys.platform == 'darwin',
                     "retry_reviewed_control_supported": sys.platform == 'darwin',
@@ -33,7 +34,14 @@ def main() -> int:
                     "failed_preparation_model_review_supported": sys.platform == 'darwin',
                     "reviewed_receptor_preparation_backends": ["meeko"]}
     if sys.platform == 'darwin':
+        from docking_universal.pocket_engines import PocketDetectorUnavailable, coordinate_p2rank_runtime
         from docking_universal.runtime_inventory import COMMAND_SPECS, _command_search_paths, _observe_command
+        try:
+            coordinate_p2rank_runtime()
+        except PocketDetectorUnavailable:
+            capabilities['coordinate_p2rank_available'] = False
+        else:
+            capabilities['coordinate_p2rank_available'] = True
         adfr = next(spec for spec in COMMAND_SPECS if spec.id == 'adfr_receptor')
         if _observe_command(adfr, _command_search_paths(sys.prefix)).status == 'available':
             capabilities['reviewed_receptor_preparation_backends'].append('adfr')

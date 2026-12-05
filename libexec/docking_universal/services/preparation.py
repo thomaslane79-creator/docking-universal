@@ -72,8 +72,8 @@ class ReceptorPreparationOptions:
             raise FileNotFoundError(
                 f"Receptor input is not an existing PDB or mmCIF file: {self.input_pdb}"
             )
-        if self.site_mode not in {"ligand", "pockets"}:
-            raise ValueError("GUI preparation requires an explicit ligand or pockets site mode")
+        if self.site_mode not in {"ligand", "pockets", "related_ligands"}:
+            raise ValueError("Choose a deposited ligand, predicted pockets, or related PDB ligand sites")
         if not isinstance(self.predict_pockets_with_ligand, bool):
             raise ValueError("Predict pockets with ligand must be a boolean")
         if self.predict_pockets_with_ligand and self.site_mode != "ligand":
@@ -157,13 +157,22 @@ def build_receptor_preparation_plan(
     working = options.working_directory.resolve()
     canonical = _canonical_name(source)
     output_root = working / f"{canonical}_receptor_prep"
-    structure_input = normalize_structure_input(source, working / ".docking-universal-inputs")
+    bound_reference = None
+    if options.site_mode == "ligand":
+        bound_reference = (options.ligand_resname, options.ligand_chain_id,
+                           options.ligand_residue_number + options.ligand_insertion_code)
+    structure_input = normalize_structure_input(
+        source, working / ".docking-universal-inputs",
+        receptor_projection=options.site_mode != "ligand" and not options.ligand_resname,
+        bound_reference=bound_reference,
+    )
     environment = dict(base_environment or os.environ)
     environment.update({
         "FEEDBACK_LEVEL": options.feedback_level,
         # Predict on the prepared, ligand-removed receptor. The host retains
         # the exact input-ligand box separately; it is not a predicted cavity.
-        "DOCKING_UNIVERSAL_SITE_MODE": "pockets" if options.predict_pockets_with_ligand else options.site_mode,
+        "DOCKING_UNIVERSAL_SITE_MODE": (
+            "ligand" if options.site_mode == "ligand" and not options.predict_pockets_with_ligand else "pockets"),
         "DOCKING_UNIVERSAL_REFERENCE_SITE_ONLY": "1" if options.site_mode == "ligand" and not options.predict_pockets_with_ligand else "0",
         "DOCKING_UNIVERSAL_CAVITY_MODE": str(options.cavity_mode),
         "DOCKING_UNIVERSAL_MAX_POCKETS": str(options.max_pockets),
@@ -186,7 +195,7 @@ def build_receptor_preparation_plan(
     if options.geostd_library is not None:
         environment["DOCKING_UNIVERSAL_GEOSTD"] = str(options.geostd_library.resolve())
     if options.ligand_resname:
-        environment["DOCKING_UNIVERSAL_LIGAND_RESNAME"] = options.ligand_resname
+        environment["DOCKING_UNIVERSAL_LIGAND_RESNAME"] = structure_input.legacy_ligand_alias or options.ligand_resname
     else:
         environment.pop("DOCKING_UNIVERSAL_LIGAND_RESNAME", None)
     identity_environment = {
@@ -196,6 +205,10 @@ def build_receptor_preparation_plan(
         "DOCKING_UNIVERSAL_LIGAND_ALTLOC": options.ligand_altloc,
     }
     environment.update(identity_environment)
+    if structure_input.legacy_ligand_alias:
+        environment["DOCKING_UNIVERSAL_DEPOSITED_LIGAND_RESNAME"] = options.ligand_resname
+    else:
+        environment.pop("DOCKING_UNIVERSAL_DEPOSITED_LIGAND_RESNAME", None)
     if structure_input.derived_for_legacy_engine:
         environment["DOCKING_UNIVERSAL_SOURCE_MMCIF"] = str(structure_input.source_path)
         environment["DOCKING_UNIVERSAL_STRUCTURE_METADATA"] = str(structure_input.metadata_path)

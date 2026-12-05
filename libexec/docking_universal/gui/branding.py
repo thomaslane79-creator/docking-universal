@@ -15,10 +15,15 @@ def application_icon_path() -> Path:
     return _BRANDING_ROOT / "docking-universal-app-icon-white.png"
 
 
+def brand_mark_path(*, dark: bool = False) -> Path:
+    filename = "docking-universal-app-icon-dark.png" if dark else "docking-universal-app-icon.png"
+    return _BRANDING_ROOT / filename
+
+
 def render_white_icon():
     """Place the approved, unchanged logo over a pure-white rounded tile."""
     from .qt import QtCore, QtGui
-    source = QtGui.QPixmap(str(_BRANDING_ROOT / 'docking-universal-app-icon.png'))
+    source = QtGui.QPixmap(str(brand_mark_path()))
     if source.isNull():
         raise ValueError('The approved Docking Universal logo is missing')
     result = QtGui.QPixmap(512, 512)
