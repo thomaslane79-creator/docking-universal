@@ -337,6 +337,8 @@ class LinkedPosePanel(QtWidgets.QWidget):
         self.control_image.clear()
         self.query_image.setText(message)
         self.heading.setText("2D interactions")
+        self.heading.setAccessibleName("2D interactions")
+        self.heading.setToolTip("")
         self.heading.setEnabled(False)
         self.status.clear()
 
@@ -359,7 +361,8 @@ class LinkedPosePanel(QtWidgets.QWidget):
             name = 'Pose ' + str(int(match.group(1)))
         self._ligand_heading = name + ' · 2D interactions'
         self.heading.setText(self._ligand_heading)
-        self.heading.setToolTip('Click the 2D ligand to center it in 3D.')
+        self.heading.setAccessibleName(self._ligand_heading)
+        self.heading.setToolTip(self._ligand_heading + '\nClick the 2D ligand to center it in 3D.')
         self.heading.setEnabled(True)
         self.compare.setEnabled(reference is not None)
         self.compare.setToolTip("No experimental control with the same retained receptor is available."

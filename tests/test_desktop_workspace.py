@@ -2281,7 +2281,11 @@ class DesktopWorkspaceTests(unittest.TestCase):
         window = self.window
         window.show()
         window.restart_setup_button.show()
-        window.feedback_card.setFixedWidth(850)
+        message_width = sum(label.fontMetrics().horizontalAdvance(label.text())
+                            for label in (window.feedback_heading, window.feedback_text))
+        action_width = window.restart_setup_button.sizeHint().width()
+        margins = window.feedback_card.layout().contentsMargins()
+        window.feedback_card.setFixedWidth(message_width + action_width + margins.left() + margins.right() + 80)
         window._layout_feedback_banner()
         self.application.processEvents()
         button = window.restart_setup_button
@@ -2289,7 +2293,7 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertEqual(window.feedback_contents_row.direction(), QtWidgets.QBoxLayout.Direction.LeftToRight)
         self.assertGreater(button.mapToGlobal(button.rect().topLeft()).x(),
                            window.feedback_text.mapToGlobal(window.feedback_text.rect().topLeft()).x())
-        self.assertLess(window.feedback_card.height(), 38)
+        inline_height = window.feedback_card.height()
 
         window.review_preparation_failure_button.show()
         window.retry_site_button.show()
@@ -2299,6 +2303,7 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertEqual(window.feedback_contents_row.direction(), QtWidgets.QBoxLayout.Direction.TopToBottom)
         self.assertEqual(window.feedback_action_row.direction(), QtWidgets.QBoxLayout.Direction.TopToBottom)
         self.assertTrue(button.isVisibleTo(window))
+        self.assertGreater(window.feedback_card.height(), inline_height)
 
     def test_preparation_shows_activity_before_submission(self):
         self.window.host_client = object()

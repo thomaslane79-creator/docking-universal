@@ -301,7 +301,8 @@ class LinkedIdentityTests(unittest.TestCase):
             app.processEvents()
             before = panel.query_image.pixmap().size()
             self.assertIn('PYR', panel.heading.text())
-            self.assertIn('2D interactions', panel.heading.text())
+            self.assertEqual(panel.heading.accessibleName(), 'PYR · 2D interactions')
+            self.assertIn(panel.heading.accessibleName(), panel.heading.toolTip())
             # Exercise the drawn diagram's actual mouse route.
             from docking_universal.gui.qt import QtCore
             from PyQt6.QtTest import QTest
