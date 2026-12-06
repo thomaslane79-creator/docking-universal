@@ -2625,3 +2625,23 @@ rigid-receptor milestone:
 - Acceptance evidence: a generated CSO/CSO_N/CSO_C set loads into Meeko 0.7.1,
   and the internal CSO residues in deposited 1HVR are retained in a real
   receptor PDBQT.
+
+### Compare alternate conformations in a selected docking region
+
+- Status: user approved implementation on a separate feature branch. The model
+  and box preview is implemented. Viewer, confirmation, preparation and run
+  integration remain open.
+- Evidence: the 7DP4 preparation audit rejected duplicate atom identities
+  with deposited A/B alternatives, including TRP A:102 at equal occupancy.
+  The review table shows occupancies but cannot show the original alternatives
+  together or launch an independent comparison.
+- Show the selected residue and both deposited conformations in 3D before
+  approval. Warn that two receptor models will be created and display the
+  per-box run count when boxes are known. Store which conformation was kept
+  for each prepared receptor.
+- Reuse the reviewed model pipeline and receptor-state screening matrix.
+  Compare both states only where any original heavy atom of the selected
+  residue lies inside or on the boundary of the box. Other boxes use the
+  primary conformation. Verify a real review, preparation, screen, report,
+  and reopen before treating this as a supported workflow. Preserve the
+  active cohort run on its frozen release.
