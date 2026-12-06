@@ -65,6 +65,28 @@ class AdfrOutputValidationTests(unittest.TestCase):
         self.assertIn('ADFR reported missing Gasteiger parameters', result['reasons'])
         self.assertEqual(result['missing_heavy_atoms'], [])
 
+    def test_charge_only_exception_is_bound_to_the_receptor_and_standard_vina(self):
+        from docking_universal.services.receptor_charge_policy import (
+            accept_charge_only_export, require_compatible_engine,
+        )
+        from hashlib import sha256
+
+        self.log.write_text('Sorry, there are no Gasteiger parameters available for atom target:B:COH603:CO\n')
+        original = self.output.read_bytes()
+        report = self.check()
+        self.assertTrue(accept_charge_only_export(report, self.output))
+        marked = self.output.read_bytes()
+        self.assertEqual(marked.split(b'\n', 1)[1], original)
+        self.assertEqual(report['output_sha256'], sha256(marked).hexdigest())
+        self.assertIn('ignores these charge values', require_compatible_engine(self.output, 'vina'))
+        with self.assertRaisesRegex(ValueError, 'AD4 scoring is blocked.*electrostatics'):
+            require_compatible_engine(self.output, 'adgpu')
+
+        self.output.write_text(''.join(self.output_rows[:-1]))
+        report = self.check()
+        self.assertFalse(accept_charge_only_export(report, self.output))
+        self.assertNotIn('scoring_compatibility', report)
+
     def test_retained_nonstandard_component_cannot_disappear(self):
         self.output.write_text(''.join(self.output_rows[:-1]))
         result = self.check()

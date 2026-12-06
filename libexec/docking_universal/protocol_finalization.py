@@ -57,6 +57,12 @@ def build_protocol_record(inputs: ProtocolRecordInputs) -> dict[str, Any]:
     """Build the stable-v1 protocol mapping shared by CLI and GUI clients."""
     if not inputs.regions:
         raise ValueError("A protocol record requires at least one approved docking region")
+    from .services.receptor_charge_policy import require_compatible_engine
+    charge_warning = require_compatible_engine(inputs.receptor_pdbqt, inputs.engine)
+    for variant in ((inputs.receptor_state_sensitivity or {}).get('variants') or {}).values():
+        if variant.get('receptor_pdbqt'):
+            variant_warning = require_compatible_engine(variant['receptor_pdbqt'], inputs.engine)
+            charge_warning = charge_warning or variant_warning
     first = inputs.regions[0]
     from .pocket_metadata import annotate_regions
     detector = (inputs.pocket_detection or {}).get('engine')
@@ -105,6 +111,9 @@ def build_protocol_record(inputs: ProtocolRecordInputs) -> dict[str, Any]:
             ],
         },
     }
+    if charge_warning:
+        record['receptor_preparation']['charge_warning'] = charge_warning
+        record['receptor_preparation_summary'] += ' ' + charge_warning
     if inputs.pocket_detection:
         record["pocket_detection"] = dict(inputs.pocket_detection)
     if inputs.receptor_state_sensitivity:

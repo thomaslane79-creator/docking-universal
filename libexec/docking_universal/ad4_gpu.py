@@ -250,6 +250,11 @@ def run_prepared_batch(options, invocation, environment, stdout, stderr):
     from datetime import datetime, timezone
     import time
     from docking_universal_dock import DockBatchResult, DockRuntimeError
+    from .services.receptor_charge_policy import require_compatible_engine
+    try:
+        require_compatible_engine(options.receptor, 'adgpu')
+    except ValueError as error:
+        raise DockRuntimeError(str(error)) from error
     settings=Ad4Settings(**(options.ad4_settings or {}));settings.validate()
     configured=runtime_descriptor(environment,allow_validation=True)
     if tuple(invocation.command)!=(configured['executable'],):raise DockRuntimeError('AD4 runtime/executable identity mismatch')

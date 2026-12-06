@@ -435,18 +435,28 @@ validate_adfr_preparation_output() {
   local source_pdb="$1" backend_log="$2"
   if "$PYTHON_COMMAND" - "$LIBEXEC_DIR" "$source_pdb" "$RECEPTOR_PDBQT" \
     "$backend_log" "$ADFR_OUTPUT_AUDIT" > "$ADFR_VALIDATION_LOG" 2>&1 <<'PY'
+import json
+from pathlib import Path
 import sys
 sys.path.insert(0, sys.argv[1])
 from docking_universal.services.preparation_atom_inventory import audit_adfr_receptor_output
+from docking_universal.services.receptor_charge_policy import accept_charge_only_export
 
 report = audit_adfr_receptor_output(*sys.argv[2:])
 print("ADFRsuite receptor-output validation: " + report["status"])
 for reason in report["reasons"]:
     print(reason)
+if report["status"] != "accepted" and accept_charge_only_export(report, sys.argv[3]):
+    Path(sys.argv[5]).write_text(json.dumps(report, indent=2, allow_nan=False) + "\n")
+    print(report["scoring_compatibility"]["warning"])
+    raise SystemExit(0)
 raise SystemExit(0 if report["status"] == "accepted" else 1)
 PY
   then
     ADFR_VALIDATION_DETAIL=""
+    if grep -q '^REMARK DOCKING_UNIVERSAL VINA_ONLY MISSING_GASTEIGER_PARAMETERS$' "$RECEPTOR_PDBQT"; then
+      log "Some receptor charges are unavailable. Only standard AutoDock Vina scoring can use this receptor."
+    fi
     return 0
   fi
   ADFR_VALIDATION_DETAIL=$(sed -n '2,4p' "$ADFR_VALIDATION_LOG" | tr '\n' ' ')

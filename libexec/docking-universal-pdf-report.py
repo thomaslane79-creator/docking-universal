@@ -1248,6 +1248,15 @@ def receptor_preparation_record(study, control=None, protocol=None):
     else:
         path = "prepared receptor supplied; receptor preparation occurred outside this recorded run"
         used = None
+    charge_warning = recorded_preparation.get('charge_warning')
+    if not charge_warning and receptor_dir:
+        charge_audit = read_json(receptor_dir / 'adfr_output_audit.json')
+        compatibility = charge_audit.get('scoring_compatibility') or {}
+        if compatibility.get('status') == 'accepted_for_standard_vina':
+            from docking_universal.services.receptor_charge_policy import WARNING
+            charge_warning = WARNING
+    if charge_warning:
+        path += '. ' + charge_warning
     removed_rows = read_tsv_rows(removal_manifest) if removal_manifest else recorded_rows
     modification_warning = recorded_preparation.get("receptor_modification_warning") or build_receptor_modification_warning(
         removed_rows, bool(removal_log or recorded_removal)

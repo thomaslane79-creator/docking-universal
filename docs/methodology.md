@@ -156,3 +156,17 @@ If a caller explicitly requests an engine that conflicts with the selected proto
 - Reduce2 provides geometry-aware hydrogen placement, not experimental proof of a residue state. When the compatibility PDB2PQR/PROPKA fallback is used, its command, pH, warnings, and heavy-atom preservation audit are retained. Ambiguous or unsupported chemistry remains a user-review issue. The workflow does not establish that a docking score implies biological activity.
 
 Treat generated boxes as hypotheses and inspect them in structural context before committing compute or drawing biological conclusions.
+
+### Receptors with a charge assignment warning
+
+An ADFRsuite receptor export with missing Gasteiger parameters can be used
+with standard AutoDock Vina scoring if the exact atom inventory, coordinates,
+elements, and output type audit has no other rejection. The exporter output
+retains its numeric fields as written. A PDBQT remark records the restriction,
+and the preparation audit preserves the original warning and hashes.
+
+Standard Vina scoring ignores these PDBQT partial charges. AD4 scoring uses
+partial charges for electrostatics and desolvation, so AutoDock-GPU is
+blocked at protocol finalization and docking preflight. Prepare a receptor
+with complete charges for AD4. This exception limits engine compatibility.
+It does not validate metal coordination or the accuracy of docking scores.

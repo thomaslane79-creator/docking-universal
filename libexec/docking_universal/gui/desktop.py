@@ -993,6 +993,7 @@ if QtWidgets is not None:
             self._add_report_menu(self.open_final_report_button, self.open_final_report)
             panel.openBundleRequested.connect(self.open_bundle_location)
             panel.approvalChanged.connect(self.refresh)
+            panel.engine.currentIndexChanged.connect(lambda _: self.refresh())
             self.protocol_finalization_dock = self._dock("Finalize Reusable Protocol", panel, QtCore.Qt.LeftDockWidgetArea, "protocol_finalization_dock")
 
         def _build_screening_dock(self) -> None:
@@ -3105,6 +3106,20 @@ if QtWidgets is not None:
                     control_result_summary(state.workflow_data) or
                     "Review the locked settings and explicitly authorize exploratory reuse to finalize."
                 )
+            if approved_regions and not active:
+                from ..services.receptor_charge_policy import require_compatible_engine
+                prepared = next((Path(a.path) for a in reversed(state.artifacts)
+                    if a.kind == 'prepared_receptor' and Path(a.path).is_file()), None)
+                if prepared is not None:
+                    try:
+                        charge_warning = require_compatible_engine(prepared, self.protocol_engine.currentData())
+                    except ValueError as error:
+                        self.finalization_status.setText(str(error))
+                        self.finalize_button.setEnabled(False)
+                    else:
+                        if charge_warning:
+                            before = self.finalization_status.text()
+                            self.finalization_status.setText(before + '\n' + charge_warning)
             if bundle_artifact and not self.screen_output.text().strip():
                 self.screen_output.setText(str(Path(bundle_artifact.path).parent / f"{state.study_id}_screen"))
             self.preview_screening_button.setEnabled(bool(

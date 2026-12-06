@@ -370,12 +370,12 @@ assert_adfr_status "$tmp/adfr_primary/adfr_primary_receptor_prep/receptor/ccd_mo
 grep -q -- '-A none -U waters' "$tmp/adfr_primary/adfr.calls" || fail "primary ADFR repair flags changed"
 grep -q -- '-A checkhydrogens' "$tmp/adfr/adfr.calls" || fail "fallback ADFR repair flags changed"
 
-for scenario in unavailable nonexecutable disabled startup failed no_artifact atom_loss charge_warning; do
+for scenario in unavailable nonexecutable disabled startup failed no_artifact atom_loss; do
   case "$scenario" in
     nonexecutable) expected_status=unavailable ;;
     startup) expected_status=startup_failed ;;
     no_artifact) expected_status=failed ;;
-    atom_loss|charge_warning) expected_status=validation_failed ;;
+    atom_loss) expected_status=validation_failed ;;
     *) expected_status="$scenario" ;;
   esac
   audit=$(run_route "adfr_$scenario" "" failure)
@@ -390,14 +390,19 @@ for scenario in unavailable nonexecutable disabled startup failed no_artifact at
     startup)
       [ "$(wc -l < "$tmp/adfr_$scenario/adfr.calls" | tr -d ' ')" = 1 ] || fail "startup failure passed coordinates to ADFR"
       grep -q '^-h$' "$tmp/adfr_$scenario/adfr.calls" || fail "startup probe flags changed" ;;
-    failed|no_artifact|atom_loss|charge_warning)
+    failed|no_artifact|atom_loss)
       grep -q -- '^-r ' "$tmp/adfr_$scenario/adfr.calls" || fail "$scenario never attempted the eligible backend" ;;
   esac
-  if [ "$scenario" = charge_warning ]; then
-    grep -q 'ADFR reported missing Gasteiger parameters' "$audit" || fail "charge rejection omitted its actual reason"
-  fi
 done
-for scenario in atom_loss charge_warning; do
+for route in adfr_charge_warning adfr_primary_charge_warning; do
+  run_route "$route"
+  output=$(find "$tmp/$route" -path '*/receptor/*.pdbqt' -type f -print | head -1)
+  grep -q '^REMARK DOCKING_UNIVERSAL VINA_ONLY MISSING_GASTEIGER_PARAMETERS$' "$output" ||
+    fail "$route did not restrict the accepted receptor to Vina"
+  grep -q '"status": "accepted_for_standard_vina"' "${output%/*}/adfr_output_audit.json" ||
+    fail "$route did not retain the scoring restriction in the audit"
+done
+for scenario in atom_loss; do
   audit=$(run_route "adfr_primary_$scenario" "" failure)
   assert_adfr_status "$audit" validation_failed
   grep -q 'Rejected ADFRsuite receptor output' "$audit" || fail "primary validation failure was misclassified"

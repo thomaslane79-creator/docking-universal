@@ -576,6 +576,13 @@ def run_docking(
 ) -> DockBatchResult:
     """Run every prepared ligand, retaining successful jobs after failures."""
 
+    from docking_universal.services.receptor_charge_policy import require_compatible_engine
+    try:
+        charge_warning = require_compatible_engine(options.receptor, options.engine)
+    except ValueError as error:
+        raise DockRuntimeError(str(error)) from error
+    if charge_warning:
+        print('WARNING: ' + charge_warning, file=stderr)
     if options.engine == 'qvinaw':
         from docking_universal.windows_qvinaw import engine_environment
         environment = engine_environment(environment, invocation.command)
