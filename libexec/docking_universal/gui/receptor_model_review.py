@@ -271,6 +271,8 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
             self.alternates.setItem(index, 2, sort_item)
             self.alternates.setCellWidget(index, 2, choice)
             self._alternatives.append((row, choice))
+            self.alternates.item(index, 0).setData(QtCore.Qt.ItemDataRole.UserRole, row)
+            self.alternates.item(index, 0).setToolTip('Double-click to compare deposited atoms in 3D.')
         enable_table_sorting(self.alternates)
         if not rows:
             self.alternates.hide()
@@ -278,6 +280,21 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
         else:
             layout.addWidget(QtWidgets.QLabel('Deposited alternate conformations'))
             layout.addWidget(self.alternates)
+            self.alternates.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+            self.alternates.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.SingleSelection)
+            show_conformers = QtWidgets.QPushButton('Compare selected residue in 3D…')
+            show_conformers.setEnabled(False)
+
+            def update_conformer_button():
+                item = self.alternates.item(self.alternates.currentRow(), 0)
+                row = item.data(QtCore.Qt.ItemDataRole.UserRole) if item else {}
+                show_conformers.setEnabled(bool(row and row.get('conformation_atoms')))
+
+            self.alternates.itemSelectionChanged.connect(update_conformer_button)
+            self.alternates.cellDoubleClicked.connect(lambda row, column:
+                self.show_alternate_conformations() if column == 0 else None)
+            show_conformers.clicked.connect(self.show_alternate_conformations)
+            layout.addWidget(show_conformers, alignment=QtCore.Qt.AlignmentFlag.AlignLeft)
             explanation = ReviewExplanationLabel('Occupancy is a deposited fraction, not a quality score.',
                 'Alternate conformations and occupancy',
                 'Occupancy is the deposited fraction for that conformation. A higher occupancy is not a docking score or proof of correctness. A and B are labels, not quality grades.')
@@ -577,6 +594,49 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
                                                        'Candidate receipt (*.json)')
         if path:
             self.sidechain_candidate.setText(path)
+
+    def show_alternate_conformations(self):
+        """Inspect deposited positions without changing the current model choice."""
+        item = self.alternates.item(self.alternates.currentRow(), 0)
+        row = item.data(QtCore.Qt.ItemDataRole.UserRole) if item else None
+        if not row or not row.get('conformation_atoms'):
+            return
+        from .alternate_conformation_view import AlternateConformationView
+
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle(row['label'] + ' · Deposited conformations')
+        choice = self.alternates.cellWidget(item.row(), 2)
+        dialog.resize(510, 390)
+        layout = QtWidgets.QVBoxLayout(dialog)
+        layout.addWidget(QtWidgets.QLabel('Drag to rotate. Hover over an atom to see its name and occupancy.'))
+        canvas = AlternateConformationView(row['conformation_atoms'], dialog)
+        layout.addWidget(canvas, 1)
+        legend = QtWidgets.QHBoxLayout()
+        for alt, color in canvas.colors.items():
+            text = 'Shared atoms'
+            if alt:
+                record = next(a for a in row['alternate_locations'] if a['altloc'] == alt)
+                text = f"{alt}: {record['occupancy_min']:.2f}–{record['occupancy_max']:.2f}"
+            swatch = QtWidgets.QLabel('●')
+            swatch.setStyleSheet(f'color: {color}')
+            legend.addWidget(swatch)
+            legend.addWidget(QtWidgets.QLabel(text))
+        legend.addStretch()
+        layout.addLayout(legend)
+        close = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Close)
+        close.rejected.connect(dialog.reject)
+        if choice is not None:
+            def select_location(alt):
+                choice.setCurrentIndex(choice.findData(alt))
+                dialog.accept()
+
+            for alternative in row['alternate_locations']:
+                alt = alternative['altloc']
+                button = close.addButton('Use ' + alt, QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
+                button.setAutoDefault(False)
+                button.clicked.connect(lambda checked=False, value=alt: select_location(value))
+        layout.addWidget(close)
+        dialog.exec()
 
     def invalidate_preview(self, *_):
         self._reviewed = None

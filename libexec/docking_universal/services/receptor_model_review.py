@@ -68,6 +68,13 @@ def inspect_source_data(data):
         names = {line[12:16].strip() for line in rows}
         inventory.append({**residue_record(key), 'label': label(key), 'atom_count': len(rows),
                           'alternate_locations': alternatives,
+                          'conformation_atoms': [
+                              {'name': line[12:16].strip(), 'altloc': line[16:17].strip(),
+                               'xyz': [float(line[i:i + 8]) for i in (30, 38, 46)],
+                               'occupancy': float(line[54:60].strip() or 0)}
+                              for line in rows
+                              if line[76:78].strip().upper() not in {'H', 'D'}
+                          ] if alternatives else [],
                           'missing_backbone_atom_names': sorted({'N', 'CA', 'C', 'O'} - names)
                           if key[0] in STANDARD_AMINO_ACIDS else []})
     return data, lines, atoms, inventory

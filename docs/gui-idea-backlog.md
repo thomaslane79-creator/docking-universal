@@ -2629,8 +2629,9 @@ rigid-receptor milestone:
 ### Compare alternate conformations in a selected docking region
 
 - Status: user approved implementation on a separate feature branch. The model
-  and box preview is implemented. Viewer, confirmation, preparation and run
-  integration remain open.
+  and box preview is implemented. The review dialog now opens a rotatable
+  deposited-atom overlay and lets the user carry a choice back to the review.
+  Two-model confirmation, preparation and run integration remain open.
 - Evidence: the 7DP4 preparation audit rejected duplicate atom identities
   with deposited A/B alternatives, including TRP A:102 at equal occupancy.
   The review table shows occupancies but cannot show the original alternatives
