@@ -67,6 +67,8 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
         self.setWindowTitle('Review receptor changes')
         self.resize(850, 730)
         self._preview_callback = preview_callback
+        self._alternate_source = initial_preview.get('source_path')
+        self._alternate_source_hash = initial_preview.get('source_sha256')
         self._reviewed = None
         self._alternatives = []
         self._box_review_pending = bool(initial_preview.get('box_review_pending'))
@@ -288,7 +290,7 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
             def update_conformer_button():
                 item = self.alternates.item(self.alternates.currentRow(), 0)
                 row = item.data(QtCore.Qt.ItemDataRole.UserRole) if item else {}
-                show_conformers.setEnabled(bool(row and row.get('conformation_atoms')))
+                show_conformers.setEnabled(bool(row and self._alternate_source))
 
             self.alternates.itemSelectionChanged.connect(update_conformer_button)
             self.alternates.cellDoubleClicked.connect(lambda row, column:
@@ -599,44 +601,82 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
         """Inspect deposited positions without changing the current model choice."""
         item = self.alternates.item(self.alternates.currentRow(), 0)
         row = item.data(QtCore.Qt.ItemDataRole.UserRole) if item else None
-        if not row or not row.get('conformation_atoms'):
+        if not row or not self._alternate_source:
             return
-        from .alternate_conformation_view import AlternateConformationView
+        from hashlib import sha256
+        from pathlib import Path
 
+        window = self.parentWidget()
+        adapter = getattr(getattr(window, 'viewer_coordinator', None), 'adapter', None)
+        viewer = getattr(window, 'viewer_widget', None)
+        split = getattr(window, 'pose_split', None)
+        if (viewer is None or split is None or split.indexOf(viewer) < 0
+                or not callable(getattr(adapter, 'begin_alternate_conformation_preview', None))):
+            QtWidgets.QMessageBox.information(self, 'PyMOL preview unavailable',
+                'Return the embedded PyMOL viewer to the workspace to compare conformations.')
+            return
+        source = Path(self._alternate_source)
+        colors = {'': '#687984'}
+        palette = ('#187eb8', '#bd5724', '#8461ba', '#368366')
+        for index, entry in enumerate(row['alternate_locations']):
+            colors[entry['altloc']] = palette[index % len(palette)]
         dialog = QtWidgets.QDialog(self)
         dialog.setWindowTitle(row['label'] + ' · Deposited conformations')
-        choice = self.alternates.cellWidget(item.row(), 2)
-        dialog.resize(510, 390)
+        dialog.resize(770, 590)
         layout = QtWidgets.QVBoxLayout(dialog)
-        layout.addWidget(QtWidgets.QLabel('Drag to rotate. Hover over an atom to see its name and occupancy.'))
-        canvas = AlternateConformationView(row['conformation_atoms'], dialog)
-        layout.addWidget(canvas, 1)
         legend = QtWidgets.QHBoxLayout()
-        for alt, color in canvas.colors.items():
-            text = 'Shared atoms'
-            if alt:
-                record = next(a for a in row['alternate_locations'] if a['altloc'] == alt)
-                text = f"{alt}: {record['occupancy_min']:.2f}–{record['occupancy_max']:.2f}"
-            swatch = QtWidgets.QLabel('●')
-            swatch.setStyleSheet(f'color: {color}')
-            legend.addWidget(swatch)
-            legend.addWidget(QtWidgets.QLabel(text))
-        legend.addStretch()
         layout.addLayout(legend)
-        close = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Close)
-        close.rejected.connect(dialog.reject)
-        if choice is not None:
-            def select_location(alt):
-                choice.setCurrentIndex(choice.findData(alt))
-                dialog.accept()
+        controls = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Close)
+        controls.rejected.connect(dialog.reject)
+        choice = self.alternates.cellWidget(item.row(), 2)
 
-            for alternative in row['alternate_locations']:
-                alt = alternative['altloc']
-                button = close.addButton('Use ' + alt, QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
+        def select_location(alt):
+            choice.setCurrentIndex(choice.findData(alt))
+            dialog.accept()
+
+        for alt in colors:
+            if alt:
+                button = controls.addButton('Use ' + alt, QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
                 button.setAutoDefault(False)
                 button.clicked.connect(lambda checked=False, value=alt: select_location(value))
-        layout.addWidget(close)
-        dialog.exec()
+        sizes = split.sizes()
+        index = split.indexOf(viewer)
+        borrowed = opened = False
+        try:
+            if sha256(source.read_bytes()).hexdigest() != self._alternate_source_hash:
+                raise ValueError('The reviewed receptor coordinates changed. Reopen receptor review.')
+            result = adapter.begin_alternate_conformation_preview(source, row, colors)
+            opened = True
+            for alt in result['shown_locations']:
+                text = 'Shared atoms'
+                if alt:
+                    entry = next(a for a in row['alternate_locations'] if a['altloc'] == alt)
+                    text = f"{alt}: {entry['occupancy_min']:.2f}–{entry['occupancy_max']:.2f}"
+                swatch = QtWidgets.QLabel('●')
+                swatch.setStyleSheet(f'color: {colors[alt]}')
+                legend.addWidget(swatch)
+                legend.addWidget(QtWidgets.QLabel(text))
+            legend.addStretch()
+            whole = QtWidgets.QPushButton('Fit whole receptor')
+            whole.clicked.connect(lambda: adapter.cmd.zoom(result['object_name'], buffer=4, animate=0))
+            legend.addWidget(whole)
+            layout.addWidget(viewer, 1)
+            borrowed = True
+            layout.addWidget(controls)
+            viewer.show()
+            dialog.exec()
+        except Exception as error:
+            QtWidgets.QMessageBox.warning(self, 'Conformation preview could not open', str(error))
+        finally:
+            try:
+                if opened:
+                    adapter.end_input_preview()
+            finally:
+                if borrowed:
+                    layout.removeWidget(viewer)
+                    split.insertWidget(index, viewer)
+                    split.setSizes(sizes)
+                    viewer.show()
 
     def invalidate_preview(self, *_):
         self._reviewed = None

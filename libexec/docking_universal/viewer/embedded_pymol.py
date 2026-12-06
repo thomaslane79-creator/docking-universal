@@ -344,6 +344,44 @@ class EmbeddedPymolAdapter:
         result = self._begin_local_preview(lambda name: self.cmd.load(str(source), name, zoom=0))
         return {**result, 'path': str(source)}
 
+    def begin_alternate_conformation_preview(self, source, residue, colors):
+        """Show the exact deposited alternatives as sticks on the intact receptor."""
+        name = self.begin_input_preview(source)['object_name']
+        selection = name + '_residue'
+        try:
+            chain = residue['chain']
+            number = residue['number'] + residue['insertion_code']
+            atoms = [atom for atom in self.cmd.get_model(name).atom
+                     if (atom.chain, atom.resi, atom.resn) == (chain, number, residue['resname'])]
+            groups = {alt: [a.index for a in atoms if a.alt == alt and a.symbol not in {'H', 'D'}]
+                      for alt in colors}
+            if any(not groups[alt] for alt in colors if alt):
+                raise ValueError('The deposited alternate coordinates could not be located in PyMOL.')
+            self.cmd.select_list(selection, name, [idx for group in groups.values() for idx in group], mode='index')
+            self.cmd.hide('everything', name)
+            self.cmd.show('cartoon', f'{name} and polymer')
+            self.cmd.set('cartoon_color', 'gray70', name)
+            groups_to_show = []
+            for index, (alt, indices) in enumerate(groups.items()):
+                if not indices:
+                    continue
+                group = f'{name}_alt_{index}'
+                color = f'du_alternate_review_{index}'
+                self.cmd.select_list(group, name, indices, mode='index')
+                groups_to_show.append(group)
+                self.cmd.set_color(color, [int(colors[alt][i:i+2], 16) / 255 for i in (1, 3, 5)])
+                self.cmd.color(color, group)
+                self.cmd.show('sticks', group)
+            for group in groups_to_show:
+                self.cmd.delete(group)
+            self.cmd.zoom(selection, buffer=7, animate=0)
+            self.cmd.delete(selection)
+            self.widget.update()
+            return {'object_name': name, 'shown_locations': [alt for alt, ids in groups.items() if ids]}
+        except Exception:
+            self.end_input_preview()
+            raise
+
     def begin_compound_preview(self, mol_block: str) -> dict[str, Any]:
         """Display supplied compound coordinates; never generate a conformer."""
         return self._begin_local_preview(lambda name: self.cmd.read_molstr(mol_block, name, zoom=0), ligand_only=True)
