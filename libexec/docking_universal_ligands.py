@@ -219,10 +219,24 @@ def prepare_ligands(
             prepared = temp_root / f"{compound_id}_opt.pdbqt"
             output_pdbqt = output_dir / f"{compound_id}.pdbqt"
             name = _compound_name(record, options.name_field, compound_id).replace("\n", "")
+            from docking_universal.ligand_parent import docking_parent, pdbqt_heavy_atom_count, salt_summary
+            from docking_universal.sdf_io import sdf_writer
+            molecule = next((m for m in read_sdf(record, removeHs=False) if m), None)
+            if molecule is None:
+                raise LigandRuntimeError(f'Cannot read the chemistry for {name}. Docking was not started.')
+            try:
+                molecule, salt_audit = docking_parent(molecule)
+            except ValueError as error:
+                raise LigandRuntimeError(f'{name}: {error}') from error
+            if message := salt_summary(salt_audit):
+                print(f'{name}: {message}', file=stdout)
+                writer = sdf_writer(record)
+                try:
+                    writer.write(molecule)
+                finally:
+                    writer.close()
             if options.target_engines == 'adgpu':
-                from rdkit import Chem
-                molecule=next((m for m in read_sdf(record) if m),None)
-                if molecule is None or any(len(ring)>=8 for ring in molecule.GetRingInfo().AtomRings()):
+                if any(len(ring)>=8 for ring in molecule.GetRingInfo().AtomRings()):
                     raise LigandUsageError('Experimental AD4 does not support macrocycles or unreadable chemistry; no rigid-ring conversion was performed')
             smiles_run = subprocess.run(
                 [str(options.obabel), str(record), "-osmi"], text=True,
@@ -288,11 +302,21 @@ def prepare_ligands(
                 print(f"warning  no PDBQT was produced for {compound_id}", file=stderr)
                 failed += 1
                 continue
+            prepared_text = prepared.read_text(encoding="utf-8", errors="replace")
+            expected = salt_audit['parent_heavy_atoms']
+            try:
+                observed = pdbqt_heavy_atom_count(prepared_text)
+            except ValueError as error:
+                raise LigandRuntimeError(f'{name}: {error} Docking was not started.') from error
+            if expected != observed:
+                raise LigandRuntimeError(
+                    f'{name}: the docking parent has {expected} heavy atoms but the PDBQT contains '
+                    f'{observed}. Check the ligand preparation log. Docking was not started.')
             with output_pdbqt.open("w", encoding="utf-8") as stream:
                 if smiles:
                     stream.write(f"REMARK SMILES {smiles}\n")
                 stream.write(f"REMARK NAME {name}\n")
-                stream.write(prepared.read_text(encoding="utf-8", errors="replace"))
+                stream.write(prepared_text)
             shutil.copyfile(record, work_dir / f"{compound_id}.sdf")
             shutil.copyfile(optimized_sdf, work_dir / f"{compound_id}_opt.sdf")
             shutil.copyfile(optimized_mol2, work_dir / f"{compound_id}_opt.mol2")

@@ -392,10 +392,15 @@ def drawing_for_entry(entry):
     from rdkit import Chem
     from rdkit.Chem.Draw import rdMolDraw2D
     molecule = molecule_for_entry(entry)
+    from ..ligand_parent import docking_parent, salt_summary
+    note = ''
+    if entry['origin'] != 'input':
+        molecule, audit = docking_parent(molecule)
+        note = salt_summary(audit)
     drawer = rdMolDraw2D.MolDraw2DCairo(1000, 700)
     rdMolDraw2D.PrepareAndDrawMolecule(drawer, Chem.RemoveHs(molecule))
     drawer.FinishDrawing()
-    basis = '2D from the selected local compound.'
+    basis = '2D from the selected local compound.' + (' ' + note if note else '')
     if entry['origin'] == 'input':
         basis = (f"2D: component definition from the loaded mmCIF. "
                  f"Heavy atoms observed/defined: {entry['observed_heavy_atoms']}/{molecule.GetNumHeavyAtoms()}.")
@@ -405,6 +410,9 @@ def drawing_for_entry(entry):
 def compound_3d_block(entry):
     from rdkit import Chem
     molecule = molecule_for_entry(entry)
+    if entry['origin'] != 'input':
+        from ..ligand_parent import docking_parent
+        molecule, _ = docking_parent(molecule)
     if not molecule.GetNumConformers() or not molecule.GetConformer().Is3D():
         raise ValueError('This compound has no supplied 3D coordinates. Its 2D drawing is available; no new geometry is generated automatically.')
     return Chem.MolToMolBlock(molecule)
@@ -449,8 +457,10 @@ def generated_compound_preview(entry, protocol):
         representative = next((m for m in molecules if m is not None), None)
         if representative is None or not representative.GetNumConformers() or not representative.GetConformer().Is3D():
             raise ValueError('Docking ligand preparation produced no readable 3D representative.')
+        from ..ligand_parent import salt_summary
+        note = salt_summary(manifest['salt_preparation'])
         return {'mol_block': Chem.MolToMolBlock(representative), 'generated': True,
-                'basis': 'Representative starting conformation generated and minimized with the selected docking protocol. This is not a docked pose.'}
+                'basis': 'Representative starting conformation generated and minimized with the selected docking protocol. This is not a docked pose.' + (' ' + note if note else '')}
 
 
 def inspection_preview(entry, mode='drawing', protocol=None):

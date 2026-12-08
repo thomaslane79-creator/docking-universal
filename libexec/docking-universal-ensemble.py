@@ -14,6 +14,7 @@ import tempfile
 from pathlib import Path
 from docking_universal.tool_commands import locate_script_tool, script_command
 from docking_universal.sdf_io import read_sdf, sdf_writer
+from docking_universal.ligand_parent import docking_parent, salt_summary, verify_state_scaffold
 
 
 def first_molecule(path):
@@ -52,6 +53,12 @@ def main():
     template = first_molecule(source)
     if template is None:
         raise SystemExit("RDKit could not read the chemistry template")
+    try:
+        template, salt_audit = docking_parent(template)
+    except ValueError as error:
+        raise SystemExit(str(error)) from error
+    if message := salt_summary(salt_audit):
+        print(message)
     parent_name = template.GetProp("_Name").strip() if template.HasProp("_Name") else source.stem
     # Preserve a stable parent-level heavy-atom identity through state and
     # conformer generation.  Atom-map numbers are metadata for RMSD matching;
@@ -84,17 +91,16 @@ def main():
     if not states:
         raise SystemExit("MolScrub produced no readable chemical states")
 
+    # Validate all states before publishing any conformers.
+    for state_index, state in enumerate(states, start=1):
+        try:
+            verify_state_scaffold(template, state, state_index)
+        except ValueError as error:
+            raise SystemExit(str(error)) from error
     writer = sdf_writer(output)
     records = []
     for state_index, state in enumerate(states, start=1):
         state = Chem.AddHs(Chem.RemoveHs(state))
-        # MolScrub generally preserves atom order; restore the parent map by
-        # heavy-atom order and fail loudly if the heavy-atom scaffold changed.
-        heavy = [atom for atom in state.GetAtoms() if atom.GetAtomicNum() > 1]
-        if len(heavy) != parent_heavy:
-            raise SystemExit(f"chemical state {state_index} changed heavy-atom count ({len(heavy)} vs {parent_heavy}); cannot establish RMSD mapping")
-        for atom, map_num in zip(heavy, range(1, parent_heavy + 1)):
-            atom.SetAtomMapNum(map_num)
         params = AllChem.ETKDGv3()
         params.randomSeed = args.seed + state_index - 1
         params.pruneRmsThresh = args.rmsd_prune
@@ -130,7 +136,7 @@ def main():
                 "formal_charge": Chem.GetFormalCharge(molecule),
                 "energy": float(energy),
                 "optimization_converged": not bool(not_converged),
-                "heavy_atom_map": "parent_order_1_based",
+                "heavy_atom_map": "verified_parent_atom_ids",
             })
     writer.close()
 
@@ -138,6 +144,7 @@ def main():
         "status": "succeeded",
         "coordinate_policy": "independent_from_template_coordinates",
         "template_sdf": str(source),
+        "salt_preparation": salt_audit,
         "canonical_isomeric_smiles": smiles,
         "ph": None if args.ph_range else args.ph,
         "ph_range": args.ph_range,
