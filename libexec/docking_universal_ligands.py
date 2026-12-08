@@ -222,12 +222,14 @@ def prepare_ligands(
             from docking_universal.ligand_parent import docking_parent, pdbqt_heavy_atom_count, salt_summary
             from docking_universal.sdf_io import sdf_writer
             molecule = next((m for m in read_sdf(record, removeHs=False) if m), None)
-            if molecule is None:
-                raise LigandRuntimeError(f'Cannot read the chemistry for {name}. Docking was not started.')
             try:
+                if molecule is None:
+                    raise ValueError('Cannot read the ligand chemistry.')
                 molecule, salt_audit = docking_parent(molecule)
             except ValueError as error:
-                raise LigandRuntimeError(f'{name}: {error}') from error
+                print(f'warning  {name}: {error}', file=stderr)
+                failed += 1
+                continue
             if message := salt_summary(salt_audit):
                 print(f'{name}: {message}', file=stdout)
                 writer = sdf_writer(record)
@@ -306,12 +308,13 @@ def prepare_ligands(
             expected = salt_audit['parent_heavy_atoms']
             try:
                 observed = pdbqt_heavy_atom_count(prepared_text)
+                if expected != observed:
+                    raise ValueError(f'the docking parent has {expected} heavy atoms but the PDBQT '
+                                     f'contains {observed}. Check the ligand preparation log.')
             except ValueError as error:
-                raise LigandRuntimeError(f'{name}: {error} Docking was not started.') from error
-            if expected != observed:
-                raise LigandRuntimeError(
-                    f'{name}: the docking parent has {expected} heavy atoms but the PDBQT contains '
-                    f'{observed}. Check the ligand preparation log. Docking was not started.')
+                print(f'warning  {name}: {error} No docking input was published.', file=stderr)
+                failed += 1
+                continue
             with output_pdbqt.open("w", encoding="utf-8") as stream:
                 if smiles:
                     stream.write(f"REMARK SMILES {smiles}\n")

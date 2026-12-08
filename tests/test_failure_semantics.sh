@@ -31,7 +31,17 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 if [ "$split" -eq 1 ]; then
-  for index in 1 2 3; do printf 'ligand%s\n$$$$\n' "$index" > "${output%.sdf}${index}.sdf"; done
+  for index in 1 2 3; do
+    cat > "${output%.sdf}${index}.sdf" <<'SDF'
+Methane
+  Test fixture
+
+  1  0  0  0  0  0  0  0  0  0999 V2000
+    0.0000    0.0000    0.0000 C   0  0  0  0  0  0  0  0  0  0  0  0
+M  END
+$$$$
+SDF
+  done
   exit 0
 fi
 case "$input" in *ligand2.sdf) [ "$optimize" -eq 0 ] || exit 1 ;; esac
@@ -46,7 +56,7 @@ output=""
 while [ "$#" -gt 0 ]; do
   case "$1" in -o) output=$2; shift 2 ;; *) shift ;; esac
 done
-printf 'MODEL\nENDMDL\n' > "$output"
+printf 'ROOT\nATOM      1  C   UNL A   1       0.000   0.000   0.000  1.00  0.00     0.000 C\nENDROOT\nTORSDOF 0\n' > "$output"
 EOF
 chmod +x "$mock_meeko"
 
