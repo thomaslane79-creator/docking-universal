@@ -17,8 +17,10 @@ Choose [Mac](#macos-apple-silicon), [Windows](#windows-64-bit-intel-or-amd), or 
 
 ## Windows (64-bit Intel or AMD)
 
+If you use `git clone`, install [Git for Windows](https://gitforwindows.org/) before you start. The [Windows Git route](#windows-git-route) shows how to check that the command works. A tester also encountered a missing-Git error during setup. If the ZIP installer reports the same error, install Git for Windows, close the installer window, and retry from the extracted folder.
+
 1. In the extracted folder, double-click **install-windows.cmd**. If you only see **install-windows**, File Explorer may be hiding the extension. Choose **View → Show → File name extensions** to reveal it.
-2. A setup window opens and asks whether to continue with the development preview. Press **Y**. It downloads private dependencies into your user profile. Leave this window open. Python, Conda, Git, and administrator access are unnecessary for the standard installer.
+2. A setup window opens and asks whether to continue with the development preview. Press **Y**. It downloads private dependencies into your user profile. Leave this window open. Setup supplies Python and Conda and installs to your user profile.
 3. When setup reports **Native preview installed** and asks you to press a key, close the window. Double-click the **Docking Universal** shortcut on your desktop.
 4. If no shortcut was created, press **Windows–R**, paste the line below, and press **Enter**. This uses the default installation folder.
 
@@ -27,6 +29,21 @@ Choose [Mac](#macos-apple-silicon), [Windows](#windows-64-bit-intel-or-amd), or 
    ```
 
 The Windows build is a research preview. An existing or partial installation is kept when setup refuses to overwrite its folder. If that happens, save the error and ask the person who sent the beta for help with a separate destination. The same applies if setup asks for a manager folder without spaces or non-ASCII characters. [Windows platform details](cross-platform-compatibility.md)
+
+### Windows Git route
+
+1. Download and install [Git for Windows](https://gitforwindows.org/). Keep the option that makes Git available from PowerShell and other applications.
+2. Close any open PowerShell windows, open a new PowerShell window, and run `git --version`. Continue when it prints a version. If PowerShell says Git is unrecognized, check the installation and reopen PowerShell.
+3. In PowerShell, go to the folder where you want to keep the project and run:
+
+   ```powershell
+   git clone https://github.com/thomaslane79-creator/docking-universal.git
+   cd docking-universal
+   .\install-windows.cmd
+   ```
+
+4. Follow the prompts under [Windows installation](#windows-64-bit-intel-or-amd), then open the Docking Universal desktop shortcut.
+
 
 ## Ubuntu
 
@@ -43,6 +60,8 @@ The Windows build is a research preview. An existing or partial installation is 
 ## Advanced installation and maintenance
 
 ### Git route
+
+#### macOS and Ubuntu
 
 The recommended setup creates the required isolated environments, installs the public
 command, and verifies the complete pipeline:
