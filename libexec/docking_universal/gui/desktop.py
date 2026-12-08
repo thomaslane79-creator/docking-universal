@@ -176,10 +176,12 @@ if QtWidgets is not None:
             self.setWindowTitle("Docking Universal — Scientific Decision Support")
             screen = self.screen()
             available = screen.availableGeometry().size() if screen is not None else QtCore.QSize(1725, 970)
-            self.resize(min(1725, available.width()), min(970, available.height() - 28))
+            self._workspace_screen = None
+            self._workspace_handle = None
+            self.resize(1725, 970)
+            self._fit_workspace_to_display(available)
             self._default_workflow_width = max(self.WORKFLOW_RAIL_MINIMUM_WIDTH, round(self.width() * .173))
             self._default_evidence_width = max(320, round(self.width() * .239))
-            self.setMinimumSize(1100, 700)
             self._build()
             self._apply_runtime_capabilities()
             self._show_runtime_identity()
@@ -192,6 +194,7 @@ if QtWidgets is not None:
             self.session.viewerChanged.connect(self._apply_session_viewer_state)
             self.refresh()
             self.workspace_controller.restore_layout()
+            self._fit_workspace_to_display()
             # The review panel starts in the right-hand stack. A saved dock
             # layout may otherwise reopen its empty detach-window placeholder.
             self.screening_results_dock.hide()
@@ -825,7 +828,7 @@ if QtWidgets is not None:
             self.pocket_evidence_splitter.handle(1).setToolTip(
                 "Drag up to show more ligand rows. Drag down to enlarge the pocket plot."
             )
-            self._evidence_split_restored = False
+            self.pocket_evidence_splitter.installEventFilter(self)
             self.pocket_evidence_splitter.splitterMoved.connect(
                 lambda height, _index: self.settings.setValue("review/evidence_graph_height", height)
             )
@@ -1101,6 +1104,9 @@ if QtWidgets is not None:
             if (watched is getattr(self, 'pymol_controls', None)
                     and event.type() in (QtCore.QEvent.Type.Resize, QtCore.QEvent.Type.LayoutRequest)):
                 self._layout_pocket_controls()
+            if (watched is getattr(self, 'pocket_evidence_splitter', None)
+                    and event.type() == QtCore.QEvent.Type.Resize):
+                QtCore.QTimer.singleShot(0, self._fit_pocket_evidence_height)
             linked_panel = getattr(self, 'linked_pose_panel', None)
             if linked_panel is not None and watched is linked_panel.detach_button:
                 if event.type() == QtCore.QEvent.Type.Show:
@@ -2028,7 +2034,7 @@ if QtWidgets is not None:
             self.right_review_stack.addWidget(self.results_review_panel)
             self.right_review_stack.addWidget(self.right_review_blank)
             self.right_review_stack.currentChanged.connect(
-                lambda _index: QtCore.QTimer.singleShot(0, self._restore_pocket_evidence_height)
+                lambda _index: QtCore.QTimer.singleShot(0, self._fit_pocket_evidence_height)
             )
             self.pocket_evidence_dock.setWindowTitle("Scientific Evidence")
             self.pocket_evidence_dock.setMinimumWidth(320)
@@ -2037,13 +2043,22 @@ if QtWidgets is not None:
             self.screening_results_dock.hide()
             self.pocket_evidence_dock.show()
 
-        def _restore_pocket_evidence_height(self) -> None:
+        def _fit_pocket_evidence_height(self) -> None:
             splitter = self.pocket_evidence_splitter
-            if self._evidence_split_restored or not splitter.isVisible():
+            if not splitter.isVisible() or self.pocket_graph_area.isHidden():
                 return
-            self._evidence_split_restored = True
             height = splitter.height() - splitter.handleWidth()
-            graph_height = min(self.settings.value("review/evidence_graph_height", 330, type=int), height // 2)
+            compact = height < 670
+            self.pocket_score_plot.set_compact_height(compact)
+            evidence_layout = self.pocket_evidence_panel.content_layout
+            margin = 6 if compact else 8
+            evidence_layout.setContentsMargins(margin, margin, margin, margin)
+            evidence_layout.setSpacing(5 if compact else 8)
+            layout = self.pocket_graph_area.layout()
+            default_height = (self.pocket_score_plot.height() + layout.spacing()
+                              + layout.itemAt(1).sizeHint().height())
+            preferred = self.settings.value("review/evidence_graph_height", default_height, type=int)
+            graph_height = min(preferred, height // 2)
             splitter.setSizes([graph_height, height - graph_height])
 
         def _stabilize_workflow_rail(self) -> None:
@@ -7191,10 +7206,45 @@ if QtWidgets is not None:
                 return
             self.workspace_controller.poll()
 
+        def _fit_workspace_to_display(self, available=None) -> None:
+            """Keep the window frame inside the screen's Qt logical work area."""
+            if available is None:
+                screen = self.screen()
+                if screen is None:
+                    return
+                available = screen.availableGeometry().size()
+            frame = self.frameGeometry().size() - self.size()
+            # Before the window is shown, Qt may not know the title bar size.
+            width = max(1, available.width() - max(0, frame.width()))
+            height = max(1, available.height() - max(28, frame.height()))
+            self.setMinimumSize(min(1100, width), min(700, height))
+            if not self.isMaximized() and not self.isFullScreen():
+                self.resize(min(self.width(), width), min(self.height(), height))
+
+        def _workspace_screen_changed(self, screen) -> None:
+            if self._workspace_screen is not screen:
+                if self._workspace_screen is not None:
+                    try:
+                        self._workspace_screen.availableGeometryChanged.disconnect(self._workspace_geometry_changed)
+                    except (TypeError, RuntimeError):
+                        pass
+                self._workspace_screen = screen
+                if screen is not None:
+                    screen.availableGeometryChanged.connect(self._workspace_geometry_changed)
+            self._fit_workspace_to_display()
+
+        def _workspace_geometry_changed(self, geometry) -> None:
+            self._fit_workspace_to_display(geometry.size())
+
         def showEvent(self, event) -> None:
             super().showEvent(event)
+            handle = self.windowHandle()
+            if handle is not None and self._workspace_handle is not handle:
+                self._workspace_handle = handle
+                handle.screenChanged.connect(self._workspace_screen_changed)
+            self._workspace_screen_changed(self.screen())
             self.workspace_controller.shown()
-            QtCore.QTimer.singleShot(0, self._restore_pocket_evidence_height)
+            QtCore.QTimer.singleShot(0, self._fit_pocket_evidence_height)
             from .branding import hide_macos_services
             QtCore.QTimer.singleShot(0, hide_macos_services)
             QtCore.QTimer.singleShot(0, self._poll_refresh)

@@ -1346,6 +1346,18 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.window.close()
         self.temporary.cleanup()
 
+    def test_workspace_fits_scaled_1080p_and_recovers_larger_display_size(self):
+        from docking_universal.gui.qt import QtCore
+
+        self.window._fit_workspace_to_display(QtCore.QSize(1920, 1040))
+        self.window.resize(1725, 970)
+        self.window._fit_workspace_to_display(QtCore.QSize(1280, 680))
+        self.assertLessEqual(self.window.width(), 1280)
+        self.assertLessEqual(self.window.height(), 680)
+        self.assertLessEqual(self.window.minimumHeight(), 680)
+        self.window._fit_workspace_to_display(QtCore.QSize(1920, 1040))
+        self.assertEqual(self.window.minimumSize(), QtCore.QSize(1100, 700))
+
     def test_required_detail_and_decision_remain_visible(self):
         self.window.show()
         self.application.processEvents()
@@ -2587,16 +2599,21 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertLess(bottom, actions.mapToGlobal(actions.rect().topLeft()).y())
 
     def test_evidence_splitter_expands_table_and_keeps_its_selection(self):
+        from docking_universal.gui.qt import QtCore
+
         window = self.window
         panel = window.pocket_evidence_panel
         splitter = window.pocket_evidence_splitter
-        window.resize(1500, 900)
         window.show()
+        window._fit_workspace_to_display(QtCore.QSize(1280, 680))
+        window.resize(1280, 650)
         panel.set_candidate({"id": "P1", "evidence": {"experimental_ligand_evidence": {
             "observations": [{"entry": f"Test {i}", "ligand": "Fixture", "evidence_class": "same_protein"}
                              for i in range(40)],
         }}})
         self.application.processEvents()
+        self.assertTrue(window.pocket_score_plot._compact_height)
+        self.assertGreaterEqual(panel.table.viewport().height(), 2 * panel.table.rowHeight(0))
         panel.table.selectRow(0)
         height = panel.table.viewport().height()
         current_graph_height = splitter.sizes()[0]
@@ -3161,8 +3178,6 @@ class DesktopWorkspaceTests(unittest.TestCase):
 
     def test_workspace_shell_has_persistent_navigation_and_structural_center(self):
         from docking_universal.gui.qt import QtWidgets
-        self.assertGreaterEqual(self.window.minimumWidth(), 1100)
-        self.assertGreaterEqual(self.window.minimumHeight(), 700)
         self.assertEqual(self.window.workspace_heading.text(), "Structural Review")
         self.assertEqual(self.window.structural_view.objectName(), "central_structural_review")
         self.assertEqual(self.window.workflow_navigation.count(), 6)

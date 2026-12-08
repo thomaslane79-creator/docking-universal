@@ -32,6 +32,7 @@ class PocketScorePlot(QtWidgets.QWidget):
     def __init__(self, parent=None, *, top_count=None, include_experimental=True, include_selected=True):
         super().__init__(parent)
         self.setFixedHeight(288)
+        self._compact_height = False
         self.setMouseTracking(True)
         self.score_sources = {}
         self.display_labels = {}
@@ -239,6 +240,16 @@ class PocketScorePlot(QtWidgets.QWidget):
         self.input_ligand_sites = set(other.input_ligand_sites)
         self.set_selected(other.selected)
 
+    def set_compact_height(self, compact):
+        if self._compact_height != compact:
+            self._compact_height = compact
+            self._adjust_plot_height()
+            self.update()
+
+    @property
+    def _axis_bottom(self):
+        return 150 if self._compact_height else 184
+
     def positions(self):
         if not self.points:
             return []
@@ -248,8 +259,8 @@ class PocketScorePlot(QtWidgets.QWidget):
         span = max(hi - lo, 0.01)
         return [QtCore.QPointF(
             40 + (index + .5) * self._plot_width() / len(self.points),
-            184 - (point[1] - lo) / span * 94
-            if point[1] is not None else 197,
+            self._axis_bottom - (point[1] - lo) / span * (72 if self._compact_height else 94)
+            if point[1] is not None else self._axis_bottom + 13,
         ) for index, point in enumerate(self.points)]
 
     def _plot_width(self):
@@ -294,11 +305,14 @@ class PocketScorePlot(QtWidgets.QWidget):
         font.setBold(False)
         font.setPointSize(10)
         painter.setFont(font)
-        painter.drawText(12, 38, "Click a site · unscored sites are below the axis")
-        painter.drawLine(40, 60, 40, 184)
-        painter.drawLine(QtCore.QPointF(40, 184), QtCore.QPointF(40 + self._plot_width(), 184))
+        axis_top = 48 if self._compact_height else 60
+        axis_bottom = self._axis_bottom
+        if not self._compact_height:
+            painter.drawText(12, 38, "Click a site · unscored sites are below the axis")
+        painter.drawLine(40, axis_top, 40, axis_bottom)
+        painter.drawLine(40, axis_bottom, 40 + self._plot_width(), axis_bottom)
         painter.save()
-        painter.translate(14, (184 + 60) / 2)
+        painter.translate(14, (axis_bottom + axis_top) / 2)
         painter.rotate(-90)
         axis_font = painter.font()
         axis_font.setPointSizeF(15)
@@ -337,7 +351,7 @@ class PocketScorePlot(QtWidgets.QWidget):
                                  QtCore.Qt.AlignmentFlag.AlignCenter,
                                  f"{score:.4g}")
             # Keep unscored points clear of their labels below the axis.
-            label_top = 194 if score is not None else 210
+            label_top = axis_bottom + (10 if score is not None else 26)
             label = self.display_labels.get(identity, identity)
             painter.drawText(QtCore.QRectF(position.x() - 32, label_top, 64, 20),
                              QtCore.Qt.AlignmentFlag.AlignCenter, label)
@@ -350,6 +364,8 @@ class PocketScorePlot(QtWidgets.QWidget):
     def _adjust_plot_height(self):
         rows = math.ceil(len(self._legend_entries()) / self._legend_columns()) if self._legend_below() else 0
         height = 250 + rows * 22 if rows else 235
+        if self._compact_height:
+            height -= 184 - self._axis_bottom
         if self.height() != height:
             self.setFixedHeight(height)
             self.layoutHeightChanged.emit(height)
@@ -369,12 +385,12 @@ class PocketScorePlot(QtWidgets.QWidget):
         painter.setFont(legend_font)
         x = 12 if below else 40 + self._plot_width() + 20
         painter.setPen(QtGui.QColor('#222222'))
-        painter.drawText(QtCore.QPointF(x, 240 if below else 55), 'Key')
+        painter.drawText(QtCore.QPointF(x, self._axis_bottom + 56 if below else 55), 'Key')
         columns = self._legend_columns() if below else 1
         rows = math.ceil(len(entries) / columns)
         for index, (kind, label) in enumerate(entries):
             item_x = x + (index // rows) * ((self.width() - 24) / columns) if below else x
-            baseline = (260 + (index % rows) * 22) if below else 78 + index * 22
+            baseline = self._axis_bottom + 76 + (index % rows) * 22 if below else 78 + index * 22
             center = QtCore.QPointF(item_x + 5, baseline - 5)
             if kind in ('ligand', 'support'):
                 color = LIGAND_EVIDENCE_COLOR if kind == 'ligand' else SUPPORTING_COMPONENT_COLOR
