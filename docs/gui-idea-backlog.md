@@ -2,6 +2,15 @@
 
 Status: active scope-control record, established 2026-09-24.
 
+### Optional GNINA ranking for Vina results (2026-12-10)
+
+The user prioritized trying GNINA after it improved first-cluster pose recovery
+from 6 to 15 of 35 ligands on identical one-seed Vina poses. Add an opt-in
+ranking for screening, with separate GNINA scores and exact representative
+poses in Results Review. Validate against the local Apple Silicon scorer.
+A larger cross-docking panel with audited training overlap will inform a
+default and the manuscript claim.
+
 ### Example-driven tutorial wiki (end-of-project deliverable)
 
 The user wants a comprehensive, multi-chapter, example-driven tutorial covering all available

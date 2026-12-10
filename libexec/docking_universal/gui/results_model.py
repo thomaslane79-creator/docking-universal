@@ -105,14 +105,24 @@ class ResultsReviewModel:
     @staticmethod
     def cluster_comparison(compound: Path) -> tuple[dict, ...]:
         """Return every retained cluster, including those without diagrams."""
+        from ..services.gnina import read_ranking
+
         rows = []
         for summary in sorted(Path(compound).glob('**/cluster_summary.csv')):
             analysis = summary.parent
             site = analysis.parent.name if analysis.parent != Path(compound) else 'primary site'
+            scored, error = read_ranking(analysis)
             try:
                 with summary.open(newline='') as handle:
                     for row in csv.DictReader(handle):
-                        rows.append({**row, 'site': site, 'analysis': str(analysis)})
+                        values = {**row, 'site': site, 'analysis': str(analysis)}
+                        rank = scored.get(row.get('cluster_id'))
+                        if rank:
+                            values.update(gnina_rank=rank["rank"], gnina_score=rank["cnnscore"],
+                                          gnina_pose_id=rank["pose_id"])
+                        if error:
+                            values["gnina_error"] = error
+                        rows.append(values)
             except OSError:
                 continue
         def ordering(row):

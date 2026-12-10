@@ -42,6 +42,30 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertEqual(progress.value(), 2)
         self.assertIn('finished', status.text())
 
+    def test_cluster_plip_batch_queues_the_gnina_representative(self):
+        from types import SimpleNamespace
+        from docking_universal.gui.qt import QtWidgets
+        button, status, progress = QtWidgets.QPushButton(), QtWidgets.QLabel(), QtWidgets.QProgressBar()
+        root = self.root / 'pose_analysis'
+        poses = [(root, SimpleNamespace(cluster_id=1, pose_id=2, energy_kcal_per_mol=-2.0)),
+                 (root, SimpleNamespace(cluster_id=1, pose_id=3, energy_kcal_per_mol=-3.0))]
+        saved_path = self.root / 'saved.png'
+        saved_path.write_bytes(b'saved')
+        saved = [SimpleNamespace(analysis_root=root, cluster_id=1, pose_id=None, diagram=saved_path)]
+        rows = ({'analysis': str(root), 'cluster_id': '1', 'gnina_pose_id': 2},)
+        with patch.object(self.window, 'batch_plip_main', button, create=True), \
+             patch.object(self.window, 'batch_plip_status', status, create=True), \
+             patch.object(self.window, 'batch_plip_progress', progress, create=True), \
+             patch.object(self.window, '_selected_screening_compound', return_value=self.root), \
+             patch.object(self.window, 'host_controller', SimpleNamespace(available=True)), \
+             patch.object(self.window.results_model, 'poses', return_value=poses), \
+             patch.object(self.window.results_model, 'cluster_comparison', return_value=rows), \
+             patch.object(self.window.results_model, 'cluster_interactions', return_value=saved), \
+             patch.object(self.window, '_advance_cluster_plip_batch'):
+            self.window._toggle_cluster_plip_batch()
+        self.assertEqual(self.window._cluster_plip_batch['queue'], [(root, 2, 1)])
+        self.assertEqual(self.window._cluster_plip_batch['done'], 0)
+
     def test_cluster_plip_batch_reports_disconnect_without_claiming_completion(self):
         from types import SimpleNamespace
         from docking_universal.gui.qt import QtWidgets
@@ -3431,6 +3455,27 @@ class DesktopWorkspaceTests(unittest.TestCase):
             self.assertIsNone(self.window.session.selection.pose_id)
             self.window._pose_review_mode_changed()
             self.assertEqual(self.window.pose_review_mode.currentData(), 'clusters')
+
+    def test_gnina_cluster_opens_its_highest_scoring_member(self):
+        from types import SimpleNamespace
+        compound = self.root / 'compound'
+        analysis = compound / 'pose_analysis'
+        row = {'energy_rank': '4', 'cluster_id': '7', 'site': 'primary site',
+               'analysis': str(analysis), 'best_energy_kcal_per_mol': '-8.0',
+               'gnina_rank': 1, 'gnina_pose_id': 5, 'gnina_score': .97}
+        poses = [(analysis, SimpleNamespace(cluster_id=7, pose_id=5, energy_kcal_per_mol=-7.0)),
+                 (analysis, SimpleNamespace(cluster_id=7, pose_id=8, energy_kcal_per_mol=-8.0))]
+        table = self.window.cluster_comparison
+        with patch.object(self.window.results_model, 'cluster_comparison', return_value=(row,)), \
+             patch.object(self.window.results_model, 'poses', return_value=poses), \
+             patch.object(self.window, '_selected_screening_compound', return_value=compound), \
+             patch.object(self.window, '_request_pose_interaction') as request:
+            self.window._populate_cluster_comparison(compound)
+            table.selectRow(0)
+            request.assert_called_once_with(analysis, 5, 7, 'GNINA 0.97000', False)
+        self.assertEqual(table.horizontalHeaderItem(0).text(), 'GNINA rank')
+        self.assertEqual(table.item(0, 10).text(), '4')
+        self.assertEqual(table.item(0, 3).text(), '-8.0')
 
     def test_uncached_pose_displays_before_interaction_analysis(self):
         from types import SimpleNamespace

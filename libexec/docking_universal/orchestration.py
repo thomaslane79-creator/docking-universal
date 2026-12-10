@@ -1552,10 +1552,13 @@ class ProtocolWorkflowRunner:
         ), None)
         if protocol is None:
             raise ValueError("Screening requires a completed reusable protocol bundle")
-        return build_screening_plan(
+        plan = build_screening_plan(
             protocol.path, ligand_source, expected_protocol_sha256=protocol.sha256,
             ligand_selection=ligand_selection,
         ).to_dict()
+        from .services.gnina import find_gnina
+        plan["gnina_available"] = plan["engine"] == "vina" and find_gnina() is not None
+        return plan
 
     def start_screening(
         self,
@@ -1579,7 +1582,7 @@ class ProtocolWorkflowRunner:
         allowed = {
             "ligand_source", "output_directory", "analysis", "representatives",
             "cluster_rmsd", "exploratory_use_approved", "stop_on_error",
-            "ligand_selection", "cpu",
+            "ligand_selection", "cpu", "gnina_rescore",
         }
         unknown = set(payload) - allowed
         if unknown:
@@ -1598,6 +1601,11 @@ class ProtocolWorkflowRunner:
         analysis = str(payload.get("analysis", "representatives"))
         if analysis not in {"none", "summary", "representatives"}:
             raise ValueError("Screening analysis must be none, summary, or representatives")
+        gnina_rescore = payload.get("gnina_rescore", False)
+        if type(gnina_rescore) is not bool:
+            raise ValueError("GNINA rescoring must be enabled or disabled")
+        if gnina_rescore and (not plan["gnina_available"] or analysis == "none"):
+            raise ValueError("GNINA rescoring requires a local GNINA executable and Vina cluster analysis")
         representatives = int(payload.get("representatives", 3))
         cluster_rmsd = float(payload.get("cluster_rmsd", 1.5))
         if representatives < 1 or cluster_rmsd <= 0:
@@ -1618,6 +1626,8 @@ class ProtocolWorkflowRunner:
             command.append("--accept-exploratory-protocol")
         if payload.get("stop_on_error") is True:
             command.append("--stop-on-error")
+        if gnina_rescore:
+            command.append("--gnina-rescore")
         if payload.get("ligand_selection") is not None:
             selection_root = output.parent / f".{output.name}.docking-universal-application-logs"
             selection_root.mkdir(parents=True, exist_ok=True)

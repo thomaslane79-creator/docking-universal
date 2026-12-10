@@ -26,6 +26,15 @@ For an example without a deposited control ligand, see the [exploratory tutorial
 - **Test and reuse a protocol.** A pose-recovery control tests whether the specific method recovers the deposited ligand pose. Exploratory protocols require approval for exploratory use. A `.duprotocol` bundle records the prepared receptor, selected regions, evidence, and locked settings.
 - **Screen compounds.** Load SDF, MOL, CSV, TSV, or XLSX and select the compounds to run. With multiple approved sites, the same ligand ensemble and locked settings run independently at each site. Docking results, clusters, and interactions stay labeled by site.
 - **Review and export.** Autosaved studies retain the docking results, decisions, and logs. Pose clustering uses symmetry-aware heavy-atom RMSD in the receptor frame and assigns poses to their lowest-energy representatives. Use paired PLIP and PyMOL views and export the available control, screening, or full study report. Choose compressed or high-resolution PDFs. [Current report figures](docs/report-figure-reference.md)
+
+**Optional GNINA pilot.** With a local GNINA executable configured, preview a
+Vina screening workload and select **Rescore poses with GNINA**. Results Review
+shows the GNINA pose score and both ranks, and selecting a cluster opens its
+highest-scoring GNINA pose. The screening report presents the Vina energy
+ranking. Each site retains its GNINA scores, exact pose IDs, and scoring log.
+Use a GNINA executable on your PATH or set `DOCKING_UNIVERSAL_GNINA` to its
+path. The equivalent screening option is `--gnina-rescore`. The pilot has been
+tested on Apple Silicon. See [GNINA's model and scoring documentation](https://github.com/gnina/gnina).
 - **Choose an engine.** AutoDock Vina is the default. QuickVina-W is available as a separate engine. The optional Apple Silicon AutoDock-GPU route is experimental and uses AD4 scoring. [Engine and GPU guide](docs/ad4-gpu-guide.md)
 
 ## Validation and scope

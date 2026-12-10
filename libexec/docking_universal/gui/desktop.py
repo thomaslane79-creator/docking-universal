@@ -4462,8 +4462,9 @@ if QtWidgets is not None:
                 self.batch_plip_status.setText('Select a compound and connect the application host first.')
                 self.batch_plip_status.show()
                 return
+            poses = self.results_model.poses(compound)
             representatives = {}
-            for root, pose in self.results_model.poses(compound):
+            for root, pose in poses:
                 key = (Path(root), pose.cluster_id)
                 if key not in representatives or (pose.energy_kcal_per_mol, pose.pose_id) < (representatives[key].energy_kcal_per_mol, representatives[key].pose_id):
                     representatives[key] = pose
@@ -4471,12 +4472,19 @@ if QtWidgets is not None:
                 self.batch_plip_status.setText('No cluster representatives are available for this compound.')
                 self.batch_plip_status.show()
                 return
-            saved = {(Path(item.analysis_root), str(int(item.cluster_id)), item.pose_id)
+            energy_representatives = representatives.copy()
+            rows = self.results_model.cluster_comparison(compound)
+            if rows and all('gnina_pose_id' in row for row in rows):
+                wanted = {(Path(row['analysis']), row['gnina_pose_id']) for row in rows}
+                representatives = {(Path(root), pose.cluster_id): pose for root, pose in poses
+                                   if (Path(root), pose.pose_id) in wanted}
+            saved = {(Path(item.analysis_root), int(item.cluster_id), item.pose_id)
                      for item in self.results_model.cluster_interactions(self.state, compound)
                      if str(item.cluster_id).isdigit() and item.diagram.is_file()}
             queue = [(root, pose.pose_id, cluster) for (root, cluster), pose in representatives.items()
-                     if (root, str(cluster), None) not in saved
-                     and (root, str(cluster), pose.pose_id) not in saved]
+                     if (root, cluster, pose.pose_id) not in saved
+                     and not ((root, cluster, None) in saved
+                              and energy_representatives[(root, cluster)].pose_id == pose.pose_id)]
             self._cluster_plip_batch = {'queue': queue, 'total': len(representatives),
                                         'done': len(representatives) - len(queue), 'failed': 0,
                                         'job': None, 'current': None, 'starting': False, 'stopped': False}
@@ -4585,6 +4593,10 @@ if QtWidgets is not None:
                 or self.screen_exploratory_approval.isChecked()
             )
             active = getattr(self, "state", None) and self.state.active_job
+            gnina = self.screening_setup_panel.gnina_rescore
+            can_rescore = bool(plan.get("gnina_available") and self.screen_analysis.currentData() != "none")
+            gnina.setVisible(can_rescore)
+            gnina.setEnabled(can_rescore and not active)
             self.screening_setup_panel.another_run_button.setVisible(bool(
                 getattr(self, 'state', None) and self.state.workflow_data.get('latest_screening_output')))
             self.screening_setup_panel.another_run_button.setEnabled(not bool(active))
@@ -4656,6 +4668,9 @@ if QtWidgets is not None:
             cpu = self.screening_setup_panel.cpu_override()
             if cpu is not None:
                 payload['cpu'] = cpu
+            gnina = self.screening_setup_panel.gnina_rescore
+            if gnina.isEnabled() and gnina.isChecked():
+                payload["gnina_rescore"] = True
             selection = self.screening_setup_panel.library_panel.selection()
             if selection is not None:
                 payload["ligand_selection"] = selection
@@ -6171,7 +6186,7 @@ if QtWidgets is not None:
                 f"{values['score']} kcal/mol · {values['population']} poses"
             )
 
-        def _populate_cluster_comparison(self, compound) -> None:
+        def _populate_cluster_comparison(self, compound) -> dict:
             import math
             from .results_review import NumericTableItem
             table = self.cluster_comparison
@@ -6179,17 +6194,39 @@ if QtWidgets is not None:
             previous = [table.item(selected.row(), 0).data(QtCore.Qt.ItemDataRole.UserRole)
                         for selected in selected_rows if table.item(selected.row(), 0)]
             rows = self.results_model.cluster_comparison(compound) if compound else ()
+            gnina = bool(rows) and all('gnina_rank' in row for row in rows)
+            gnina_errors = sorted({row['gnina_error'] for row in rows if 'gnina_error' in row})
+            table.setColumnHidden(9, not gnina)
+            table.setColumnHidden(10, not gnina)
+            table.horizontalHeaderItem(0).setText('GNINA rank' if gnina else 'Rank')
+            title = self.results_review_panel.cluster_comparison_label
+            title.setText('Cluster comparison · ranked by GNINA' if gnina else
+                          'GNINA rescoring incomplete · ranked by Vina' if gnina_errors else
+                          'Cluster comparison · green = lowest energy')
+            title.setToolTip('\n'.join(gnina_errors))
             saved_interactions = self.results_model.cluster_interactions(self.state, compound) if compound else ()
             representatives = {}
             for root, pose in (self.results_model.poses(compound) if compound else ()):
                 identity = (str(root), str(pose.cluster_id))
                 if identity not in representatives or (pose.energy_kcal_per_mol, pose.pose_id) < representatives[identity]:
                     representatives[identity] = (pose.energy_kcal_per_mol, pose.pose_id)
+            gnina_poses = {}
+            if gnina:
+                for row in rows:
+                    identity = (row['analysis'], str(int(row['cluster_id'])))
+                    vina_pose_id = representatives[identity][1]
+                    gnina_poses[identity] = (row['gnina_pose_id'], vina_pose_id)
+                    row['review_pose_id'] = row['gnina_pose_id']
+                    row['vina_pose_id'] = vina_pose_id
             saved_clusters = set()
             for item in saved_interactions:
                 if str(item.cluster_id).isdigit():
                     identity = (str(item.analysis_root), str(int(item.cluster_id)))
-                    if item.pose_id is None or (identity in representatives and representatives[identity][1] == item.pose_id):
+                    if identity in gnina_poses:
+                        wanted, vina_pose_id = gnina_poses[identity]
+                        if (item.pose_id if item.pose_id is not None else vina_pose_id) == wanted:
+                            saved_clusters.add(identity)
+                    elif item.pose_id is None or (identity in representatives and representatives[identity][1] == item.pose_id):
                         saved_clusters.add(identity)
             scores = []
             for row in rows:
@@ -6204,15 +6241,17 @@ if QtWidgets is not None:
                 table.setSortingEnabled(False)
                 table.setRowCount(len(rows))
                 for index, row in enumerate(rows):
-                    best = lowest is not None and scores[index] == lowest
+                    best = row['gnina_rank'] == 1 if gnina else lowest is not None and scores[index] == lowest
                     has_plip = (str(row.get('analysis')), str(int(row['cluster_id']))) in saved_clusters if str(row.get('cluster_id', '')).isdigit() else False
-                    values = (row.get('energy_rank'), row.get('cluster_id'), row.get('site'),
+                    values = (row['gnina_rank'] if gnina else row.get('energy_rank'), row.get('cluster_id'), row.get('site'),
                               row.get('best_energy_kcal_per_mol'), row.get('median_energy_kcal_per_mol'),
                               row.get('pose_count'), row.get('seed_support'), row.get('conformer_support'),
-                              'Saved' if has_plip else 'Not yet')
+                              'Saved' if has_plip else 'Not yet',
+                              f"{row['gnina_score']:.5f}" if gnina else None, row.get('energy_rank') if gnina else None)
+                    numeric_columns = {0, 1, 3, 4, 5, 6, 7, 9, 10}
                     for column, value in enumerate(values):
-                        item = (NumericTableItem if column in {0, 1, 3, 4, 5, 6, 7} else QtWidgets.QTableWidgetItem)(str(value if value not in (None, '') else '—'))
-                        if column in {0, 1, 3, 4, 5, 6, 7}:
+                        item = (NumericTableItem if column in numeric_columns else QtWidgets.QTableWidgetItem)(str(value if value not in (None, '') else '—'))
+                        if column in numeric_columns:
                             item.setData(QtCore.Qt.ItemDataRole.UserRole + 1, value)
                         if best:
                             item.setBackground(QtGui.QColor('#dff4e6'))
@@ -6220,7 +6259,8 @@ if QtWidgets is not None:
                             font = item.font()
                             font.setBold(True)
                             item.setFont(font)
-                            item.setToolTip('Lowest docking energy among this compound’s retained clusters. This does not establish binding affinity.')
+                            item.setToolTip('Highest GNINA pose score at this site.' if gnina else
+                                            'Lowest docking energy among this compound’s retained clusters.')
                         if column == 0:
                             item.setData(QtCore.Qt.ItemDataRole.UserRole, row)
                         if column == 8:
@@ -6234,6 +6274,7 @@ if QtWidgets is not None:
                     if any((row.get('analysis'), row.get('cluster_id')) == (old.get('analysis'), old.get('cluster_id')) for old in previous):
                         table.selectionModel().select(table.model().index(index, 0), QtCore.QItemSelectionModel.SelectionFlag.Select | QtCore.QItemSelectionModel.SelectionFlag.Rows)
                 table.setSortingEnabled(sorting)
+            return gnina_poses
 
         def _show_multiple_result_poses(self, selections) -> None:
             adapter = getattr(self.viewer_coordinator, 'adapter', None)
@@ -6263,7 +6304,10 @@ if QtWidgets is not None:
                 selections = []
                 for selected in rows:
                     value = self.cluster_comparison.item(selected.row(), 0).data(QtCore.Qt.ItemDataRole.UserRole)
-                    candidates = [(root, pose) for root, pose in poses if str(root) == value['analysis'] and str(pose.cluster_id) == str(int(value['cluster_id']))]
+                    wanted = value.get('review_pose_id')
+                    candidates = [(root, pose) for root, pose in poses
+                                  if str(root) == value['analysis'] and pose.cluster_id == int(value['cluster_id'])
+                                  and (wanted is None or pose.pose_id == wanted)]
                     if not candidates:
                         self.statusBar().showMessage('A selected cluster has no retained pose to display.', 10000)
                         return
@@ -6279,14 +6323,22 @@ if QtWidgets is not None:
                 return
             analysis = Path(row['analysis'])
             compound = self._selected_screening_compound()
+            wanted = row.get('review_pose_id')
             candidates = [(root, record) for root, record in self.results_model.poses(compound)
-                          if Path(root) == analysis and record.cluster_id == cluster] if compound else []
+                          if Path(root) == analysis and record.cluster_id == cluster
+                          and (wanted is None or record.pose_id == wanted)] if compound else []
             representative = min(candidates, key=lambda item: (item[1].energy_kcal_per_mol, item[1].pose_id))[1] if candidates else None
             saved = {item.diagram: item for item in self.results_model.cluster_interactions(self.state, compound)} if compound else {}
             for index in range(self.interaction_diagram_choice.count()):
                 path = Path(str(self.interaction_diagram_choice.itemData(index) or ''))
                 item = saved.get(path)
-                if item and item.analysis_root == analysis and int(item.cluster_id) == cluster and (item.pose_id is None or (representative and item.pose_id == representative.pose_id)):
+                if not item or item.analysis_root != analysis or int(item.cluster_id) != cluster:
+                    continue
+                if item.pose_id is None:
+                    matches_pose = wanted is None or wanted == row.get('vina_pose_id')
+                else:
+                    matches_pose = representative and item.pose_id == representative.pose_id
+                if matches_pose:
                     self._cluster_interaction_pending = False
                     self.pose_review_mode.setCurrentIndex(self.pose_review_mode.findData('clusters'))
                     self.interaction_diagram_choice.setCurrentIndex(index)
@@ -6300,19 +6352,26 @@ if QtWidgets is not None:
             self.pose_review_mode.setCurrentIndex(self.pose_review_mode.findData('clusters'))
             self.session.select_cluster(compound, analysis, cluster, site=row['site'])
             self._cluster_interaction_pending = str(compound)
+            score = (f"GNINA {row['gnina_score']:.5f}" if wanted is not None
+                     else f'{representative.energy_kcal_per_mol:g} kcal/mol')
             self._request_pose_interaction(analysis, representative.pose_id, cluster,
-                                           f'{representative.energy_kcal_per_mol:g} kcal/mol', False)
+                                           score, False)
 
         def _screening_result_selection_changed(self) -> None:
             compound = self._selected_screening_compound()
             if getattr(self, '_cluster_interaction_pending', False) and str(compound) != self._cluster_interaction_pending:
                 self._cluster_interaction_pending = False
-            self._populate_cluster_comparison(compound)
+            gnina_poses = self._populate_cluster_comparison(compound)
             if not self._applying_session_selection:
                 self.session.select_compound(compound)
             records = []
             if compound is not None:
                 for interaction in self.results_model.cluster_interactions(self.state, compound):
+                    identity = (str(interaction.analysis_root), str(interaction.cluster_id).lstrip('0'))
+                    if identity in gnina_poses:
+                        wanted, vina_pose_id = gnina_poses[identity]
+                        if (interaction.pose_id if interaction.pose_id is not None else vina_pose_id) != wanted:
+                            continue
                     records.append((interaction.label, str(interaction.diagram)))
             control_root = self.state.workflow_data.get("latest_control_output")
             if control_root:

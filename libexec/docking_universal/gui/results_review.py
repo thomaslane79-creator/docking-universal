@@ -72,9 +72,20 @@ if QtWidgets is not None:
             screening_header.setStretchLastSection(True)
             enable_table_sorting(self.screening_results)
 
-            self.cluster_comparison = QtWidgets.QTableWidget(0, 9)
+            self.cluster_comparison = QtWidgets.QTableWidget(0, 11)
             self.cluster_comparison.setObjectName('cluster_comparison_table')
-            self.cluster_comparison.setHorizontalHeaderLabels(('Rank', 'Cluster', 'Site', 'Best energy', 'Median energy', 'Poses', 'Seeds', 'Starting shapes', 'PLIP'))
+            self.cluster_comparison.setHorizontalHeaderLabels(('Rank', 'Cluster', 'Site', 'Best energy', 'Median energy', 'Poses', 'Seeds', 'Starting shapes', 'PLIP', 'GNINA score', 'Vina rank'))
+            self.cluster_comparison.setColumnHidden(9, True)
+            self.cluster_comparison.setColumnHidden(10, True)
+            cluster_header = self.cluster_comparison.horizontalHeader()
+            cluster_header.moveSection(cluster_header.visualIndex(9), 3)
+            cluster_header.moveSection(cluster_header.visualIndex(10), 4)
+            self.cluster_comparison.horizontalHeaderItem(9).setToolTip(
+                "Highest GNINA pose score in the cluster. Select the cluster to see that pose."
+            )
+            self.cluster_comparison.horizontalHeaderItem(10).setToolTip(
+                "Rank by the lowest Vina energy in this cluster, within its docking site."
+            )
             self.cluster_comparison.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
             self.cluster_comparison.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
             self.cluster_comparison.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
@@ -94,7 +105,8 @@ if QtWidgets is not None:
                 'Select a cluster above to view or generate its interactions.',
                 'Reading docking results and interactions',
                 "Cluster comparison columns:\n"
-                "Rank: the cluster's position when clusters are ordered by their best docking score; 1 is lowest.\n"
+                "Rank: ordering within the docking site. Vina uses lower energies. "
+                "When GNINA scores are available, the GNINA rank uses higher pose scores.\n"
                 "Cluster: the identifier for a group of similar docked poses.\n"
                 "Site: the docking region where the poses were generated.\n"
                 "Best energy: the lowest docking score among poses in the cluster.\n"

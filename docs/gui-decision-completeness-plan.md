@@ -383,6 +383,12 @@ Scope changes are governed by the
 recorded without interrupting this plan unless they address a demonstrated
 correctness, safety, crash, or acceptance blocker.
 
+The user prioritized the December 10 GNINA pilot after the fixed-pose
+cross-docking comparison. Screening can request GNINA analysis of retained
+Vina poses. Results Review presents the GNINA representative alongside the
+Vina rank. The pilot runs in a separate test checkout. A larger independent
+comparison will inform a default change.
+
 ## Revised interaction rule (2026-09-23)
 
 The intended experience is one chronological scientific run, not a general

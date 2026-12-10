@@ -1,0 +1,170 @@
+"""Score retained Vina poses locally and rank their existing clusters."""
+
+from __future__ import annotations
+
+import csv
+import hashlib
+import json
+import math
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import tempfile
+
+from .reclustering import input_hashes, load_retained_records
+from ..protocol_finalization import sha256
+
+RANKING_FILE = "gnina_ranking.json"
+LOG_FILE = "gnina_rescoring.log"
+BATCH_SIZE = 128
+MODEL_BLOCK = re.compile(r"^MODEL[ \t]+(\d+)[ \t]*\n(.*?)^ENDMDL[ \t]*$", re.M | re.S)
+CNN_SCORE = re.compile(r"^CNNscore:[ \t]*(\S+)", re.M)
+
+
+def find_gnina() -> Path | None:
+    configured = os.environ.get("DOCKING_UNIVERSAL_GNINA")
+    command = shutil.which(os.path.expanduser(configured) if configured else "gnina")
+    return Path(command).resolve() if command else None
+
+
+def _model_coords(block):
+    """Compare PDBQT and SDF heavy coordinates at the original PDBQT precision."""
+    lines = (line for line in block.splitlines() if line.startswith(("ATOM  ", "HETATM")))
+    return sorted(
+        tuple(round(float(line[start:start + 8]) * 1000) for start in (30, 38, 46))
+        for line in lines if line.split()[-1] not in {"H", "HD", "HS", "G0", "G1", "G2", "G3"}
+    )
+
+
+def _pose_files(analysis, records, directory):
+    sources = {}
+    files = []
+    for pose_id, record in enumerate(records, 1):
+        source = Path(record["source"]).resolve()
+        if analysis.parent not in source.parents or not source.name.endswith("_vina.pdbqt"):
+            raise ValueError(f"Pose {pose_id} has no original Vina output in this site's results.")
+        if source not in sources:
+            data = source.read_bytes()
+            blocks = MODEL_BLOCK.findall(data.decode().replace("\r\n", "\n"))
+            models = {int(key): block for key, block in blocks}
+            if not models or len(models) != len(blocks):
+                raise ValueError(f"Invalid Vina model records in {source.name}.")
+            sources[source] = (hashlib.sha256(data).hexdigest(), models)
+        block = sources[source][1].get(record["model"], "")
+        mol = record["molecule"]
+        positions = mol.GetConformer().GetPositions()
+        expected = sorted(
+            tuple(round(float(x) * 1000) for x in positions[atom.GetIdx()])
+            for atom in mol.GetAtoms() if atom.GetAtomicNum() > 1
+        )
+        if not expected or _model_coords(block) != expected:
+            raise ValueError(f"Original Vina model does not match retained coordinates for pose {pose_id}.")
+        path = directory / f"pose_{pose_id}.pdbqt"
+        path.write_text(block)
+        files.append(path)
+    return files, {source: digest for source, (digest, _models) in sources.items()}
+
+
+def _score_batch(executable, receptor, poses, log):
+    # GNINA processes score-only ligands with a single worker in input order.
+    # Repeated poses at the end also check positional association within each batch.
+    checks = sorted({0, len(poses) // 2, len(poses) - 1}, reverse=True)
+    command = [str(executable), "--receptor", str(receptor), "--score_only", "--cpu", "1", "--seed", "20260808"]
+    for pose in [*poses, *(poses[index] for index in checks)]:
+        command.extend(("--ligand", str(pose)))
+    result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, errors="replace", timeout=300, check=False)
+    log.write(result.stdout)
+    log.flush()
+    if result.returncode:
+        raise RuntimeError(f"GNINA exited with code {result.returncode}.")
+    values = [float(value) for value in CNN_SCORE.findall(result.stdout)]
+    if len(values) != len(poses) + len(checks) or not all(0.0 <= value <= 1.0 for value in values):
+        raise ValueError("GNINA did not return one valid CNNscore per pose.")
+    scores = values[:len(poses)]
+    if any(abs(values[len(poses) + offset] - scores[index]) > 0.0001 for offset, index in enumerate(checks)):
+        raise ValueError("GNINA's repeated scores did not match their input poses.")
+    return scores
+
+
+def _rank_clusters(analysis, scores):
+    with (analysis / "pose_inventory.csv").open(newline="") as stream:
+        members = {}
+        for row in csv.DictReader(stream):
+            cluster_id, pose_id = int(row["cluster_id"]), int(row["pose_id"])
+            members.setdefault(cluster_id, []).append((pose_id, float(row["energy_kcal_per_mol"])))
+    with (analysis / "cluster_summary.csv").open(newline="") as stream:
+        original_rank = {int(row["cluster_id"]): int(row["energy_rank"]) for row in csv.DictReader(stream)}
+    clusters = []
+    for cluster_id, poses in members.items():
+        pose, _energy = min(poses, key=lambda p: (-scores[p[0] - 1], p[1], p[0]))
+        clusters.append({"cluster_id": cluster_id, "pose_id": pose, "cnnscore": scores[pose - 1]})
+    clusters.sort(key=lambda row: (-row["cnnscore"], original_rank[row["cluster_id"]]))
+    return [dict(row, rank=rank) for rank, row in enumerate(clusters, 1)]
+
+
+def rescore(analysis: Path, receptor: Path, executable: Path) -> dict:
+    """Publish one complete ranking per site, or a failure with no scores."""
+    analysis = analysis.resolve()
+    with tempfile.TemporaryDirectory(prefix=".gnina-", dir=analysis) as tmp:
+        directory = Path(tmp)
+        try:
+            records, source_hashes = load_retained_records(analysis, "vina")
+            hashes = {receptor: sha256(receptor), executable: sha256(executable)}
+            files, pose_hashes = _pose_files(analysis, records, directory)
+            version = subprocess.run([str(executable), "--version"], capture_output=True,
+                                     text=True, errors="replace", timeout=30, check=True)
+            scores = []
+            with (analysis / LOG_FILE).open("w") as log:
+                log.write(version.stdout)
+                for start in range(0, len(files), BATCH_SIZE):
+                    scores.extend(_score_batch(executable, receptor, files[start:start + BATCH_SIZE], log))
+            rankings = _rank_clusters(analysis, scores)
+            if input_hashes(analysis) != source_hashes or any(
+                sha256(path) != digest for path, digest in {**hashes, **pose_hashes}.items()
+            ):
+                raise ValueError("An input changed while GNINA was running.")
+            result = {
+                "status": "completed", "scorer": "GNINA default CNN ensemble",
+                "version": version.stdout.strip() or version.stderr.strip(),
+                "executable_sha256": hashes[executable],
+                "receptor_sha256": hashes[receptor],
+                "source_input_sha256": source_hashes,
+                "source_pose_sha256": {str(path.relative_to(analysis.parent)): digest
+                                       for path, digest in pose_hashes.items()},
+                "pose_scores": scores, "clusters": rankings,
+            }
+        except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
+            result = {"status": "failed", "message": str(exc)}
+            with (analysis / LOG_FILE).open("a") as log:
+                log.write(f"\nGNINA rescoring failed: {exc}\n")
+        staged = directory / RANKING_FILE
+        staged.write_text(json.dumps(dict(result, schema_version=1), indent=2) + "\n")
+        staged.replace(analysis / RANKING_FILE)
+        return result
+
+
+def read_ranking(analysis: Path) -> tuple[dict, str | None]:
+    """Return retained cluster rankings or the reason the saved ranking is unusable."""
+    receipt = analysis / RANKING_FILE
+    if not receipt.is_file():
+        return {}, None
+    try:
+        result = json.loads(receipt.read_text())
+        if result["status"] == "failed":
+            return {}, str(result["message"])
+        scores, clusters = result["pose_scores"], result["clusters"]
+        expected = json.loads((analysis / "clustering_manifest.json").read_text())
+        if (result.get("schema_version") != 1 or result["status"] != "completed"
+                or input_hashes(analysis) != result["source_input_sha256"]
+                or len(scores) != expected["pose_count"] or len(clusters) != expected["cluster_count"]
+                or any(not isinstance(value, (int, float)) or not math.isfinite(value)
+                       or not 0.0 <= value <= 1.0 for value in scores)):
+            raise ValueError("Saved GNINA ranking differs from these retained poses.")
+        if clusters != _rank_clusters(analysis, scores):
+            raise ValueError("Saved GNINA ranking differs from its cluster scores.")
+        return {str(row["cluster_id"]): row for row in clusters}, None
+    except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+        return {}, str(exc)

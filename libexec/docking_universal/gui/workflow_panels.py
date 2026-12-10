@@ -970,6 +970,14 @@ class ScreeningSetupPanel(QtWidgets.QWidget):
                 self.cluster_preset.setToolTip(explanation)
                 self.cluster_preset.setAccessibleDescription(explanation)
         form.addRow(settings_grid)
+        self.gnina_rescore = QtWidgets.QCheckBox("Rescore poses with GNINA")
+        self.gnina_rescore.setObjectName("screening_gnina_rescore")
+        self.gnina_rescore.setToolTip(
+            "Score saved Vina poses locally and display the highest-scoring pose in each cluster in Results Review."
+        )
+        self.gnina_rescore.setEnabled(False)
+        self.gnina_rescore.hide()
+        form.addRow(self.gnina_rescore)
         for key, widget, explanation in (
                 ('stop_on_error', self.stop_on_error,
                  'Unchecked: continue other compounds and keep successful results; failures are still reported.'),

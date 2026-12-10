@@ -66,6 +66,7 @@ def main():
     parser.add_argument("--non-interactive", action="store_true")
     parser.add_argument("--check-only", action="store_true", help="validate protocol, ligand, receptor, and box without docking")
     parser.add_argument("--analysis", choices=("none", "summary", "representatives"), default="representatives", help="none: docking only; summary: cluster tables; representatives: tables plus selected PLIP/PyMOL output (default)")
+    parser.add_argument("--gnina-rescore", action="store_true", help="rank retained Vina poses locally with GNINA")
     parser.add_argument("--representatives", type=int, default=3, help="number of lowest-energy distinct pose clusters analyzed (default: 3)")
     parser.add_argument("--cluster-rmsd", type=float, default=1.5, help="cross-run symmetry-aware no-fit heavy-atom RMSD cutoff in A (default: 1.5)")
     parser.add_argument("--mk-export", default="mk_export.py")
@@ -242,6 +243,13 @@ def main():
                 raise SystemExit('AD4 map extents differ from the locked protocol; create a new AD4 protocol')
             region['ad4_grid']=actual
 
+    gnina = None
+    if args.gnina_rescore:
+        from docking_universal.services.gnina import find_gnina, rescore
+        gnina = find_gnina()
+        if engine != "vina" or args.analysis == "none" or gnina is None:
+            parser.error("--gnina-rescore requires a local GNINA executable and Vina cluster analysis")
+
     if args.check_only:
         print("Input check: PASS")
         print(f"Engine: {engine}")
@@ -385,6 +393,11 @@ def main():
             "--out", analysis, "--cluster-rmsd", args.cluster_rmsd,
             "--representatives", args.representatives, "--mk-export", args.mk_export,
         ])
+        if gnina is not None:
+            feedback('gnina', f'Rescoring Vina poses with GNINA for site {site_number}/{len(boxes)}…')
+            ranking = rescore(analysis, receptor, gnina)
+            if ranking["status"] == "failed":
+                print(f"GNINA rescoring failed for site {site_number}: {ranking['message']}", file=sys.stderr)
         if args.analysis == "representatives":
             feedback('visuals', f'Rendering representative 3D views for site {site_number}/{len(boxes)}…')
             run([

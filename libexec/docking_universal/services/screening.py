@@ -202,6 +202,8 @@ def discover_screening_artifacts(output_root: Path | str) -> list[ArtifactRecord
         ("screening_compound_manifest", "compounds/*/screen_manifest.json"),
         ("screening_scores", "compounds/*/all_scores.csv"),
         ("screening_pose_clusters", "compounds/*/pose_analysis/cluster_summary.csv"),
+        ("screening_gnina_ranking", "compounds/*/pose_analysis/gnina_ranking.json"),
+        ("screening_gnina_ranking", "compounds/*/site_*/pose_analysis/gnina_ranking.json"),
         ("screening_pose_session", "compounds/*/pose_analysis/*.pse"),
         ("screening_pose_session", "compounds/*/site_*/pose_analysis/*.pse"),
         ("screening_interaction_diagram", "compounds/*/pose_analysis/cluster_*/interactions/representative_plip2d.png"),

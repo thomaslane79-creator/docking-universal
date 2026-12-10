@@ -1490,6 +1490,7 @@ def parse_args():
     parser.add_argument("--skip-tautomers", action="store_true")
     parser.add_argument("--charge-model", default="gasteiger")
     parser.add_argument("--analysis", choices=("none", "summary", "representatives"), default="representatives")
+    parser.add_argument("--gnina-rescore", action="store_true", help="add local GNINA pose rankings to Vina screening results")
     parser.add_argument("--representatives", type=int, default=3)
     parser.add_argument("--cluster-rmsd", type=float, default=1.5, help="pose-clustering RMSD cutoff in A (default: 1.5)")
     parser.add_argument("--non-interactive", action="store_true")
@@ -1560,6 +1561,8 @@ def main():
             mode = "exploratory"
             args.protocol = None
             print("Switching to explicitly uncalibrated exploratory docking.")
+    if args.gnina_rescore and mode != "screen":
+        raise SystemExit("--gnina-rescore applies to Vina screening with a reusable protocol")
     explain_workflow(mode)
     if not args.non_interactive:
         choose_ensemble_settings(args, mode)
@@ -1578,6 +1581,10 @@ def main():
             args.engine = reconcile_protocol_engine(selected_record, args.engine)
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
+        if args.gnina_rescore:
+            from docking_universal.services.gnina import find_gnina
+            if args.engine != "vina" or args.analysis == "none" or find_gnina() is None:
+                raise SystemExit("--gnina-rescore requires a local GNINA executable and Vina cluster analysis")
         selected_type = protocol_type(selected_record)
         if not args.non_interactive:
             print_selected_protocol(selected_record)
@@ -2109,6 +2116,8 @@ def main():
             "--analysis", args.analysis, "--representatives", args.representatives,
             "--cluster-rmsd", args.cluster_rmsd, "--non-interactive",
         ]
+        if args.gnina_rescore:
+            command.append("--gnina-rescore")
         if mode == "screen":
             command += [
                 "--protocol", args.protocol,

@@ -8,7 +8,9 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from docking_universal.services.gnina import read_ranking, rescore
 from docking_universal.services.reclustering import input_hashes, load_retained_records
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -57,6 +59,58 @@ class ReclusteringTests(unittest.TestCase):
     def test_wrong_engine_is_not_relabelled(self):
         with self.assertRaisesRegex(ValueError, 'engine differs'):
             load_retained_records(self.source, 'adgpu')
+
+    def test_gnina_ranks_exact_retained_poses_and_rejects_incomplete_scores(self):
+        source = self.root / 'example_vina.pdbqt'
+        inventory = self.source / 'pose_inventory.csv'
+        with inventory.open(newline='') as stream:
+            rows = list(csv.DictReader(stream))
+        rows[1]['cluster_id'] = '1'
+        for row in rows:
+            row['source'] = str(source)
+        with inventory.open('w', newline='') as stream:
+            writer = csv.DictWriter(stream, fieldnames=rows[0])
+            writer.writeheader()
+            writer.writerows(rows)
+        (self.source / 'cluster_summary.csv').write_text(
+            'cluster_id,chemical_state,energy_rank\n1,1,1\n3,1,2\n'
+        )
+        (self.source / 'clustering_manifest.json').write_text(json.dumps(
+            {'pose_count': 3, 'cluster_count': 2, 'engine': 'vina'}
+        ))
+        self.before = input_hashes(self.source)
+        records, _hashes = load_retained_records(self.source, 'vina')
+        with source.open('w') as stream:
+            for i, record in enumerate(records, 1):
+                stream.write(f'MODEL {i}\n')
+                for xyz in record['molecule'].GetConformer().GetPositions():
+                    stream.write('ATOM  '.ljust(30) + ''.join(f'{v:8.3f}' for v in xyz) + ' C\n')
+                stream.write('ENDMDL\n')
+        calls = []
+        def scorer(command, **_kwargs):
+            if command[-1] == '--version':
+                return subprocess.CompletedProcess(command, 0, 'gnina test\n', '')
+            calls.append(command)
+            scores = {'pose_1.pdbqt': .15, 'pose_2.pdbqt': .42, 'pose_3.pdbqt': .90}
+            stdout = ''.join(f'CNNscore: {scores[Path(command[i + 1]).name]}\n'
+                             for i, value in enumerate(command) if value == '--ligand')
+            return subprocess.CompletedProcess(command, 0, stdout, '')
+
+        with patch('docking_universal.services.gnina.subprocess.run', side_effect=scorer):
+            result = rescore(self.source, self.source / 'receptor.pdb', Path(sys.executable))
+        self.assertEqual(result['status'], 'completed')
+        self.assertIn('--score_only', calls[0])
+        ranking, error = read_ranking(self.source)
+        self.assertIsNone(error)
+        self.assertEqual((ranking['3']['rank'], ranking['3']['pose_id']), (1, 3))
+        self.assertEqual((ranking['1']['rank'], ranking['1']['pose_id']), (2, 2))
+        with patch('docking_universal.services.gnina.subprocess.run',
+                   return_value=subprocess.CompletedProcess([], 0, 'CNNscore: 0.5\n', '')):
+            result = rescore(self.source, self.source / 'receptor.pdb', Path(sys.executable))
+        self.assertEqual(result['status'], 'failed')
+        ranking, error = read_ranking(self.source)
+        self.assertFalse(ranking)
+        self.assertIn('one valid CNNscore per pose', error)
 
     def test_revision_preserves_original_sdf_and_never_docks(self):
         result, out = self.run_worker()
