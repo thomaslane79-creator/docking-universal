@@ -2056,8 +2056,12 @@ if QtWidgets is not None:
             evidence_layout.setContentsMargins(margin, margin, margin, margin)
             evidence_layout.setSpacing(5 if compact else 8)
             layout = self.pocket_graph_area.layout()
-            default_height = (self.pocket_score_plot.height() + layout.spacing()
-                              + layout.itemAt(1).sizeHint().height())
+            # The text next to Show all sites can wrap under native controls.
+            # Its one-line size hint would push the last key row out of view.
+            actions = layout.itemAt(1)
+            action_height = max(actions.sizeHint().height(),
+                                actions.heightForWidth(self.pocket_graph_area.width()))
+            default_height = self.pocket_score_plot.height() + layout.spacing() + action_height
             preferred = self.settings.value("review/evidence_graph_height", default_height, type=int)
             graph_height = min(preferred, height // 2)
             splitter.setSizes([graph_height, height - graph_height])
@@ -5121,9 +5125,13 @@ if QtWidgets is not None:
                     f'{other_evidence} other {site_word} possible ligand evidence.' + selected_note)
                 self.pocket_graph_summary.setStyleSheet('QLabel {color:#754600; background:#fff1b8; padding:4px;}')
             else:
-                self.pocket_graph_summary.setText(f'Showing {shown} of {total} sites · top 5 and added sites' + selected_note
-                    if self.pocket_score_plot.added_site_ids else
-                    f'Showing {shown} of {total} sites · top 5 sites' + selected_note)
+                if shown == total:
+                    summary = '1 site' if total == 1 else f'All {total} sites'
+                elif self.pocket_score_plot.added_site_ids:
+                    summary = f'{shown} of {total} sites · includes added sites'
+                else:
+                    summary = f'Top {shown} of {total} sites'
+                self.pocket_graph_summary.setText(summary + selected_note)
                 self.pocket_graph_summary.setStyleSheet('')
 
         def _toggle_selected_site_on_graph(self):

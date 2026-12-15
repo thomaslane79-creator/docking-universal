@@ -1407,6 +1407,20 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.application.processEvents()
         self.assertFalse(results.dock_more_button.visibleRegion().isEmpty())
 
+    def test_pocket_graph_reserves_wrapped_action_height(self):
+        window = self.window
+        window.show()
+        self.application.processEvents()
+        self.assertEqual(window.pocket_graph_summary.text(), '1 site')
+        window.pocket_graph_summary.setText('Review other sites.\nSelected: P9')
+        self.application.processEvents()
+        actions = window.pocket_graph_area.layout().itemAt(1)
+        with patch.object(actions, 'heightForWidth', return_value=64):
+            window._fit_pocket_evidence_height()
+            available = window.pocket_evidence_splitter.height() - window.pocket_evidence_splitter.handleWidth()
+            needed = window.pocket_score_plot.height() + window.pocket_graph_area.layout().spacing() + 64
+            self.assertGreaterEqual(window.pocket_evidence_splitter.sizes()[0], min(needed, available // 2))
+
     def test_required_detail_and_decision_remain_visible(self):
         self.window.show()
         self.application.processEvents()
