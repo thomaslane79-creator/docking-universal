@@ -210,7 +210,7 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
         self.heading = QtWidgets.QLabel("Select a docking-box candidate to inspect its evidence.")
         self.heading.setWordWrap(True)
         self.heading.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
-        self.heading.setFixedHeight(self.heading.fontMetrics().lineSpacing() * 2)
+        self.heading.setMinimumHeight(self.heading.fontMetrics().lineSpacing() * 2)
         self.evidence_summary = QtWidgets.QFrame()
         self.evidence_summary.setObjectName("ligand_evidence_summary")
         self.evidence_summary.setStyleSheet(
@@ -244,12 +244,11 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
         self._preparation_details_window = None
         self._preparation_detail_text = ''
         summary_layout.setSpacing(4)
-        title_width = self.evidence_title.fontMetrics().horizontalAdvance('Supporting components')
-        self.evidence_header.setMinimumWidth(title_width + 26)
+        self._fit_evidence_title()
         summary_layout.addWidget(self.evidence_header)
         summary_layout.addWidget(self.heading, 1)
         self.evidence_summary.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
-        self.evidence_summary.setFixedHeight(max(self.evidence_header.height(), self.heading.height()) + 14)
+        self.evidence_summary.setMinimumHeight(max(self.evidence_header.height(), self.heading.minimumHeight()) + 14)
         self.warning = EvidenceText()
         self.warning.setReadOnly(True)
         self.warning.setFocusPolicy(QtCore.Qt.FocusPolicy.StrongFocus)
@@ -303,6 +302,9 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
         self.highlight_obstruction_button.hide()
         self.table = EvidenceSelectionTable(0, 6)
         self.table.setHorizontalHeaderLabels(("Class", "PDB", "Ligand", "Cα RMSD (Å)", "Identity", "Coverage"))
+        self._normal_row_height = self.table.verticalHeader().defaultSectionSize()
+        self.table.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Ignored)
+        self.set_compact_height(False)
         enable_table_sorting(self.table)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.SelectionMode.ExtendedSelection)
@@ -372,6 +374,25 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
         layout.addWidget(self.note)
         self.table.itemDoubleClicked.connect(self._request_ligand)
         self.table.itemSelectionChanged.connect(self._selection_changed)
+
+    def _fit_evidence_title(self) -> None:
+        # Leave the remaining width for the wrapped counts, even on narrow docks.
+        title = self.evidence_title
+        self.evidence_header.setFixedWidth(title.fontMetrics().horizontalAdvance(title.text()) + 26)
+
+    def set_compact_height(self, compact: bool) -> None:
+        # Keep two readable rows, the column headings and the horizontal scrollbar.
+        if getattr(self, '_compact_height', None) == compact:
+            return
+        self._compact_height = compact
+        header = self.table.verticalHeader()
+        row = self.table.fontMetrics().height() + 8 if compact else self._normal_row_height
+        header.setDefaultSectionSize(row)
+        self.table.setWordWrap(not compact)
+        self.table.setMinimumHeight(self.table.horizontalHeader().sizeHint().height()
+                                    + 2 * header.defaultSectionSize()
+                                    + self.table.horizontalScrollBar().sizeHint().height()
+                                    + 2 * self.table.frameWidth())
 
     def set_viewer_presentation(self, *, embedded: bool) -> None:
         """Live selection needs no load button; keep it for the companion fallback."""
@@ -573,6 +594,7 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
             self.heading.setText(self.heading.text() + f' · {len(supporting)} supporting {noun}')
         supporting_only = bool(supporting and not (local_count or related_count))
         self.evidence_title.setText('Supporting components' if supporting_only else 'Ligand evidence')
+        self._fit_evidence_title()
         self.evidence_summary.setStyleSheet(
             'QFrame#ligand_evidence_summary {background:#f1f3f5;border:1px solid #66727d;border-radius:4px;}'
             'QFrame#ligand_evidence_summary QLabel {color:#26343d;background:transparent;border:none;}'

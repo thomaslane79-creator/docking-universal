@@ -120,6 +120,28 @@ class PocketPlotTests(unittest.TestCase):
             plot.resize(axes + compact - 1, plot.height())
             self.assertTrue(plot._legend_below())
 
+    def test_compact_plot_keeps_badges_and_unscored_labels_clear_of_the_key(self):
+        plot = PocketScorePlot(top_count=5)
+        self.addCleanup(plot.close)
+        plot.set_study(SimpleNamespace(workflow_data={}), [
+            {'id': 'P1', 'evidence': {'score': 15}}, {'id': 'P2', 'evidence': {'score': 1}},
+            {'id': 'L1', 'evidence': {}},
+        ])
+        plot.set_compact_height(True)
+        plot.conflicts.add('P2')
+        plot.removed_components['P2'] = ['Sample']
+        plot.resize(320, plot.height())
+        plot.show()
+        QtWidgets.QApplication.processEvents()
+        self.assertTrue(plot._legend_below())
+        low = plot.positions()[1]
+        badge = plot.removed_component_marker_rect(low)
+        self.assertLess(badge.bottom(), plot._axis_bottom)
+        self.assertFalse(badge.intersects(plot.obstruction_marker_rect(low)))
+        self.assertEqual(plot._hit(badge.center())[0], 'P2')
+        self.assertGreater(plot._axis_bottom + plot._legend_offset(), plot._label_top(None) + 20)
+        self.assertEqual(plot._hit(QtCore.QPointF(low.x(), plot._label_top(1) + 10))[0], 'P2')
+
     def test_other_input_ligands_are_optional_in_panel_and_graph(self):
         candidate = {'id': 'P5', 'evidence': {'score': 2, 'input_ligand_evidence': {
             'status': 'verified', 'observation_count': 0, 'observations': [],

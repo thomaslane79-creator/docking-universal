@@ -233,6 +233,8 @@ class Gui:
     axis = 15
     score = 12.5
     legend = 11.25
+    compact_axis = 11
+    compact_score = 10.5
     compact_legend = 10
     legend_row = 22
     radius = 5

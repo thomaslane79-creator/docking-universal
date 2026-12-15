@@ -2050,6 +2050,7 @@ if QtWidgets is not None:
             height = splitter.height() - splitter.handleWidth()
             compact = height < 670
             self.pocket_score_plot.set_compact_height(compact)
+            self.pocket_evidence_panel.set_compact_height(compact)
             evidence_layout = self.pocket_evidence_panel.content_layout
             margin = 6 if compact else 8
             evidence_layout.setContentsMargins(margin, margin, margin, margin)

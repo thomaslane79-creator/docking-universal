@@ -24,13 +24,19 @@ if QtWidgets is not None:
                 self.activated.emit()
             super().mousePressEvent(event)
 
-    class ResultsReviewPanel(QtWidgets.QWidget):
+    class ResultsReviewPanel(QtWidgets.QScrollArea):
         """Own results-review widgets without owning scientific workflow state."""
 
         def __init__(self, renderer_status: dict, parent=None):
             super().__init__(parent)
             self.setObjectName("results_review_panel")
-            layout = QtWidgets.QVBoxLayout(self)
+            # A hidden results page must not dictate the minimum height of
+            # the entire evidence dock. Scroll only this page when needed.
+            self.setWidgetResizable(True)
+            self.setFrameShape(QtWidgets.QFrame.Shape.NoFrame)
+            content = QtWidgets.QWidget()
+            self.setWidget(content)
+            layout = QtWidgets.QVBoxLayout(content)
 
             session_row = QtWidgets.QHBoxLayout()
             self.session_status = QtWidgets.QLabel("No compound selected")

@@ -251,7 +251,7 @@ class PocketScorePlot(QtWidgets.QWidget):
 
     @property
     def _axis_bottom(self):
-        return 150 if self._compact_height else 184
+        return 114 if self._compact_height else 184
 
     def _key_space(self, size):
         metrics = QtGui.QFontMetricsF(self._plot_font(size, legend=True), self)
@@ -281,7 +281,7 @@ class PocketScorePlot(QtWidgets.QWidget):
         width = self._plot_width()
         return [QtCore.QPointF(
             40 + (index + .5) * width / len(self.points),
-            self._axis_bottom - (point[1] - lo) / span * (72 if self._compact_height else 94)
+            self._axis_bottom - (point[1] - lo) / span * (50 if self._compact_height else 94)
             if point[1] is not None else self._axis_bottom + 13,
         ) for index, point in enumerate(self.points)]
 
@@ -323,7 +323,7 @@ class PocketScorePlot(QtWidgets.QWidget):
         font = self._plot_font(Gui.compact_legend, legend=True)
         metrics = QtGui.QFontMetricsF(font)
         widest = max((metrics.horizontalAdvance(label)
-                      for _, label in self._legend_entries()), default=0) + 27
+                      for _, label in self._legend_entries()), default=0) + 23
         return 2 if self.width() >= 24 + 2 * widest else 1
 
     def paintEvent(self, event):
@@ -338,7 +338,7 @@ class PocketScorePlot(QtWidgets.QWidget):
         font.setBold(False)
         font.setPointSizeF(text(Gui.subtitle))
         painter.setFont(font)
-        axis_top = 48 if self._compact_height else 60
+        axis_top = 36 if self._compact_height else 60
         axis_bottom = self._axis_bottom
         if not self._compact_height:
             painter.drawText(12, 38, "Click a site · unscored sites are below the axis")
@@ -349,7 +349,7 @@ class PocketScorePlot(QtWidgets.QWidget):
         painter.translate(14, (axis_bottom + axis_top) / 2)
         painter.rotate(-90)
         axis_font = painter.font()
-        axis_font.setPointSizeF(text(Gui.axis))
+        axis_font.setPointSizeF(text(Gui.compact_axis if self._compact_height else Gui.axis))
         painter.setFont(axis_font)
         axis_label = f"{self.detector} score"
         metrics = painter.fontMetrics()
@@ -360,7 +360,7 @@ class PocketScorePlot(QtWidgets.QWidget):
         )
         painter.restore()
         value_font = painter.font()
-        value_font.setPointSizeF(text(Gui.score))
+        value_font.setPointSizeF(text(Gui.compact_score if self._compact_height else Gui.score))
         painter.setFont(value_font)
         for point, position in zip(self.points, self.positions()):
             identity, score, color = point
@@ -385,7 +385,7 @@ class PocketScorePlot(QtWidgets.QWidget):
                                  QtCore.Qt.AlignmentFlag.AlignCenter,
                                  f"{score:.4g}")
             # Keep unscored points clear of their labels below the axis.
-            label_top = axis_bottom + (10 if score is not None else 26)
+            label_top = self._label_top(score)
             label = self.display_labels.get(identity, identity)
             painter.drawText(QtCore.QRectF(position.x() - 32, label_top, 64, 20),
                              QtCore.Qt.AlignmentFlag.AlignCenter, label)
@@ -395,9 +395,26 @@ class PocketScorePlot(QtWidgets.QWidget):
                 self._draw_removed_component_marker(painter, self.removed_component_marker_rect(position))
         self._draw_legend(painter)
 
+    def _label_top(self, score):
+        if score is None:
+            return self._axis_bottom + 26
+        return self._axis_bottom + (4 if self._compact_height else 10)
+
+    def _legend_offset(self):
+        if not self._compact_height:
+            return 66
+        return 50 if any(score is None for _, score, _ in self.points) else 28
+
     def _adjust_plot_height(self):
         rows = math.ceil(len(self._legend_entries()) / self._legend_columns()) if self._legend_below() else 0
-        height = self._axis_bottom + (66 + rows * self._legend_row() if rows else 51)
+        if rows:
+            height = self._axis_bottom + self._legend_offset() + rows * self._legend_row()
+        else:
+            height = self._axis_bottom + 51
+            # The side key may have more rows than the short axis can hold.
+            entries = self._legend_entries()
+            if entries:
+                height = max(height, 78 + (len(entries) - 1) * self._legend_row() + 10)
         if self.height() != height:
             self.setFixedHeight(height)
             self.layoutHeightChanged.emit(height)
@@ -415,13 +432,14 @@ class PocketScorePlot(QtWidgets.QWidget):
         painter.setFont(self._plot_font(size, legend=True))
         x = 12 if below else 40 + self._plot_width() + 20
         painter.setPen(QtGui.QColor(Common.axis))
-        painter.drawText(QtCore.QPointF(x, self._axis_bottom + 56 if below else 55), 'Key')
+        if not (below and self._compact_height):
+            painter.drawText(QtCore.QPointF(x, self._axis_bottom + 56 if below else 55), 'Key')
         columns = self._legend_columns() if below else 1
         rows = math.ceil(len(entries) / columns)
         row_height = self._legend_row()
         for index, (kind, label) in enumerate(entries):
             item_x = x + (index // rows) * ((self.width() - 24) / columns) if below else x
-            baseline = (self._axis_bottom + 76 + (index % rows) * row_height) if below else 78 + index * row_height
+            baseline = (self._axis_bottom + self._legend_offset() + 10 + (index % rows) * row_height) if below else 78 + index * row_height
             center = QtCore.QPointF(item_x + 5, baseline - 5)
             if kind in ('ligand', 'support'):
                 color = LIGAND_EVIDENCE_COLOR if kind == 'ligand' else SUPPORTING_COMPONENT_COLOR
@@ -452,17 +470,18 @@ class PocketScorePlot(QtWidgets.QWidget):
         painter.drawPolygon(QtGui.QPolygonF(points))
         painter.restore()
 
-    @staticmethod
-    def obstruction_marker_rect(position):
-        return QtCore.QRectF(position.x() + 18, position.y() - 9, 18, 18)
+    def obstruction_marker_rect(self, position):
+        size = 14 if self._compact_height else 18
+        left = position.x() + (16 if self._compact_height else 18)
+        return QtCore.QRectF(left, position.y() - size / 2, size, size)
 
     def removed_component_marker_rect(self, position):
-        # Stack with the obstruction marker; flip above near the axis so the
-        # warning cannot cover the candidate label or unscored area.
-        top = position.y() + 12
-        if top > 162:
-            top = position.y() - 30
-        return QtCore.QRectF(position.x() + 18, top, 18, 18)
+        # Stack the badges and flip above the point near the actual x axis.
+        badge = self.obstruction_marker_rect(position)
+        offset = badge.height() + 3
+        if badge.bottom() + offset > self._axis_bottom - 4:
+            offset = -offset
+        return badge.translated(0, offset)
 
     @staticmethod
     def _draw_removed_component_marker(painter, rect):
@@ -492,7 +511,7 @@ class PocketScorePlot(QtWidgets.QWidget):
 
     def _hit(self, position):
         for point, center in zip(self.points, self.positions()):
-            label_top = self._axis_bottom + (10 if point[1] is not None else 26)
+            label_top = self._label_top(point[1])
             label = QtCore.QRectF(center.x() - 32, label_top - 4, 64, 28)
             warning = point[0] in self.conflicts and self.obstruction_marker_rect(center).contains(position)
             removed = point[0] in self.removed_components and self.removed_component_marker_rect(center).contains(position)

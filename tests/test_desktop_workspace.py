@@ -1382,6 +1382,31 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.window._fit_workspace_to_display(QtCore.QSize(1920, 1040))
         self.assertEqual(self.window.minimumSize(), QtCore.QSize(1100, 700))
 
+    def test_1080p_review_footer_fits_even_with_tall_results_page(self):
+        from docking_universal.gui.qt import QtCore
+
+        window = self.window
+        window.show()
+        results = window.results_review_panel
+        results.set_viewer_presentation(embedded=False)
+        window.pocket_evidence_panel.set_viewer_presentation(embedded=True)
+        for width, height in ((1920, 1040), (1536, 824), (1280, 680)):
+            with self.subTest(available=(width, height)):
+                window._fit_workspace_to_display(QtCore.QSize(width, height))
+                window.resize(min(width, 1725), min(height - 30, 970))
+                self.application.processEvents()
+                footer = window.pocket_evidence_actions
+                self.assertTrue(footer.isVisible())
+                self.assertLess(footer.mapTo(window, footer.rect().bottomLeft()).y(),
+                                window.statusBar().mapTo(window, QtCore.QPoint()).y())
+                self.assertFalse(window.pocket_evidence_panel.render_2d_button.visibleRegion().isEmpty())
+
+        window.right_review_stack.setCurrentWidget(results)
+        self.application.processEvents()
+        results.ensureWidgetVisible(results.dock_more_button)
+        self.application.processEvents()
+        self.assertFalse(results.dock_more_button.visibleRegion().isEmpty())
+
     def test_required_detail_and_decision_remain_visible(self):
         self.window.show()
         self.application.processEvents()
