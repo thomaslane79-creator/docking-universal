@@ -87,6 +87,18 @@ class RunReportsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'Cannot verify'):
             require_matching_methods(self.runs)
 
+    def test_full_merge_does_not_mix_engine_scores_with_gnina(self):
+        run = self.runs[1]
+        path = run / 'study_manifest.json'
+        manifest = json.loads(path.read_text())
+        manifest['pose_ranking'] = 'gnina'
+        path.write_text(json.dumps(manifest))
+        ranking = run / 'compounds' / 'ligand' / 'pose_analysis' / 'gnina_ranking.json'
+        ranking.parent.mkdir(parents=True, exist_ok=True)
+        ranking.write_text(json.dumps({'status': 'completed', 'executable_sha256': 'local-gnina'}))
+        with self.assertRaisesRegex(ValueError, 'do not have exactly matching'):
+            require_matching_methods(self.runs)
+
     def test_selector_offers_all_modes_and_disables_incompatible_merge(self):
         from docking_universal.gui.qt import QtCore, QtWidgets
         from docking_universal.gui.run_report_selector import RunReportSelector

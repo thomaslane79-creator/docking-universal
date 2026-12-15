@@ -19,25 +19,14 @@ from uuid import uuid4
 from ..gui.qt import QtCore, QtWidgets
 from .pymol_adapter import RegisteredStructure
 from .selections import Selection
-from .scene_style import SELECTED_BOX_RADIUS, expand_scene_clipping, hide_pocket_objects, show_removed_residue_markers
-from ..pocket_metadata import POCKET_COLOR_RGB
+from .scene_style import (
+    POCKET_RGB, SELECTED_BOX_RADIUS, expand_scene_clipping, hide_pocket_objects,
+    set_pocket_color, show_removed_residue_markers,
+)
+from ..figure_drawing import pymol_color, stroke, text as font_size
+from ..figure_theme import Common, Scene
+from ..pose_visuals import REPORT_POSE_COLORS
 
-
-POCKET_RGB = {
-    "red": (1.0, 0.0, 0.0), "marine": (0.0, 0.5, 1.0),
-    "gold": (1.0, 0.65, 0.0), "magenta": (1.0, 0.0, 1.0),
-    "cyan": (0.0, 1.0, 1.0), "orange": (1.0, 0.5, 0.0),
-    "violet": (0.56, 0.37, 0.6), "yellow": (1.0, 1.0, 0.0),
-    "green": (0.0, 1.0, 0.0),
-    "du_report_unscored": (0.4, 0.447, 0.49),
-    **POCKET_COLOR_RGB,
-}
-
-
-def _set_pocket_color(cmd, color, selection):
-    if color in POCKET_COLOR_RGB or color == 'du_report_unscored':
-        cmd.set_color(color, POCKET_RGB[color])
-    cmd.color(color, selection)
 
 # Display-only rolling probe: rounds the bead-union envelope without changing
 # grid coordinates/radii. This is not a molecular solvent/cavity measurement.
@@ -360,7 +349,7 @@ class EmbeddedPymolAdapter:
             self.cmd.select_list(selection, name, [idx for group in groups.values() for idx in group], mode='index')
             self.cmd.hide('everything', name)
             self.cmd.show('cartoon', f'{name} and polymer')
-            self.cmd.set('cartoon_color', 'gray70', name)
+            self.cmd.set('cartoon_color', Scene.receptor, name)
             groups_to_show = []
             for index, (alt, indices) in enumerate(groups.items()):
                 if not indices:
@@ -402,7 +391,7 @@ class EmbeddedPymolAdapter:
                 self.cmd.disable(existing)
             self.cmd.hide('everything', name)
             self.cmd.color('atomic', name)
-            self.cmd.set('cartoon_color', 'gray70', name)
+            self.cmd.set('cartoon_color', Scene.receptor, name)
             self.cmd.show('cartoon', f'{name} and polymer')
             components = f'{name} and not polymer and not solvent'
             self.cmd.color('orange', f'({components}) and elem C')
@@ -550,7 +539,7 @@ class EmbeddedPymolAdapter:
         self.cmd.set("internal_feedback", 0)
         self.cmd.set("orthoscopic", 1)
         self.cmd.set("opaque_background", 1)
-        self.cmd.bg_color("white")
+        self.cmd.bg_color(pymol_color(Common.background))
         return self.session_id
 
     def register_structure(self, structure: RegisteredStructure) -> dict[str, Any]:
@@ -562,7 +551,7 @@ class EmbeddedPymolAdapter:
         self.cmd.load(str(structure.path.resolve()), structure.object_name)
         self.cmd.hide("everything", structure.object_name)
         self.cmd.show("cartoon", structure.object_name)
-        self.cmd.color("gray70", structure.object_name)
+        self.cmd.color(Scene.receptor, structure.object_name)
         self.structures[structure.object_name] = structure
         self._frame_whole_protein()
         self.widget.update()
@@ -588,8 +577,8 @@ class EmbeddedPymolAdapter:
             self.cmd.set_view(view)
         self.cmd.hide("everything", object_name)
         self.cmd.show("surface", object_name)
-        self.cmd.set("transparency", 0.32, object_name)
-        _set_pocket_color(self.cmd, color, object_name)
+        self.cmd.set("transparency", Scene.surface_transparency, object_name)
+        set_pocket_color(self.cmd, color, object_name)
         self.pockets[object_name] = retained
         self.expand_scene_clipping()
         self.widget.update()
@@ -881,22 +870,25 @@ class EmbeddedPymolAdapter:
 
     def show_multiple_review_poses(self, selections):
         """Overlay exact retained SDF records sharing one receptor coordinate frame."""
+        from ..services.pose_interactions import pose_sources
         groups = {}
+        sources = {}
         receptors = []
         for root, pose_id in selections:
             root = Path(root).resolve()
             if int(pose_id) < 1:
                 raise ValueError('Pose IDs must be positive.')
-            groups.setdefault(root, set()).add(int(pose_id))
-            receptor = root / 'receptor.pdb'
+            path, receptor, source_index = pose_sources(root, int(pose_id))
+            sources[(root, int(pose_id))] = (path, source_index)
+            groups.setdefault(path, set()).add(source_index)
             if not receptor.is_file():
                 raise FileNotFoundError(f'Receptor is missing: {receptor}')
             receptors.append(receptor)
         if not groups or len({hashlib.sha256(path.read_bytes()).hexdigest() for path in receptors}) != 1:
             raise ValueError('Selected poses must share the same retained receptor.')
         blocks = {}
-        for root, wanted in groups.items():
-            with (root / 'all_poses.sdf').open(encoding='utf-8', errors='strict') as source:
+        for path, wanted in groups.items():
+            with path.open(encoding='utf-8', errors='strict') as source:
                 record, number = [], 1
                 for line in source:
                     if line.strip() == '$$$$':
@@ -904,13 +896,13 @@ class EmbeddedPymolAdapter:
                             block = ''.join(record)
                             if 'M  END' not in block:
                                 raise ValueError(f'Pose {number} has an invalid SDF record.')
-                            blocks[(root, number)] = block.split('M  END', 1)[0] + 'M  END\n'
-                            if all((root, pose) in blocks for pose in wanted):
+                            blocks[(path, number)] = block.split('M  END', 1)[0] + 'M  END\n'
+                            if all((path, pose) in blocks for pose in wanted):
                                 break
                         record, number = [], number + 1
                     else:
                         record.append(line)
-            if not all((root, pose) in blocks for pose in wanted):
+            if not all((path, pose) in blocks for pose in wanted):
                 raise ValueError('One or more selected poses are absent from the retained SDF.')
         self.clear_linked_contacts()
         previous_view = self.cmd.get_view()
@@ -930,11 +922,11 @@ class EmbeddedPymolAdapter:
                 self.cmd.load(str(receptors[0]), 'du_linked_receptor', zoom=0)
                 self.cmd.hide('everything', 'du_linked_receptor')
                 self.cmd.show('cartoon', 'du_linked_receptor')
-                self.cmd.color('gray70', 'du_linked_receptor and elem C')
-            colors = ('red', 'marine', 'orange', 'magenta', 'cyan', 'yellow', 'salmon', 'violet')
+                self.cmd.color(Scene.receptor, 'du_linked_receptor and elem C')
+            colors = tuple(map(pymol_color, Common.ranks + (Common.experimental,))) + Scene.extra_poses
             for index, (root, pose_id) in enumerate(selections):
                 name = f'du_multi_pose_{index + 1}'
-                self.cmd.read_molstr(blocks[(Path(root).resolve(), int(pose_id))], name)
+                self.cmd.read_molstr(blocks[sources[(Path(root).resolve(), int(pose_id))]], name)
                 self.cmd.show('sticks', name)
                 self.cmd.color(colors[index % len(colors)], name + ' and elem C')
             self.cmd.set('scene_buttons', 0)
@@ -977,12 +969,13 @@ class EmbeddedPymolAdapter:
                 self.cmd.load(str(receptor), "du_linked_receptor", zoom=0)
                 self.cmd.hide("everything", "du_linked_receptor")
                 self.cmd.show("cartoon", "du_linked_receptor")
-                self.cmd.color("gray70", "du_linked_receptor and elem C")
+                self.cmd.color(Scene.receptor, "du_linked_receptor and elem C")
             self.cmd.enable("du_linked_receptor")
             self.cmd.delete("du_review_pose")
             self.cmd.load(str(ligand), "du_review_pose", zoom=0)
             self.cmd.show("sticks", "du_review_pose")
-            self.cmd.color(ligand_color, "du_review_pose and elem C")
+            pose_color = REPORT_POSE_COLORS.get(ligand_color, ligand_color)
+            self.cmd.color(pymol_color(pose_color), "du_review_pose and elem C")
             self.cmd.enable("du_review_pose")
             self.cmd.delete("du_ligand_highlight")
             if highlight:
@@ -1167,9 +1160,9 @@ class EmbeddedPymolAdapter:
                     if not hasattr(self, '_pocket_surface_styles'):
                         self._pocket_surface_styles = {}
                     self._pocket_surface_styles[name] = POCKET_SURFACE_STYLE
-                _set_pocket_color(self.cmd, colors[int(rank)], name)
+                set_pocket_color(self.cmd, colors[int(rank)], name)
                 self.cmd.show('surface', name)
-                self.cmd.set('transparency', 0.32, name)
+                self.cmd.set('transparency', Scene.surface_transparency, name)
                 self.cmd.set('two_sided_lighting', 1)
                 self.cmd.enable(name)
                 rendered.append(name)
@@ -1446,10 +1439,10 @@ class EmbeddedPymolAdapter:
             return bool(visible)
         self.cmd.label(selection, repr(f"{residue['name']} {residue['chain']}:{residue['number']}") if visible else '""')
         (self.cmd.show if visible else self.cmd.hide)('labels', selection)
-        self.cmd.set('label_color', 'black', 'du_linked_receptor')
-        self.cmd.set('label_size', 22, 'du_linked_receptor')
+        self.cmd.set('label_color', pymol_color(Common.ink), 'du_linked_receptor')
+        self.cmd.set('label_size', font_size(22), 'du_linked_receptor')
         self.cmd.set('label_font_id', 7, 'du_linked_receptor')
-        self.cmd.set('label_outline_color', 'white', 'du_linked_receptor')
+        self.cmd.set('label_outline_color', pymol_color(Common.background), 'du_linked_receptor')
         # The interactive depth-test switch is global in the native renderer.
         # Save/restore it explicitly; object-level label style remains scoped.
         self.cmd.set('float_labels', 1)
@@ -1502,7 +1495,7 @@ class EmbeddedPymolAdapter:
                     b = tuple(start[i] + t1 * (end[i] - start[i]) for i in range(3))
                     # Cylinders stay legible on drivers that clamp GL line width
                     # to one pixel. Colors/endpoints remain those from PLIP.
-                    lines.extend([cgo.CYLINDER, *a, *b, 0.12, *rgb, *rgb])
+                    lines.extend([cgo.CYLINDER, *a, *b, stroke(Scene.live_contact_radius), *rgb, *rgb])
         if lines:
             # state=0 (PyMOL's default) APPENDS a geometry state. The viewer
             # stays on state 1, making type toggles appear all-or-none. Replace
@@ -1558,13 +1551,13 @@ class EmbeddedPymolAdapter:
         offsets = ((3.0, 2.5), (-3.0, 2.5), (3.0, -2.5), (-3.0, -2.5),
                    (0.0, 3.5), (0.0, -3.5), (4.0, 0.5), (-4.0, 0.5))
         offset = offsets[int(hashlib.sha256(name.encode()).hexdigest()[:8], 16) % len(offsets)]
-        self.cmd.set('label_color', 'black', name)
+        self.cmd.set('label_color', pymol_color(Common.ink), name)
         self.cmd.set('label_font_id', 7, name)
-        self.cmd.set('label_size', 25, name)
-        self.cmd.set('label_bg_color', 'white', name)
+        self.cmd.set('label_size', font_size(25), name)
+        self.cmd.set('label_bg_color', pymol_color(Common.background), name)
         self.cmd.set('label_bg_transparency', 0.15, name)
         self.cmd.set('label_padding', [0.16, 0.12, 0], name)
-        self.cmd.set('label_outline_color', 'white', name)
+        self.cmd.set('label_outline_color', pymol_color(Common.background), name)
         self.cmd.set('label_position', [offset[0], offset[1], 2.0], name)
         self.cmd.set('label_connector', 0, name)
         self.cmd.set('float_labels', 1)
@@ -1606,8 +1599,8 @@ class EmbeddedPymolAdapter:
                     # Deposited experimental ligands are green everywhere.
                     # Selection is conveyed by the active sticks, not by
                     # changing the molecule's scientific identity color.
-                    self.cmd.color("green", f"{name} and elem C")
-                    self.cmd.set("stick_radius", 0.32, name)
+                    self.cmd.color(pymol_color(Common.evidence), f"{name} and elem C")
+                    self.cmd.set("stick_radius", stroke(Scene.live_ligand_radius), name)
                 self.cmd.enable(name)
                 names.append(name)
         finally:

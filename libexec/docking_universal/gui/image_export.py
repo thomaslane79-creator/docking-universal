@@ -4,6 +4,8 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import json
 
+from ..figure_theme import Common, Gui
+from ..figure_drawing import gap as spacing, text as font_size
 from .qt import QtCore, QtGui, QtWidgets
 
 
@@ -167,10 +169,12 @@ def paired_export(view, viewer, legend, *, ray=False):
     scene = capture_pymol_image(viewer, ray=ray)
     height = scene.height()
     left = diagram.image.scaledToHeight(height, QtCore.Qt.TransformationMode.SmoothTransformation)
-    gap, margin = 28, 28
+    gap = margin = spacing(Gui.export_gap)
     width = left.width() + scene.width() + gap + 2 * margin
     font = QtGui.QFont()
-    font.setPixelSize(22)
+    if Common.font_family:
+        font.setFamily(Common.font_family)
+    font.setPixelSize(round(font_size(Gui.export_text, legend=True)))
     metrics = QtGui.QFontMetrics(font)
     basis = ('Experimental structure — PLIP contacts from deposited coordinates; not a docked pose.'
              if view.experimental else
@@ -184,7 +188,7 @@ def paired_export(view, viewer, legend, *, ray=False):
     # A clean, color-matched key for only the contact types currently shown in 3D.
     key_items, x, y = [], margin, margin
     for name, color in legend:
-        item_width = metrics.horizontalAdvance(name) + 54
+        item_width = metrics.horizontalAdvance(name) + 26 + gap
         if x + item_width > width - margin and x > margin:
             x, y = margin, y + metrics.height() + 12
         key_items.append((name, color, x, y))
@@ -192,10 +196,10 @@ def paired_export(view, viewer, legend, *, ray=False):
     legend_height = y + metrics.height() + margin
     image = QtGui.QImage(width, caption_height + height + legend_height,
                          QtGui.QImage.Format.Format_ARGB32)
-    image.fill(QtGui.QColor('white'))
+    image.fill(QtGui.QColor(Common.background))
     painter = QtGui.QPainter(image)
     painter.setFont(font)
-    painter.setPen(QtGui.QColor('black'))
+    painter.setPen(QtGui.QColor(Common.ink))
     painter.drawText(QtCore.QRect(margin, margin, width - 2 * margin, caption_height - margin),
                      QtCore.Qt.TextFlag.TextWordWrap, caption)
     painter.drawImage(margin, caption_height, left)

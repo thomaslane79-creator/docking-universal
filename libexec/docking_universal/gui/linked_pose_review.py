@@ -11,6 +11,8 @@ import xml.etree.ElementTree as ET
 
 from .qt import QtCore, QtGui, QtWidgets
 from .results_review import InteractionDiagramLabel
+from ..figure_theme import Gui
+from ..figure_drawing import stroke
 from ..pose_visuals import approved_interaction_diagram, cluster_color, retained_pose_color, read_pose_view
 from ..plip_sites import retained_binding_site
 
@@ -200,7 +202,7 @@ class FittedDiagramLabel(InteractionDiagramLabel):
         # Painting and clicking use precisely the same rectangles.
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-        painter.setPen(QtGui.QPen(QtGui.QColor('#466a87'), 1.0))
+        painter.setPen(QtGui.QPen(QtGui.QColor(Gui.click_outline), stroke(1)))
         painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
         for _, rect in self.residue_boxes():
             painter.drawRoundedRect(rect, 2, 2)

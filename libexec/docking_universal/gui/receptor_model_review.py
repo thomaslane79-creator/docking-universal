@@ -1,5 +1,6 @@
 """Explicit model-change review; the host owns preview verification and execution."""
 from .qt import QtCore, QtWidgets
+from ..figure_theme import Gui
 from .navigation_table import enable_table_sorting, numeric_cell
 
 
@@ -616,8 +617,8 @@ class ReceptorModelReviewDialog(QtWidgets.QDialog):
                 'Return the embedded PyMOL viewer to the workspace to compare conformations.')
             return
         source = Path(self._alternate_source)
-        colors = {'': '#687984'}
-        palette = ('#187eb8', '#bd5724', '#8461ba', '#368366')
+        colors = {'': Gui.alternate_common}
+        palette = Gui.alternates
         for index, entry in enumerate(row['alternate_locations']):
             colors[entry['altloc']] = palette[index % len(palette)]
         dialog = QtWidgets.QDialog(self)

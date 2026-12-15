@@ -3,10 +3,9 @@ import path from 'node:path';
 
 const outputRoot = process.argv[2];
 const assetsRoot = process.argv[3];
-const contactColors = JSON.parse(process.argv[4] || 'null');
-if (!outputRoot || !assetsRoot || !contactColors) {
-  throw new Error('usage: build_page.mjs OUTPUT_ROOT ASSETS_ROOT CONTACT_COLORS_JSON');
-}
+const theme = JSON.parse(fs.readFileSync(path.join(outputRoot, 'theme.json'), 'utf8'));
+const contactColors = theme.colors;
+const escapeLabel = text => text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
 
 fs.mkdirSync(outputRoot, {recursive: true});
 for (const name of [
@@ -16,12 +15,12 @@ for (const name of [
   fs.copyFileSync(path.join(assetsRoot, name), path.join(outputRoot, name));
 }
 const actualPose = fs.readFileSync(path.join(outputRoot, 'actual-pose-base.json'), 'utf8');
-fs.writeFileSync(path.join(outputRoot, 'actual-pose-data.js'), `window.actualPoseScene = ${actualPose};\n`);
+fs.writeFileSync(path.join(outputRoot, 'actual-pose-data.js'), `window.figureTheme = ${JSON.stringify(theme)}; window.actualPoseScene = ${actualPose};\n`);
 
 const html = `<!doctype html>
 <html><head><meta charset="utf-8"><style>
-html,body{margin:0;background:#fff;font-family:Arial,sans-serif}
-#wrap{width:1200px;height:900px;position:relative;overflow:hidden;background:#fff}
+html,body{margin:0;background:${theme.background};font-family:${theme.font},sans-serif}
+#wrap{width:1200px;height:900px;position:relative;overflow:hidden;background:${theme.background}}
 #draw-area{width:1200px;height:900px;display:block}
 #status{position:absolute;left:14px;top:12px;color:#555;font:14px Arial}
 </style></head><body><div id="wrap"><div id="status">Rendering locally…</div><svg id="draw-area"></svg></div>
@@ -42,14 +41,14 @@ fs.writeFileSync(path.join(outputRoot, 'index.html'), html);
 
 const actualHtml = `<!doctype html>
 <html><head><meta charset="utf-8"><style>
-html,body{margin:0;background:#fff;font-family:Arial,sans-serif}
-#wrap{width:920px;height:620px;position:relative;overflow:hidden;background:#fff}
+html,body{margin:0;background:${theme.background};font-family:${theme.font},sans-serif}
+#wrap{width:920px;height:620px;position:relative;overflow:hidden;background:${theme.background}}
 #draw-area{width:920px;height:565px;display:block}
-#legend{position:absolute;z-index:2;left:50%;bottom:10px;transform:translateX(-50%);padding:7px 10px;border:1px solid #d9e2f3;border-radius:7px;background:#f7f9fd;color:#355a93;display:flex;gap:18px;align-items:center;white-space:nowrap;font:13px Arial}
-.hbond{display:inline-block;width:28px;border-top:2px dashed ${contactColors.hydrogen_bond};margin-right:6px;vertical-align:middle}
-.hydro{display:inline-block;width:28px;border-top:2px solid ${contactColors.hydrophobic_interaction};margin-right:6px;vertical-align:middle}
-.pipi{display:inline-block;width:28px;border-top:3px double ${contactColors.pi_stack};margin-right:6px;vertical-align:middle}
-</style></head><body><div id="wrap"><svg id="draw-area"></svg><div id="legend"><span id="hbond-legend"><i class="hbond"></i>Hydrogen bond</span><span id="hydro-legend"><i class="hydro"></i>Hydrophobic contact</span><span id="pi-legend"><i class="pipi"></i>π–π stacking</span></div></div>
+#legend{position:absolute;z-index:2;left:50%;bottom:10px;transform:translateX(-50%);padding:7px 10px;border:1px solid ${theme.legendBorder};border-radius:7px;background:${theme.legendBackground};color:${theme.legendColor};display:flex;gap:${theme.legendGap}px;align-items:center;white-space:nowrap;font:${theme.legendSize}px ${theme.font}}
+.hbond{display:inline-block;width:28px;border-top:${theme.legendLine}px dashed ${contactColors.hydrogen_bond};margin-right:6px;vertical-align:middle}
+.hydro{display:inline-block;width:28px;border-top:${theme.legendLine}px solid ${contactColors.hydrophobic_interaction};margin-right:6px;vertical-align:middle}
+.pipi{display:inline-block;width:28px;border-top:${theme.legendDouble}px double ${contactColors.pi_stack};margin-right:6px;vertical-align:middle}
+</style></head><body><div id="wrap"><svg id="draw-area"></svg><div id="legend"><span id="hbond-legend"><i class="hbond"></i>${escapeLabel(theme.labels.hydrogen_bond)}</span><span id="hydro-legend"><i class="hydro"></i>${escapeLabel(theme.labels.hydrophobic_interaction)}</span><span id="pi-legend"><i class="pipi"></i>${escapeLabel(theme.labels.pi_stack)}</span></div></div>
 <script src="d3.min.js"></script><script src="fraction.min.js"></script>
 <script src="smiles-drawer.min.js"></script><script src="interaction-drawer.js"></script>
 <script src="actual-pose-data.js"></script><script src="plip-conversion-data.js"></script><script src="hydrophobic-layout-data.js"></script><script src="residue-scale.js"></script><script src="pack-scene.js"></script><script>
@@ -217,8 +216,9 @@ try {
   // Static diagrams never use circle representations. Their alternate-label
   // placement can fail at larger fonts even though the actual drawing is valid.
   const drawer = new window.InteractionDrawerClass('draw-area', {
-    allowInteraction:false, ...window.poseDiagramStyle,
+    allowInteraction:false, ...window.poseDiagramStyle, fontFamily:window.figureTheme.font,
     colors: {
+      DEFAULT: window.figureTheme.ink, C: window.figureTheme.ink,
       atomPairInteractions: '${contactColors.hydrogen_bond}',
       hydrophobicContacts: '${contactColors.hydrophobic_interaction}',
       piStackings: '${contactColors.pi_stack}',
@@ -261,17 +261,17 @@ try {
     const inkCenter = weight ? (moment / weight - baseline) / scale : 0;
     const inkWidth = (metrics.actualBoundingBoxLeft + metrics.actualBoundingBoxRight) / scale;
     const halfHeight = Math.max(metrics.actualBoundingBoxAscent / scale + inkCenter,
-                                metrics.actualBoundingBoxDescent / scale - inkCenter) + 0.8;
+                                metrics.actualBoundingBoxDescent / scale - inkCenter) + window.figureTheme.padding[1];
     const frame = document.createElementNS(label.namespaceURI, 'rect');
     frame.setAttribute('class', 'pose-residue-label');
-    frame.setAttribute('x', cx - inkWidth / 2 - 1.4);
+    frame.setAttribute('x', cx - inkWidth / 2 - window.figureTheme.padding[0]);
     frame.setAttribute('y', cy - halfHeight);
-    frame.setAttribute('width', inkWidth + 2.8);
+    frame.setAttribute('width', inkWidth + 2 * window.figureTheme.padding[0]);
     frame.setAttribute('height', halfHeight * 2);
-    frame.setAttribute('rx', 1.1);
-    frame.setAttribute('fill', 'white');
+    frame.setAttribute('rx', window.figureTheme.radius);
+    frame.setAttribute('fill', window.figureTheme.background);
     frame.setAttribute('stroke', style.fill);
-    frame.setAttribute('stroke-width', 0.35);
+    frame.setAttribute('stroke-width', window.figureTheme.outline);
     label.before(frame);
     label.style.textAnchor = 'start';
     label.style.dominantBaseline = 'alphabetic';

@@ -1,9 +1,9 @@
 // Deterministic placement using padded atom labels, sampled bonds and contours.
 window.packScene = function(scene) {
   const context=document.createElement('canvas').getContext('2d');
-  const textSize = window.poseDiagramStyle?.textSize || 6.5;
+  const textSize = window.poseDiagramStyle.textSize;
   const textHeight = textSize + 3.5;
-  context.font=textSize+'px Arial';
+  context.font=textSize+'px '+window.figureTheme.font;
   const textWidth=text=>context.measureText(text).width;
   const rect = (x,y,w,h)=>({l:x-w/2,r:x+w/2,t:y-h/2,b:y+h/2});
   const hit=(a,b)=>a.l<b.r && b.l<a.r && a.t<b.b && b.t<a.b;

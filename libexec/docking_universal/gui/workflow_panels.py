@@ -6,7 +6,8 @@ from dataclasses import dataclass
 import sys
 
 from .qt import QtCore, QtWidgets
-from .protocol_help import SETTINGS_HELP, INLINE_HELP, settings_guide_html
+from .protocol_help import (INLINE_HELP, POSE_RANKING_GUIDE, POSE_RANKING_HINTS,
+                            SETTINGS_HELP, settings_guide_html)
 from .explanations import ExplanationLabel, ExplanationWindow
 from .navigation_table import enable_table_sorting, numeric_cell
 from ..reproducibility import DOCKING_REPRODUCIBILITY_NOTICE
@@ -111,9 +112,11 @@ class StudySetupPanel(QtWidgets.QWidget):
         self.site_guidance_note = ExplanationLabel(
             'Starting point only. Review and approve one or more docking regions.',
             'Choosing docking regions',
-            "This is a starting point, not the final docking location. "
-            "After review, choose one or more docking regions here or elsewhere, "
-            "including sites supported by other structures."
+            "Use a selected bound ligand when you want to examine its known site. "
+            "Related PDB ligands can suggest sites when your input has no suitable ligand. "
+            "Run pocket prediction when you want to look for additional sites on the prepared receptor.\n\n"
+            "Review the evidence and approve the regions you want to dock. "
+            "A broad box can cover more than one plausible placement."
         )
         self.site_guidance_note.setWordWrap(True)
         self.site_mode.setToolTip(self.site_guidance_note.details_text)
@@ -969,15 +972,32 @@ class ScreeningSetupPanel(QtWidgets.QWidget):
             if key == 'cluster_rmsd':
                 self.cluster_preset.setToolTip(explanation)
                 self.cluster_preset.setAccessibleDescription(explanation)
-        form.addRow(settings_grid)
-        self.gnina_rescore = QtWidgets.QCheckBox("Rescore poses with GNINA")
-        self.gnina_rescore.setObjectName("screening_gnina_rescore")
-        self.gnina_rescore.setToolTip(
-            "Score saved Vina poses locally and display the highest-scoring pose in each cluster in Results Review."
+        self.pose_ranking = QtWidgets.QComboBox()
+        self.pose_ranking.setObjectName("screening_pose_ranking")
+        self.pose_ranking.addItem("Vina + GNINA (default)", "gnina")
+        self.pose_ranking.addItem("Vina + Boltz-2 + GNINA", "consensus")
+        self.pose_ranking.addItem("Docking engine scores", "engine")
+        self.preferred_pose_ranking = "gnina"
+        self.pose_ranking.activated.connect(
+            lambda: setattr(self, "preferred_pose_ranking", self.pose_ranking.currentData())
         )
-        self.gnina_rescore.setEnabled(False)
-        self.gnina_rescore.hide()
-        form.addRow(self.gnina_rescore)
+        self.pose_ranking.setEnabled(False)
+        self.pose_ranking.setToolTip("Choose how to rank saved poses or add a new source of poses.")
+        self.pose_ranking.setMaximumWidth(330)
+        self.pose_ranking_note = ExplanationLabel(
+            POSE_RANKING_HINTS["gnina"], "Choosing a pose ranking", POSE_RANKING_GUIDE
+        )
+        self.pose_ranking_note.setObjectName("screening_explain_pose_ranking")
+        self.pose_ranking.currentIndexChanged.connect(
+            lambda _: self.pose_ranking_note.setText(POSE_RANKING_HINTS[self.pose_ranking.currentData()])
+        )
+        ranking_label = QtWidgets.QLabel("Pose ranking")
+        ranking_label.setBuddy(self.pose_ranking)
+        ranking_row = settings_grid.rowCount()
+        settings_grid.addWidget(ranking_label, ranking_row, 0, QtCore.Qt.AlignmentFlag.AlignTop)
+        settings_grid.addWidget(self.pose_ranking, ranking_row, 1, QtCore.Qt.AlignmentFlag.AlignTop)
+        settings_grid.addWidget(self.pose_ranking_note, ranking_row, 2)
+        form.addRow(settings_grid)
         for key, widget, explanation in (
                 ('stop_on_error', self.stop_on_error,
                  'Unchecked: continue other compounds and keep successful results; failures are still reported.'),

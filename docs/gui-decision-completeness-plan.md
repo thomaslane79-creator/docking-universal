@@ -386,8 +386,11 @@ correctness, safety, crash, or acceptance blocker.
 The user prioritized the December 10 GNINA pilot after the fixed-pose
 cross-docking comparison. Screening can request GNINA analysis of retained
 Vina poses. Results Review presents the GNINA representative alongside the
-Vina rank. The pilot runs in a separate test checkout. A larger independent
-comparison will inform a default change.
+Vina rank. The user approved GNINA ranking as the available default for Vina
+screening and a separate Vina and Boltz-2 option on December 13. Both modes
+use local GNINA scoring. The full PoseX comparison continues independently.
+The screening ranking control explains the quick and combined options in place.
+Site selection and protocol help guide the choice of search region and additional sampling.
 
 ## Revised interaction rule (2026-09-23)
 

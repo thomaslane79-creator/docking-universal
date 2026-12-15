@@ -3,9 +3,14 @@ import argparse
 import csv
 import json
 import subprocess
+import sys
 from pathlib import Path
 
-from PIL import Image, ImageDraw, ImageFont
+from PIL import Image, ImageDraw
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "libexec"))
+from docking_universal.figure_drawing import image_font, pymol_color, pymol_output_settings, stroke
+from docking_universal.figure_theme import Common, Scene
 from rdkit import Chem
 from rdkit.Chem import rdMolAlign
 
@@ -43,12 +48,12 @@ def main():
                              representatives=details, pairwise=pairs))
     # One camera derived once from the crystal; no ligand is aligned or fitted.
     lines = ["reinitialize", f'load "{args.reference.resolve()}", crystal',
-             "hide everything, all", "remove hydro", "bg_color white",
-             "color gray75, crystal", "show sticks, crystal", "set stick_radius, 0.14",
+             "hide everything, all", "remove hydro", *pymol_output_settings(),
+             f"color {Scene.validation_reference}, crystal", "show sticks, crystal", f"set stick_radius, {stroke(Scene.validation_radius)}",
              "set ray_opaque_background, on", "set orthoscopic, on", "orient crystal", "zoom crystal, 4",
              "python", "from pymol import cmd", "shared_view = cmd.get_view()", "python end"]
     for index, data in enumerate(datasets):
-        for rep, color in zip(data["representatives"], ("red", "marine", "gold")):
+        for rep, color in zip(data["representatives"], map(pymol_color, Common.ranks)):
             obj = f"cutoff_{index}_rank_{rep['rank']}"
             lines += [f'load "{rep["sdf"]}", {obj}', f"remove {obj} and hydro",
                       f"show sticks, {obj}", f"color {color}, {obj}", f"disable {obj}"]
@@ -62,25 +67,24 @@ def main():
     pml = args.out / "comparison.pml"
     pml.write_text("\n".join(lines) + "\n")
     subprocess.run([str(args.pymol), "-cq", str(pml.resolve())], check=True, capture_output=True)
-    canvas = Image.new("RGB", (1600, 1600), "white")
+    canvas = Image.new("RGB", (1600, 1600), Common.background)
     draw = ImageDraw.Draw(canvas)
-    font_path = "/System/Library/Fonts/Supplemental/Arial.ttf"
-    title = ImageFont.truetype(font_path, 32)
-    body = ImageFont.truetype(font_path, 24)
-    draw.text((30, 15), "Indinavir: actual top-three cluster representatives", fill="black", font=title)
-    draw.text((30, 58), "Same receptor frame and camera; gray = crystal. No fitting or redocking.", fill="black", font=body)
+    title = image_font(32)
+    body = image_font(24, legend=True)
+    draw.text((30, 15), "Indinavir: actual top-three cluster representatives", fill=Common.ink, font=title)
+    draw.text((30, 58), "Same receptor frame and camera; gray = crystal. No fitting or redocking.", fill=Common.ink, font=body)
     for col, data in enumerate(datasets):
         x = col * 800
-        draw.text((x+30, 112), f"{data['cutoff_A']:g} Å cutoff · {data['cluster_count']} clusters / {data['pose_count']} poses", fill="black", font=title)
+        draw.text((x+30, 112), f"{data['cutoff_A']:g} Å cutoff · {data['cluster_count']} clusters / {data['pose_count']} poses", fill=Common.ink, font=title)
         for row, angle in enumerate(("front", "side")):
             image = Image.open(args.out / f"overlay_{col}_{angle}.png").convert("RGB")
             image.thumbnail((780, 555))
             canvas.paste(image, (x + (800-image.width)//2, 170 + row*575))
-        for n, (rep, color) in enumerate(zip(data["representatives"], ("#d90000", "#007bcc", "#a97600"))):
+        for n, (rep, color) in enumerate(zip(data["representatives"], Common.ranks)):
             draw.text((x+30, 1320+n*36), f"Rank {rep['rank']}: pose {rep['pose_id']} · {rep['energy_kcal_mol']:.3f} kcal/mol · {rep['crystal_rmsd_A']:.3f} Å to crystal", fill=color, font=body)
-        draw.text((x+30, 1442), "Between representatives (no-fit heavy atoms):", fill="black", font=body)
+        draw.text((x+30, 1442), "Between representatives (no-fit heavy atoms):", fill=Common.ink, font=body)
         for n, pair in enumerate(data["pairwise"]):
-            draw.text((x+30, 1478+n*30), f"{pair['ranks'][0]}–{pair['ranks'][1]}: {pair['rmsd_A']:.3f} Å", fill="black", font=body)
+            draw.text((x+30, 1478+n*30), f"{pair['ranks'][0]}–{pair['ranks'][1]}: {pair['rmsd_A']:.3f} Å", fill=Common.ink, font=body)
     canvas.save(args.out / "comparison.png")
     (args.out / "comparison.json").write_text(json.dumps({"method": "symmetry-aware heavy-atom CalcRMS; no fitting", "datasets": datasets}, indent=2)+"\n")
     print(json.dumps(datasets, indent=2))

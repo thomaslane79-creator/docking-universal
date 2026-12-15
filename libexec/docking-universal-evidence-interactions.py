@@ -12,6 +12,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from docking_universal.services.evidence_interactions import materialize_inputs
 from docking_universal.poseedit_renderer import LAYOUT_REVISION
+from docking_universal.report_figure_style import renderer_fingerprint
 
 child = None
 
@@ -97,7 +98,8 @@ def main():
                     chemistry_source="input_mmcif_component" if input_structure else "retained_rcsb_ccd",
                     coordinates_source="normalized_input_first_model" if input_structure else "deposited_first_model",
                     diagram_kind="poseedit_interactions", ligand_spacing=spacing,
-                    diagram_file=diagram.name, layout_revision=LAYOUT_REVISION, contacts_reused=args.diagram_only,
+                    diagram_file=diagram.name, layout_revision=LAYOUT_REVISION,
+                    renderer_sha256=renderer_fingerprint("diagram"), contacts_reused=args.diagram_only,
                     source_hashes={key: hashlib.sha256(path.read_bytes()).hexdigest() for key, path in {
                         "ligand": cache / "ligand.sdf", "receptor": cache / "receptor.pdb",
                         "plip": cache / "plip/report.xml", "diagram": diagram}.items()})

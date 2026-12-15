@@ -1,5 +1,5 @@
 // Keep schematic residues legible but secondary; never alter source 3D data.
-window.poseDiagramStyle = {textSize:10, lineWidth:0.9};
+window.poseDiagramStyle = window.figureTheme.drawing;
 window.matchResidueBondScale = function(structure, ligand) {
   const medianBond = s => {
     const atoms = new Map(s.atoms.map(a => [a.id, a.coordinates]));
@@ -12,7 +12,7 @@ window.matchResidueBondScale = function(structure, ligand) {
   };
   const ligandBond = medianBond(ligand), residueBond = medianBond(structure);
   if (!ligandBond || !residueBond) throw new Error('Cannot establish residue/ligand drawing scale');
-  const relativeBondSize = 0.7;
+  const relativeBondSize = window.figureTheme.residueScale;
   const scale = relativeBondSize*ligandBond/residueBond;
   const center = {
     x:structure.atoms.reduce((n,a) => n+a.coordinates.x,0)/structure.atoms.length,

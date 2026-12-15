@@ -9,6 +9,7 @@ from matplotlib import pyplot as plt
 parser = argparse.ArgumentParser()
 parser.add_argument('--output-root', type=Path, required=True)
 ROOT = parser.parse_args().output_root
+theme = json.loads((ROOT / 'theme.json').read_text(encoding='utf-8'))
 scene = json.loads((ROOT / 'actual-pose-base.json').read_text())['scene']
 plip = json.loads((ROOT / 'plip-conversion-record.json').read_text())
 ligand = scene['structures'][0]
@@ -121,7 +122,7 @@ for spline_id, group in enumerate(groups):
                 existing['belongsTo']['atomLinks'].append(contact['ligandAtomId'])
             continue
         annotations.append({
-            'id': len(annotations), 'label': name, 'color': '#009b49',
+            'id': len(annotations), 'label': name, 'color': theme['colors']['hydrophobic_interaction'],
             'coordinates': {'x': float(label_point[0]), 'y': float(label_point[1])},
             'belongsTo': {'type': 'structureSpline', 'id': 0, 'atomLinks': [contact['ligandAtomId']]},
             'additionalInformation': {'interactionType': 'hydrophobic', 'splineId': spline_id, 'contacts': [contact]},

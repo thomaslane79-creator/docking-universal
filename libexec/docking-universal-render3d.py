@@ -11,15 +11,18 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from docking_universal.figure_drawing import pymol_color, stroke
+from docking_universal.figure_theme import Common, Contact, Scene
+
 
 def main():
     """Render an existing scene or coordinate file reproducibly with PyMOL."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, help="Existing .pml, .pse, .pdb, .pdbqt, .mol2, or .sdf file")
     parser.add_argument("--out", type=Path, help="PNG output path")
-    parser.add_argument("--width", type=int, default=1800)
-    parser.add_argument("--height", type=int, default=1400)
-    parser.add_argument("--dpi", type=int, default=200)
+    parser.add_argument("--width", type=int, default=Scene.default_pixels[0])
+    parser.add_argument("--height", type=int, default=Scene.default_pixels[1])
+    parser.add_argument("--dpi", type=int, default=Scene.default_dpi)
     parser.add_argument("--pymol", default="pymol", help="PyMOL executable")
     parser.add_argument("--transparent", action="store_true", help="Use a transparent background")
     parser.add_argument("--session-out", type=Path, help="Also save a self-contained PyMOL .pse session")
@@ -57,7 +60,7 @@ def main():
             f"cmd.load({str(source)!r}, 'structure')",
             "cmd.hide('everything', 'all')",
             "cmd.show('cartoon', 'structure and polymer.protein')",
-            "cmd.color('slate', 'structure and polymer.protein')",
+            f"cmd.color({Scene.structure!r}, 'structure and polymer.protein')",
             "cmd.show('sticks', 'structure and organic')",
             "cmd.util.cbag('structure and organic')",
             "cmd.show('spheres', 'structure and inorganic')",
@@ -82,16 +85,16 @@ def main():
             "from docking_universal.viewer.plip_contacts import style_paired_report_contacts",
             "style_paired_report_contacts(cmd)",
             f"residue_callouts = label_contact_residues(cmd, viewport=({args.width}, {args.height}))",
-            "cmd.set('dash_width', 3.0)",
-            "cmd.set('dash_radius', 0.085)",
-            "cmd.set('ray_interior_color', 'gray80')",
+            f"cmd.set('dash_width', {stroke(Contact.dash_width)})",
+            f"cmd.set('dash_radius', {stroke(Contact.dash_radius)})",
+            f"cmd.set('ray_interior_color', {Scene.interior!r})",
             "cmd.hide('nonbonded', 'all')",
             f"open({str(output.with_suffix('.residue-labels.json'))!r}, 'w').write(json.dumps(residue_callouts, indent=2))",
         ])
     commands.extend([
-        "cmd.bg_color('white')",
-        "cmd.set('antialias', 2)",
-        "cmd.set('ray_shadows', 0)",
+        f"cmd.bg_color({pymol_color(Common.background)!r})",
+        f"cmd.set('antialias', {Scene.antialias})",
+        f"cmd.set('ray_shadows', {Scene.ray_shadows})",
         f"cmd.set('ray_opaque_background', {0 if args.transparent else 1})",
         f"cmd.viewport({args.width}, {args.height})",
         f"cmd.png({str(output)!r}, width={args.width}, height={args.height}, dpi={args.dpi}, ray=1)",

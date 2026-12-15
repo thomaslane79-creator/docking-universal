@@ -15,18 +15,48 @@ import tempfile
 
 from .reclustering import input_hashes, load_retained_records
 from ..protocol_finalization import sha256
+from ..sdf_io import sdf_writer
 
 RANKING_FILE = "gnina_ranking.json"
 LOG_FILE = "gnina_rescoring.log"
 BATCH_SIZE = 128
 MODEL_BLOCK = re.compile(r"^MODEL[ \t]+(\d+)[ \t]*\n(.*?)^ENDMDL[ \t]*$", re.M | re.S)
 CNN_SCORE = re.compile(r"^CNNscore:[ \t]*(\S+)", re.M)
+POSE_RANKINGS = ("auto", "gnina", "consensus", "engine")
+POSE_RANKING_LABELS = {
+    "gnina": "Vina + GNINA",
+    "consensus": "Vina + Boltz-2 + GNINA",
+    "engine": "Docking engine scores",
+}
 
 
 def find_gnina() -> Path | None:
     configured = os.environ.get("DOCKING_UNIVERSAL_GNINA")
     command = shutil.which(os.path.expanduser(configured) if configured else "gnina")
     return Path(command).resolve() if command else None
+
+
+def add_pose_ranking_arguments(parser):
+    options = parser.add_mutually_exclusive_group()
+    options.add_argument(
+        "--pose-ranking", choices=POSE_RANKINGS, default="auto",
+        help="auto uses GNINA for Vina when available; consensus also uses local Boltz-2",
+    )
+    options.add_argument("--gnina-rescore", action="store_const", const="gnina", dest="pose_ranking",
+                         help="require GNINA ranking for Vina; equivalent to --pose-ranking gnina")
+
+
+def resolve_pose_ranking(requested, engine, analysis, *, gnina_available, boltz_available):
+    if requested not in POSE_RANKINGS:
+        raise ValueError("Choose automatic, GNINA, Vina and Boltz-2 consensus, or docking engine scores")
+    possible = engine == "vina" and analysis != "none" and gnina_available
+    if requested == "auto":
+        return "gnina" if possible else "engine"
+    if requested in {"gnina", "consensus"} and not possible:
+        raise ValueError("GNINA ranking requires Vina, cluster analysis, and a local GNINA executable")
+    if requested == "consensus" and not boltz_available:
+        raise ValueError("Combined ranking requires an installed local Boltz-2 runtime and model cache")
+    return requested
 
 
 def _model_coords(block):
@@ -89,6 +119,13 @@ def _score_batch(executable, receptor, poses, log):
     return scores
 
 
+def _score_files(executable, receptor, files, log):
+    scores = []
+    for start in range(0, len(files), BATCH_SIZE):
+        scores.extend(_score_batch(executable, receptor, files[start:start + BATCH_SIZE], log))
+    return scores
+
+
 def _rank_clusters(analysis, scores):
     with (analysis / "pose_inventory.csv").open(newline="") as stream:
         members = {}
@@ -116,11 +153,19 @@ def rescore(analysis: Path, receptor: Path, executable: Path) -> dict:
             files, pose_hashes = _pose_files(analysis, records, directory)
             version = subprocess.run([str(executable), "--version"], capture_output=True,
                                      text=True, errors="replace", timeout=30, check=True)
-            scores = []
+            ligand_format = "pdbqt"
             with (analysis / LOG_FILE).open("w") as log:
                 log.write(version.stdout)
-                for start in range(0, len(files), BATCH_SIZE):
-                    scores.extend(_score_batch(executable, receptor, files[start:start + BATCH_SIZE], log))
+                try:
+                    scores = _score_files(executable, receptor, files, log)
+                except (RuntimeError, ValueError) as exc:
+                    log.write(f"GNINA PDBQT attempt: {exc}\nRescoring the verified retained SDF coordinates.\n")
+                    ligand_format = "sdf"
+                    files = [path.with_suffix(".sdf") for path in files]
+                    for path, record in zip(files, records):
+                        with sdf_writer(path) as writer:
+                            writer.write(record["molecule"])
+                    scores = _score_files(executable, receptor, files, log)
             rankings = _rank_clusters(analysis, scores)
             if input_hashes(analysis) != source_hashes or any(
                 sha256(path) != digest for path, digest in {**hashes, **pose_hashes}.items()
@@ -134,7 +179,7 @@ def rescore(analysis: Path, receptor: Path, executable: Path) -> dict:
                 "source_input_sha256": source_hashes,
                 "source_pose_sha256": {str(path.relative_to(analysis.parent)): digest
                                        for path, digest in pose_hashes.items()},
-                "pose_scores": scores, "clusters": rankings,
+                "pose_scores": scores, "clusters": rankings, "ligand_format": ligand_format,
             }
         except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
             result = {"status": "failed", "message": str(exc)}

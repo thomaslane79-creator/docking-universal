@@ -1,5 +1,8 @@
 """Engine-neutral residue callouts for saved PLIP report figures."""
 
+from ..figure_drawing import gap, image_font, pixels, pymol_color, stroke as line_width, text
+from ..figure_theme import Common, Contact, Scene
+
 
 def round_contact_label_backgrounds(rendered, unlabeled, callouts, *, paired_palette=False):
     """Replace ray-traced rectangular callouts with foreground rounded badges.
@@ -8,7 +11,7 @@ def round_contact_label_backgrounds(rendered, unlabeled, callouts, *, paired_pal
     native label pixels cannot show through around a badge.
     """
     from pathlib import Path
-    from PIL import Image, ImageDraw, ImageFont, PngImagePlugin
+    from PIL import Image, ImageDraw, PngImagePlugin
 
     with Image.open(rendered) as original, Image.open(unlabeled) as base:
         mode, dpi = original.mode, original.info.get('dpi')
@@ -16,16 +19,8 @@ def round_contact_label_backgrounds(rendered, unlabeled, callouts, *, paired_pal
             raise ValueError('Label-free render does not match the labeled image')
         picture = base.convert('RGBA')
     width, height = picture.size
-    font_size = 40
-    fonts = ['/System/Library/Fonts/Supplemental/Arial Bold.ttf', 'arialbd.ttf', 'DejaVuSans-Bold.ttf']
-    for candidate in fonts:
-        try:
-            font = ImageFont.truetype(candidate, font_size)
-            break
-        except OSError:
-            continue
-    else:
-        font = ImageFont.load_default()
+    font = image_font(Contact.label_size, bold=True)
+    px, py = map(gap, Contact.badge_padding)
     draw = ImageDraw.Draw(picture)
     badges = []
     for row in callouts:
@@ -39,9 +34,9 @@ def round_contact_label_backgrounds(rendered, unlabeled, callouts, *, paired_pal
         if ink is not None:
             glyphs = glyphs.crop(ink)
         text_width, text_height = glyphs.size
-        left = round(cx - (text_width - 1) / 2) - 11
-        top = round(cy - (text_height - 1) / 2) - 9
-        rect = (left, top, left + text_width + 21, top + text_height + 17)
+        left = round(cx - (text_width - 1) / 2) - px
+        top = round(cy - (text_height - 1) / 2) - py
+        rect = (left, top, left + text_width + 2 * px - 1, top + text_height + 2 * py - 1)
         # Balance the text by its visible ink. Descenders can extend the
         # measured bounds below the main body without adding much visual weight.
         row_weights = glyphs.resize((1, text_height), Image.Resampling.BOX).tobytes()
@@ -57,7 +52,7 @@ def round_contact_label_backgrounds(rendered, unlabeled, callouts, *, paired_pal
         scale = 3
         leaders = Image.new('RGBA', (width * scale, height * scale))
         leader_draw = ImageDraw.Draw(leaders)
-        stroke = max(2, round(width / 450)) * scale
+        stroke = pixels(max(2, width * Contact.leader_width)) * scale
         for row, cx, cy, *_ in badges:
             anchor = row.get('anchor_screen_point')
             if anchor is None:
@@ -65,23 +60,25 @@ def round_contact_label_backgrounds(rendered, unlabeled, callouts, *, paired_pal
             ax = (anchor[0] + 1) * width * scale / 2
             ay = (1 - anchor[1]) * height * scale / 2
             points = [(cx * scale, cy * scale), (ax, ay)]
-            leader_draw.line(points, fill='white', width=stroke + max(2 * scale, stroke // 2))
-            leader_draw.line(points, fill='#252525', width=stroke)
+            leader_draw.line(points, fill=Common.background, width=stroke + max(2 * scale, stroke // 2))
+            leader_draw.line(points, fill=Contact.leader, width=stroke)
         picture.alpha_composite(leaders.resize(picture.size, Image.Resampling.LANCZOS))
     for _, _, _, rect, glyphs, vertical_adjustment in badges:
-        draw.rounded_rectangle(rect, radius=10, fill='white', outline='#333333', width=2)
-        origin = (rect[0] + 11, rect[1] + 9 + vertical_adjustment)
-        picture.paste('black', origin, glyphs)
+        draw.rounded_rectangle(rect, radius=Contact.badge_radius, fill=Common.background, outline=Common.outline, width=pixels(2))
+        origin = (rect[0] + px, rect[1] + py + vertical_adjustment)
+        picture.paste(Common.ink, origin, glyphs)
     options = {'dpi': dpi} if dpi else {}
     if paired_palette:
         from ..pose_visuals import PAIRED_CONTACT_PALETTE
+        from ..report_figure_style import renderer_fingerprint
         info = PngImagePlugin.PngInfo()
         info.add_text('du_contact_palette', PAIRED_CONTACT_PALETTE)
+        info.add_text('du_renderer_sha256', renderer_fingerprint("contact_scene"))
         options['pnginfo'] = info
     picture.convert('RGBA' if mode == 'RGBA' else 'RGB').save(Path(rendered), **options)
 
 
-def label_contact_residues(cmd, *, size=40, viewport=None):
+def label_contact_residues(cmd, *, size=None, viewport=None):
     """Label one anchor per retained PLIP-contacting residue, without moving atoms.
 
     Screen-relative placement is intentional: float_labels alone has no effect
@@ -127,10 +124,12 @@ def label_contact_residues(cmd, *, size=40, viewport=None):
             y=-.58+i*1.16/(len(group)-1) if len(group)>1 else 0.
             placements[key]=[side*.68,y,-1.]
     cmd.hide('labels','all')
-    for name,value in {'label_color':'black','label_outline_color':'white','label_font_id':7,
+    if size is None:
+        size = round(text(Contact.label_size))
+    for name,value in {'label_color':pymol_color(Common.ink),'label_outline_color':pymol_color(Common.background),'label_font_id':Scene.label_font,
         'label_size':size,'float_labels':1,'label_shadow_mode':0,'label_connector':0 if viewport else 1,
-        'label_connector_color':'gray10','label_connector_width':5.0,'label_position':[0,0,0],
-        'label_bg_color':'white','label_bg_transparency':0.}.items():cmd.set(name,value)
+        'label_connector_color':pymol_color(Contact.leader),'label_connector_width':line_width(Contact.connector_width),'label_position':[0,0,0],
+        'label_bg_color':pymol_color(Common.background),'label_bg_transparency':0.}.items():cmd.set(name,value)
     result=[]
     for key,row in sorted(residues.items()):
         selection=f"model {row['model']} and index {row['index']}"

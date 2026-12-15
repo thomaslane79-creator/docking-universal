@@ -17,8 +17,10 @@ from docking_universal.pocket_metadata import (
     ligand_only_display_label, region_display_label, region_display_labels, region_prediction,
     region_pocket_number, POCKET_COLORS,
 )
+from docking_universal.figure_theme import Common, Layout, Plot
+from docking_universal.figure_drawing import add_report_figure_styles, flatten_image, gap as figure_gap
 from docking_universal.report_figure_style import (
-    CONTROL_CLUSTER_STYLE, POCKET_OVERVIEW_STYLE, SCREENING_CLUSTER_STYLE,
+    CONTROL_CLUSTER_STYLE, DOCKING_REGION_STYLE, POCKET_OVERVIEW_STYLE, SCREENING_CLUSTER_STYLE,
     checked_cluster_figure, read_figure_style,
 )
 
@@ -31,7 +33,7 @@ def selected_box_legend(protocol):
     """Describe colors only when retained metadata establishes their meaning."""
     regions = protocol.get('docking_regions') or []
     no_detector = (protocol.get('pocket_detection') or {}).get('engine') == 'none'
-    names = ('red', 'blue', 'gold', 'purple', 'cyan')
+    names = Plot.pocket_names
     labels = region_display_labels(regions)
     entries = []
     for index, region in enumerate(regions, 1):
@@ -43,7 +45,7 @@ def selected_box_legend(protocol):
             color_index = (index - 1) % len(POCKET_COLORS)
         else:
             # Older mixed-site figures used orange for a ligand-only box.
-            entries.append(('orange', '#f28e2b', label))
+            entries.append(('orange', Plot.mixed_site, label))
             continue
         entries.append((names[color_index] if color_index < len(names) else f'pocket {number or index} color', POCKET_COLORS[color_index], label))
     return entries
@@ -1866,17 +1868,13 @@ def report_image(path, width_points, height_points, *, quality="compressed"):
         draw_width, draw_height = source.width * scale, source.height * scale
         target = source.size
         if quality == "compressed":
-            dpi = 300
+            dpi = Layout.pdf_dpi
             target = (min(source.width, ceil(draw_width * dpi / 72)),
                       min(source.height, ceil(draw_height * dpi / 72)))
         if target == source.size:
             item = Image(str(path), width=draw_width, height=draw_height)
         else:
-            pixels = source.convert('RGBA' if 'A' in source.getbands() or 'transparency' in source.info else 'RGB')
-            if pixels.mode == 'RGBA':
-                flattened = RasterImage.new('RGB', pixels.size, 'white')
-                flattened.paste(pixels, mask=pixels.getchannel('A'))
-                pixels = flattened
+            pixels = flatten_image(source)
             encoded = BytesIO()
             pixels.resize(target, RasterImage.Resampling.LANCZOS).save(encoded, format='PNG')
             encoded.seek(0)
@@ -1974,7 +1972,7 @@ def build_report(resources):
     cluster_figure_root = args.study / 'report'
     if args.reuse_figures:
         cluster_figure_root = Path(resources.enter_context(TemporaryDirectory(prefix='du-report-figures-')))
-        if ((args.study / "compounds").is_dir() or args.control or summary.get("related_site_control")
+        if (review_only or (args.study / "compounds").is_dir() or args.control or summary.get("related_site_control")
                 or (args.study / "report" / "cavity_panels_AB.png").is_file()):
             refresh_command = [sys.executable, str(figure_script), str(args.study),
                                '--refresh-docking-figures', str(cluster_figure_root)]
@@ -1997,7 +1995,6 @@ def build_report(resources):
     from reportlab import rl_config
     rl_config.useA85 = 0
     from reportlab.lib import colors
-    from reportlab.lib.enums import TA_CENTER
     from reportlab.lib.pagesizes import letter
     from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
     from reportlab.lib.units import inch
@@ -2031,14 +2028,11 @@ def build_report(resources):
     # A tighter baseline gap avoids spilling one final reference onto an almost
     # empty page. Keep the established font size and every citation unchanged.
     styles.add(ParagraphStyle(name="ReferenceDU", parent=styles["BodyText"], fontSize=6.8, leading=7.1, spaceBefore=0, spaceAfter=0))
-    styles.add(ParagraphStyle(name="FigureHeadingDU", parent=styles["BodyText"],
-                              fontName="Helvetica-Bold", fontSize=9, leading=12,
-                              textColor=colors.HexColor("#17212b"), spaceAfter=4, keepWithNext=True))
-    styles.add(ParagraphStyle(name="CaptionDU", parent=styles["Heading2"], alignment=TA_CENTER, fontSize=11, leading=14, spaceBefore=8, spaceAfter=5, keepWithNext=False))
+    add_report_figure_styles(styles)
 
     def image(path, *, single_structure=False):
-        width = 5.0 if single_structure else 7.0
-        return report_image(path, width * inch, 3.6 * inch, quality=args.pdf_quality)
+        width = Layout.single_width_inches if single_structure else Layout.width_inches
+        return report_image(path, width * inch, Layout.max_height_inches * inch, quality=args.pdf_quality)
     def table(rows, widths, compact=False, *, split_rows=False):
         body = ParagraphStyle('TableBodyDU', fontName='Helvetica', fontSize=7 if compact else 8,
                               leading=8 if compact else 10)
@@ -2259,7 +2253,13 @@ def build_report(resources):
         except OSError:
             return None
 
+    inherited_box = verified_reference('selected_docking_boxes')
+    box_metadata = verified_reference('selected_docking_boxes_metadata') if inherited_box else None
+    if inherited_box and not (box_metadata and read_figure_style(inherited_box, DOCKING_REGION_STYLE, box_metadata)):
+        inherited_box = None
     generated_box = first(cluster_figure_root, ['screening_docking_regions.png'])
+    if generated_box and not read_figure_style(generated_box, DOCKING_REGION_STYLE):
+        generated_box = None
     if measured_control and not review_only:
         tested = display_region(measured_control_site.get('tested_box_label') or 'recorded site')
         untested = ', '.join(display_region(label) for label in measured_control_site.get('untested_box_labels') or [])
@@ -2361,7 +2361,7 @@ def build_report(resources):
                        + note)
             heading = ('1. Experimental ligand interactions' if full_study else 'Experimental ligand interactions')
             story += [KeepTogether([Paragraph(heading, styles['Heading1' if full_study else 'Heading2']),
-                                   image(output), Paragraph(caption, styles['SmallDU'])]), Spacer(1, 8)]
+                                   image(output), Paragraph(caption, styles['CaptionDU'])]), Spacer(1, figure_gap(8))]
             experimental_in_opening = True
             figure_number += 1
         elif measured_control or has_control_docking:
@@ -2430,11 +2430,11 @@ def build_report(resources):
                 label = f' ({escape(display_region(tested_label))})' if tested_label else ''
                 story += [KeepTogether([
                     Paragraph('Redocking search box', styles['FigureHeadingDU']),
-                    image(tested_region_figure, single_structure=True), Spacer(1, 5),
+                    image(tested_region_figure, single_structure=True), Spacer(1, figure_gap(5)),
                     Paragraph(f'<b>Figure {figure_number}. Redocking search box{label}.</b> '
                               'This is the search geometry used to redock the experimental ligand.',
-                              styles['SmallDU']),
-                ]), Spacer(1, 8)]
+                              styles['CaptionDU']),
+                ]), Spacer(1, figure_gap(8))]
                 figure_number += 1
         if full_study:
             story += control_summary
@@ -2451,8 +2451,8 @@ def build_report(resources):
                 story.append(Paragraph("Control pose-recovery results", styles["Heading2"]))
             story += [KeepTogether([
                 image(control_chart),
-                Paragraph(f"<b>Figure {figure_number}. Control pose recovery.</b> " + detail, styles["SmallDU"]),
-            ]), Spacer(1, 8)]
+                Paragraph(f"<b>Figure {figure_number}. Control pose recovery.</b> " + detail, styles["CaptionDU"]),
+            ]), Spacer(1, figure_gap(8))]
             if not args.include_control_appendix:
                 story.append(PageBreak())
             figure_number += 1
@@ -2485,7 +2485,7 @@ def build_report(resources):
                 story += [KeepTogether([
                     Paragraph('Paired control interactions', styles['Heading2']), image(output),
                     Paragraph(f"<b>Figure {figure_number}. {escape(pair['heading'])}.</b> "
-                              + paired_contact_figure_note(pair['diagram']), styles['SmallDU']),
+                              + paired_contact_figure_note(pair['diagram']), styles['CaptionDU']),
                 ]), Spacer(1, 6)]
                 figure_number += 1
             if not full_study:
@@ -2496,7 +2496,7 @@ def build_report(resources):
         section_number += 1
 
     if has_docking and protocol and not review_only and not cavity:
-        box_figure = verified_reference('selected_docking_boxes') or generated_box
+        box_figure = generated_box or inherited_box
         if box_figure:
             entries = selected_box_legend(protocol)
             key = '; '.join(f'<font color="{color}">{escape(name)}</font> = {escape(label)}'
@@ -2507,8 +2507,8 @@ def build_report(resources):
                            + 'Green sticks, when shown, are ligand evidence; gray ribbons are the receptor.')
             story += [Paragraph('Docking-region reference', styles['Heading2']),
                       KeepTogether([image(box_figure, single_structure=True),
-                          Paragraph(f'<b>Figure {figure_number}. Docking-region reference.</b> ' + explanation, styles['SmallDU'])]),
-                      Spacer(1, 8)]
+                          Paragraph(f'<b>Figure {figure_number}. Docking-region reference.</b> ' + explanation, styles['CaptionDU'])]),
+                      Spacer(1, figure_gap(8))]
             figure_number += 1
         else:
             story += [Paragraph('Docking-region reference image was not retained in this protocol.', styles['SmallDU']), Spacer(1, 6)]
@@ -2824,7 +2824,8 @@ def build_report(resources):
                      or args.study / "report" / "cavity_panels_AB.png")
         inherited_candidate = verified_reference('candidate_site_overview')
         inherited_metadata = verified_reference('candidate_site_overview_metadata') if inherited_candidate else None
-        if args.reuse_figures:
+        figure_metadata = read_figure_style(cavity_ab, POCKET_OVERVIEW_STYLE)
+        if args.reuse_figures and not figure_metadata:
             refreshed = cluster_figure_root / cavity_ab.name
             source = cavity_ab.parent
             if (recompose_pocket_overview(source / 'cavity_panel_A_selection.png',
@@ -2834,7 +2835,7 @@ def build_report(resources):
                                                  verified_reference('docking_box_overview'),
                                                  inherited_metadata, refreshed)):
                 cavity_ab = refreshed
-        figure_metadata = read_figure_style(cavity_ab, POCKET_OVERVIEW_STYLE)
+                figure_metadata = read_figure_style(cavity_ab, POCKET_OVERVIEW_STYLE)
         if not figure_metadata and inherited_candidate and inherited_metadata:
             figure_metadata = read_figure_style(inherited_candidate, POCKET_OVERVIEW_STYLE, inherited_metadata)
             if figure_metadata:
@@ -2842,10 +2843,10 @@ def build_report(resources):
         if not figure_metadata and (cavity_ab.is_file() or inherited_candidate):
             raise SystemExit("Saved pocket overview uses an outdated or unverified layout. "
                              "Regenerate the report from the original pocket review.")
-        inherited_box = verified_reference('selected_docking_boxes')
         local_box = (first(cluster_figure_root, ["cavity_selected_box.png"])
                      or args.study / "report" / "cavity_selected_box.png")
-        cavity_overview = inherited_box or (local_box if local_box.is_file() else generated_box or local_box)
+        cavity_overview = (local_box if read_figure_style(local_box, DOCKING_REGION_STYLE)
+                           else inherited_box or generated_box)
         if figure_metadata and (not no_pocket_prediction or review_only):
             selected_labels = []
             for region in selected_regions:
@@ -2868,16 +2869,16 @@ def build_report(resources):
                 figure_description += "The optional search for related structures was skipped for this run. "
             story += [KeepTogether([
                 image(cavity_ab),
-                Spacer(1,5),
+                Spacer(1, figure_gap(5)),
                 Paragraph(
                     f"<b>Figure {figure_number}. Candidate pockets and docking-region selection.</b> "
                     + figure_description
                     + ("P2Rank surfaces are drawn around whole pocket-lining residues, not the pocket's measured volume. " if pocket_engine == "P2Rank" else "")
                     +
                     f"{decision_sentence} " + (f"{pocket_engine} scores rank pocket predictions; they do not estimate ligand-binding affinity." if pocket_engine != 'none' else ''),
-                    styles["SmallDU"],
+                    styles["CaptionDU"],
                 ),
-            ]), Spacer(1,8)]
+            ]), Spacer(1, figure_gap(8))]
             if includes_selectable_box_inventory(summary):
                 selectable_rows = [["Selectable box", "Evidence basis"]]
                 ligand_groups = pdb_evidence.get("ligand_site_groups") or []
@@ -2946,7 +2947,7 @@ def build_report(resources):
             figure_number += 1
         elif not no_pocket_prediction:
             story += [Paragraph("The paired pocket overview is unavailable for this report.", styles["SmallDU"]), Spacer(1, 6)]
-        if cavity_overview.is_file():
+        if cavity_overview and cavity_overview.is_file():
             selected_region_count = len(summary.get("selected_docking_regions") or [])
             region_word = "region" if selected_region_count == 1 else "regions"
             box_word = "box" if selected_region_count == 1 else "boxes"
@@ -2982,12 +2983,12 @@ def build_report(resources):
             story += [KeepTogether([
                 Paragraph(f"Selected docking {region_word}", styles["FigureHeadingDU"]),
                 image(cavity_overview, single_structure=True),
-                Spacer(1,5),
+                Spacer(1, figure_gap(5)),
                 Paragraph(
                     f"<b>Figure {figure_number}. Selected docking {region_word} and {box_word}.</b> " + box_description,
-                    styles["SmallDU"],
+                    styles["CaptionDU"],
                 ),
-            ]), Spacer(1,8)]
+            ]), Spacer(1, figure_gap(8))]
             figure_number += 1
         story.append(Spacer(1,10))
         section_number += 1
@@ -2996,7 +2997,7 @@ def build_report(resources):
     # figures follow them so their figure numbers match the order on the page.
     for figure, title, detail in deferred_control_figures:
         story += [KeepTogether([Paragraph(title, styles['Heading2']), image(figure),
-                                Paragraph(f'<b>Figure {figure_number}. {escape(title)}.</b> ' + detail, styles['SmallDU'])]),
+                                Paragraph(f'<b>Figure {figure_number}. {escape(title)}.</b> ' + detail, styles['CaptionDU'])]),
                   Spacer(1, 6)]
         figure_number += 1
 
@@ -3169,6 +3170,30 @@ def build_report(resources):
         if at_a_glance_note:
             story += [Spacer(1,4), Paragraph(at_a_glance_note, styles["SmallDU"])]
         story += [Spacer(1,10)]
+    pose_rankings = summary.get("site_pose_rankings") or []
+    if pose_rankings:
+        from docking_universal.services.gnina import POSE_RANKING_LABELS
+
+        labels = sorted({POSE_RANKING_LABELS.get(site["method"], site["method"]) for site in pose_rankings})
+        story += [
+            Paragraph("Pose ranking", styles["Heading2"]),
+            Paragraph(escape(", ".join(labels)) + ". GNINA CNNscores are unitless. "
+                      "The docking energy tables and figures summarize the Vina search.", styles["SmallDU"]),
+        ]
+        if len(pose_rankings) <= 8:
+            ranking_rows = [["Ligand", "Region", "Ranking", "Leading pose", "CNNscore"]]
+            for site in pose_rankings:
+                region = regions_by_number.get(str(site["site"])) or f"Site {site['site']}"
+                lead = next(iter(site.get("representatives", [])), {})
+                label = POSE_RANKING_LABELS.get(site["method"], site["method"])
+                if site.get("status") == "fallback":
+                    label += " fallback"
+                generator = {"vina": "Vina", "boltz2": "Boltz-2"}.get(lead.get("source"))
+                pose = f"{generator} · {lead['pose']}" if generator else "—"
+                ranking_rows.append([site["compound"], region, label, pose,
+                                     f"{lead['cnnscore']:.5f}" if lead else "—"])
+            story += [Spacer(1, 4), table(ranking_rows, [1.5*inch, .8*inch, 1.75*inch, 1.35*inch, .85*inch], compact=True)]
+        story.append(Spacer(1, 8))
     inventory = read_json(args.study / "inputs" / "compound_library_inventory.json")
     inventory_rows = inventory.get("compounds", inventory.get("entries", []))
     inventory_by_id = {str(x.get("compound_id")): x for x in inventory_rows}
@@ -3249,7 +3274,7 @@ def build_report(resources):
                     caption += (f" {len(unavailable)} representatives have no evaluable RMSD and appear "
                                 "in the separate N/A strip, retaining their global energy ranks and colors. "
                                 "N/A is not zero RMSD; different chemical states may lack a compatible atom mapping.")
-            story += [KeepTogether([image(panel),Spacer(1,5),Paragraph(caption,styles["SmallDU"])]),Spacer(1,4)]
+            story += [KeepTogether([image(panel),Spacer(1, figure_gap(5)),Paragraph(caption,styles["CaptionDU"])]),Spacer(1, figure_gap(4))]
             figure_number += 1
         # This table is deliberately read from Panel A's exported data, not
         # re-derived from a different summary.  It therefore lists the same
@@ -3291,7 +3316,7 @@ def build_report(resources):
                     image(paired_image),
                     Paragraph(f"<b>Figure {figure_number}. Cluster {pair['cluster_id']} representative for {caption_subject}.</b> "
                               'Both views show the same representative pose. The 3D ligand and border match the cluster color. '
-                              + paired_contact_figure_note(pair['diagram']), styles['SmallDU']),
+                              + paired_contact_figure_note(pair['diagram']), styles['CaptionDU']),
                     Spacer(1, 6)])]
                 figure_number += 1
             if paired_manifest.get('missing_clusters'):

@@ -58,6 +58,8 @@ from docking_universal_pocket_evidence import collect_pocket_evidence, summarize
 from docking_universal_process import run_checked
 from docking_universal.screening_progress import write_screening_progress
 from docking_universal.reporting import scoring_function_label, protocol_summary_rows, compound_overview_rows
+from docking_universal.services.boltz_consensus import find_boltz
+from docking_universal.services.gnina import POSE_RANKING_LABELS, add_pose_ranking_arguments, find_gnina, resolve_pose_ranking
 
 
 STATUSES = {
@@ -1276,6 +1278,7 @@ def write_reports(study, manifest, compounds):
         SITE_GUIDED_EXPLORATORY: "Site-guided exploratory protocol; pose-recovery performance was not evaluated",
     }.get(selected_protocol_type, "Exploratory study; pose-recovery performance was not evaluated")
     rows = []
+    pose_rankings = []
     protocol = read_json(Path(str(manifest.get('approved_protocol',''))).expanduser()) or {}
     related_control = protocol.get('related_site_control') or manifest.get('related_site_control') or {}
     if related_control:
@@ -1287,6 +1290,8 @@ def write_reports(study, manifest, compounds):
         screen_manifest = compound_dir / "screen_manifest.json"
         clusters = read_cluster_rows(compound_dir)
         retained_screen_manifest = read_json(screen_manifest) or {}
+        for site in retained_screen_manifest.get("site_pose_rankings", []):
+            pose_rankings.append({"compound": compound["compound_name"], "compound_id": compound["compound_id"], **site})
         selected = [row for row in clusters if row.get("selected") == "yes"]
         def energy_key(row):
             try: return float(row.get('best_energy_kcal_per_mol','inf'))
@@ -1329,6 +1334,8 @@ def write_reports(study, manifest, compounds):
     execution_context = retained_runtime_context(manifest.get('scientific_software'))
     report = {**manifest, "execution_context": execution_context, "receptor_preparation": preparation_summary,
               "receptor_modification_warning": removal_warning, "compounds": rows}
+    if pose_rankings:
+        report["site_pose_rankings"] = pose_rankings
     (report_dir / "study_summary.json").write_text(json.dumps(report, indent=2) + "\n")
 
     lines = [
@@ -1376,10 +1383,31 @@ def write_reports(study, manifest, compounds):
         link = f"../compounds/{row['compound_id']}/pose_analysis/representative_browser.pse"
         display = f"[{row['compound_name']}]({link})" if row["status"] == "COMPLETED" else row["compound_name"]
         lines.append(markdown_row([display,*display_row[1:]]))
+    ranking_table = []
+    if pose_rankings:
+        ranking_header = ["Compound", "Site", "Ranking method", "Rank", "Pose", "Source", "GNINA CNNscore"]
+        for group in pose_rankings:
+            label = POSE_RANKING_LABELS.get(group["method"], group["method"])
+            if group.get("status") == "fallback":
+                label += " fallback"
+            for pose in group.get("representatives") or [{}]:
+                ranking_table.append([
+                    group["compound"], group["site"], label, pose.get("rank", "—"), pose.get("pose", "—"),
+                    {"boltz2": "Boltz-2", "vina": "Vina"}.get(pose.get("source"), "—"),
+                    f"{pose['cnnscore']:.5f}" if "cnnscore" in pose else "—",
+                ])
+        lines += ["", "## Pose ranking", "", markdown_row(ranking_header), "| --- | ---: | --- | ---: | ---: | --- | ---: |"]
+        lines.extend(markdown_row(row) for row in ranking_table)
     lines += ["", "## Interpretation", "", "Docking scores are ranking outputs, not measured binding free energies. Cluster and seed support describe convergence of the configured search. They do not establish biological activity or prospective pose correctness.", ""]
     markdown = "\n".join(lines)
     (report_dir / "study_report.md").write_text(markdown)
     html_rows = ''.join('<tr>'+''.join(f'<td>{html.escape(str(value))}</td>' for value in row)+'</tr>' for row in overview[1:])
+    ranking_html = ('<h2>Pose ranking</h2><table><thead><tr>'
+                    + ''.join(f'<th>{html.escape(field)}</th>' for field in ranking_header)
+                    + '</tr></thead><tbody>'
+                    + ''.join('<tr>' + ''.join(f'<td>{html.escape(str(value))}</td>' for value in row) + '</tr>'
+                              for row in ranking_table)
+                    + '</tbody></table>') if ranking_table else ''
     configured_html = ('<h2>Configured docking protocol</h2><table><thead><tr>'
         + ''.join(f'<th>{html.escape(str(value))}</th>' for value in settings_rows[0])
         + '</tr></thead><tbody>'
@@ -1407,7 +1435,7 @@ def write_reports(study, manifest, compounds):
 <div class="note">{warning_html or 'Target-specific protocol gate passed. This remains computational evidence, not experimental validation.'}</div>
 <h2>Receptor preparation</h2><p>{html.escape(preparation_summary)}. PDBFixer is used only after strict Meeko rejects the filtered receptor.</p>
 <h2>Reproducibility across systems</h2><p>{html.escape(DOCKING_REPRODUCIBILITY_NOTICE)}</p><p>{html.escape(format_runtime_context(execution_context))}</p>
-{configured_html}{control_html}<h2>Compound summary</h2><table><thead><tr>{''.join(f'<th>{html.escape(field)}</th>' for field in overview[0])}</tr></thead><tbody>{html_rows}</tbody></table>
+{configured_html}{control_html}<h2>Compound summary</h2><table><thead><tr>{''.join(f'<th>{html.escape(field)}</th>' for field in overview[0])}</tr></thead><tbody>{html_rows}</tbody></table>{ranking_html}
 <h2>Scientific limits</h2><p>Scores are ranking outputs. Pose clustering and seed support describe search convergence and require structural and experimental interpretation.</p></body></html>"""
     (report_dir / "index.html").write_text(document)
     write_run_details(study, manifest, compounds, report_dir)
@@ -1490,7 +1518,7 @@ def parse_args():
     parser.add_argument("--skip-tautomers", action="store_true")
     parser.add_argument("--charge-model", default="gasteiger")
     parser.add_argument("--analysis", choices=("none", "summary", "representatives"), default="representatives")
-    parser.add_argument("--gnina-rescore", action="store_true", help="add local GNINA pose rankings to Vina screening results")
+    add_pose_ranking_arguments(parser)
     parser.add_argument("--representatives", type=int, default=3)
     parser.add_argument("--cluster-rmsd", type=float, default=1.5, help="pose-clustering RMSD cutoff in A (default: 1.5)")
     parser.add_argument("--non-interactive", action="store_true")
@@ -1561,8 +1589,8 @@ def main():
             mode = "exploratory"
             args.protocol = None
             print("Switching to explicitly uncalibrated exploratory docking.")
-    if args.gnina_rescore and mode != "screen":
-        raise SystemExit("--gnina-rescore applies to Vina screening with a reusable protocol")
+    if mode == "control" and args.pose_ranking in {"gnina", "consensus"}:
+        raise SystemExit("GNINA pose ranking applies to screening and exploratory docking")
     explain_workflow(mode)
     if not args.non_interactive:
         choose_ensemble_settings(args, mode)
@@ -1581,10 +1609,6 @@ def main():
             args.engine = reconcile_protocol_engine(selected_record, args.engine)
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
-        if args.gnina_rescore:
-            from docking_universal.services.gnina import find_gnina
-            if args.engine != "vina" or args.analysis == "none" or find_gnina() is None:
-                raise SystemExit("--gnina-rescore requires a local GNINA executable and Vina cluster analysis")
         selected_type = protocol_type(selected_record)
         if not args.non_interactive:
             print_selected_protocol(selected_record)
@@ -1606,6 +1630,17 @@ def main():
         print(f"  Charge model: {locked_parameters.get('charge_model', 'NA')}")
     elif args.engine is None:
         args.engine = "vina"
+    if mode != "control":
+        requested_ranking = args.pose_ranking
+        try:
+            args.pose_ranking = resolve_pose_ranking(
+                requested_ranking, args.engine, args.analysis, gnina_available=find_gnina() is not None,
+                boltz_available=requested_ranking == "consensus" and find_boltz() is not None,
+            )
+        except ValueError as exc:
+            raise SystemExit(str(exc)) from None
+        if requested_ranking == "auto" and args.pose_ranking == "engine" and args.engine == "vina" and args.analysis != "none":
+            print("Local GNINA is unavailable. Results will be ranked by Vina energy.")
     if args.engine == 'adgpu':
         from docking_universal.ad4_gpu import runtime_descriptor
         runtime_descriptor(allow_validation=os.environ.get('DOCKING_UNIVERSAL_ADGPU_VALIDATION') == '1')
@@ -1994,6 +2029,7 @@ def main():
         "study_name": study_name, "study_status": STATUSES[mode], "workflow": mode,
         "created_utc": datetime.now(timezone.utc).isoformat(), "compound_count": len(compounds),
         "analysis": args.analysis, "representatives": args.representatives, "cluster_rmsd_angstrom": args.cluster_rmsd,
+        "pose_ranking": args.pose_ranking,
         "completion_status": "PLANNED" if args.plan_only else "RUNNING",
         "pocket_review_scene": pocket_review_scene,
         "cavity_score_threshold_used": score_threshold_used,
@@ -2114,10 +2150,8 @@ def main():
         command = [
             cli, "_screen-stage", "--ligand", compound["input"], "--out", compound_dir,
             "--analysis", args.analysis, "--representatives", args.representatives,
-            "--cluster-rmsd", args.cluster_rmsd, "--non-interactive",
+            "--cluster-rmsd", args.cluster_rmsd, "--non-interactive", "--pose-ranking", args.pose_ranking,
         ]
-        if args.gnina_rescore:
-            command.append("--gnina-rescore")
         if mode == "screen":
             command += [
                 "--protocol", args.protocol,

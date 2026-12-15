@@ -26,7 +26,8 @@ from docking_universal.tool_commands import locate_script_tool, script_command
 from docking_universal.meeko_export import export_sdf
 from docking_universal.sdf_io import read_sdf, sdf_writer, write_pdb
 import tempfile
-from docking_universal.pose_visuals import RANK_COLORS
+from docking_universal.figure_theme import Common, Scene
+from docking_universal.figure_drawing import pymol_color, pymol_output_settings, stroke, text as font_size
 from docking_universal.services.reclustering import CURRENT_CLUSTERING_METHOD
 from collections import defaultdict
 from pathlib import Path
@@ -116,11 +117,11 @@ def write_browser(output, receptor, selected, cutoff):
         "hide everything, all",
         "remove (receptor and polymer.protein and hydro and neighbor elem C)",
         "show cartoon, receptor and polymer.protein",
-        "color slate, receptor and polymer.protein",
-        "set cartoon_transparency, 0.72, receptor",
-        "bg_color white",
-        "set label_color, black",
-        "set label_outline_color, white",
+        f"color {Scene.structure}, receptor and polymer.protein",
+        f"set cartoon_transparency, {Scene.detail_transparency}, receptor",
+        *pymol_output_settings(),
+        f"set label_color, {pymol_color(Common.ink)}",
+        f"set label_outline_color, {pymol_color(Common.background)}",
     ]
     objects = []
     sites = []
@@ -142,17 +143,17 @@ def write_browser(output, receptor, selected, cutoff):
             f"create {site}, byres (receptor within {cutoff:.3f} of {obj})",
             f"hide everything, {site}",
             f"show sticks, {site}",
-            f"color skyblue, {site} and elem C",
+            f"color {Scene.site_sticks}, {site} and elem C",
             f"util.cnc {site}",
             f"hide sticks, ({site} and hydro and neighbor elem C)",
             f"label {site} and name CA, \"%s%s/%s\" % (resn,resi,chain)",
             f"show sticks, {obj}",
-            f"color {RANK_COLORS[rank-1] if rank <= 3 else 'gray70'}, {obj} and elem C",
+            f"color {pymol_color(Common.ranks[rank-1] if rank <= 3 else Common.other)}, {obj} and elem C",
             f"util.cnc {obj}",
             f"pseudoatom {label}, selection={obj}, label=\"{display}\"",
             f"hide nonbonded, {label}",
             f"show labels, {label}",
-            f"set label_size, 16, {label}",
+            f"set label_size, {font_size(Scene.pocket_label_size)}, {label}",
         ])
     switchable = objects + sites + labels
     lines.append(f"group representative_browser, {' '.join(switchable)}")
@@ -187,15 +188,15 @@ def write_representative_pml(cluster_dir, cluster, cutoff, rank=None):
         "load representative.sdf, representative",
         f"create site, byres (receptor within {cutoff:.3f} of representative)",
         "hide everything, all", "remove (receptor and polymer.protein and hydro and neighbor elem C)", "show cartoon, receptor and polymer.protein",
-        "color slate, receptor", "set cartoon_transparency, 0.72, receptor",
-        "show sticks, site", "color skyblue, site and elem C", "util.cnc site",
+        f"color {Scene.structure}, receptor", f"set cartoon_transparency, {Scene.detail_transparency}, receptor",
+        "show sticks, site", f"color {Scene.site_sticks}, site and elem C", "util.cnc site",
         "hide sticks, (site and hydro and neighbor elem C)",
         "label site and name CA, \"%s%s/%s\" % (resn,resi,chain)",
-        "show sticks, representative", f"color {RANK_COLORS[rank-1] if rank and rank <= 3 else 'gray70'}, representative and elem C",
-        "util.cnc representative", "set stick_radius, 0.18",
-        "bg_color white", "set label_color, black", "set label_outline_color, white",
+        "show sticks, representative", f"color {pymol_color(Common.ranks[rank-1] if rank and rank <= 3 else Common.other)}, representative and elem C",
+        "util.cnc representative", f"set stick_radius, {stroke(Scene.overlay_radius)}",
+        *pymol_output_settings(), f"set label_color, {pymol_color(Common.ink)}", f"set label_outline_color, {pymol_color(Common.background)}",
         f"pseudoatom information, selection=representative, label=\"Cluster {cluster['cluster_id']} | Energy {pose['energy']:.3f} kcal/mol | Seeds {cluster['seed_support']} | Poses {cluster['pose_count']}\"",
-        "hide nonbonded, information", "show labels, information", "set label_size, 16, information",
+        "hide nonbonded, information", "show labels, information", f"set label_size, {font_size(Scene.pocket_label_size)}, information",
         "zoom representative or site, 7", "orient representative",
     ]
     pml = cluster_dir / "representative.pml"

@@ -2,6 +2,8 @@
 
 import threading
 
+from ..figure_theme import Common
+from ..figure_drawing import stroke
 from .qt import QtCore, QtGui, QtWidgets
 from .navigation_table import NavigationTable
 from .explanations import ExplanationLabel
@@ -41,7 +43,7 @@ class CompoundPreview(QtWidgets.QWidget):
         border = QtCore.QRectF(self.rect()).adjusted(0.75, 0.75, -0.75, -0.75)
         outline = QtGui.QPainterPath()
         outline.addRoundedRect(border, 12, 12)
-        painter.fillPath(outline, QtGui.QColor('white'))
+        painter.fillPath(outline, QtGui.QColor(Common.background))
         painter.save()
         painter.setClipPath(outline)
         area = self.rect().adjusted(10, 10, -10, -10)
@@ -55,7 +57,7 @@ class CompoundPreview(QtWidgets.QWidget):
             painter.setPen(QtGui.QColor('#222'))
             painter.drawText(area, QtCore.Qt.AlignmentFlag.AlignCenter | QtCore.Qt.TextFlag.TextWordWrap, self.message)
         painter.restore()
-        painter.setPen(QtGui.QPen(QtGui.QColor('#111'), 1.5))
+        painter.setPen(QtGui.QPen(QtGui.QColor(Common.ink), stroke(1.5)))
         painter.drawPath(outline)
 
 

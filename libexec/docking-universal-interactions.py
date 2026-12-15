@@ -23,6 +23,8 @@ from datetime import datetime
 from pathlib import Path
 
 from docking_universal.plip_runtime import plip_invocation
+from docking_universal.figure_drawing import pymol_color, pymol_output_settings, stroke
+from docking_universal.figure_theme import Common, Contact, Scene
 
 
 # -----------------------------
@@ -249,13 +251,13 @@ def generate_all_in_one_pml(
         "hide everything",
         "remove (complex and polymer.protein and hydro and neighbor elem C)",
         "show cartoon, complex and polymer.protein",
-        "color slate, complex and polymer.protein",
-        "set cartoon_transparency, 0.35",
+        f"color {Scene.structure}, complex and polymer.protein",
+        f"set cartoon_transparency, {Scene.cavity_transparency}",
         "hide sticks, (polymer.protein and hydro and neighbor elem C)",
         "",
         "# Selected ligand / heteroatom display",
         "show spheres, complex and inorganic",
-        "color orange, complex and inorganic",
+        f"color {Scene.inorganic}, complex and inorganic",
         "",
     ]
     if typed_ligand_sdf:
@@ -269,7 +271,7 @@ def generate_all_in_one_pml(
             f"load {typed_load_path}, typed_ligand",
             f"hide everything, complex and resn {ligand_resname} and chain {ligand_chain} and resi {ligand_position}",
             "show sticks, typed_ligand",
-            "color gray70, typed_ligand and elem C",
+            f"color {Scene.receptor}, typed_ligand and elem C",
             "util.cnc typed_ligand",
             "",
         ])
@@ -303,10 +305,10 @@ def generate_all_in_one_pml(
                 )
             if lig_type == "ION":
                 lines.append(f"show spheres, {sel}")
-                lines.append(f"color orange, {sel}")
+                lines.append(f"color {Scene.inorganic}, {sel}")
             else:
                 lines.append(f"show sticks, {sel}")
-                lines.append(f"color gray70, {sel}")
+                lines.append(f"color {Scene.receptor}, {sel}")
                 lines.append(f"util.cnc {sel}")
             lines.append(f"# Binding site {bs_id}: {lig_name} {lig_chain}:{lig_position} type={lig_type}")
             lines.append("")
@@ -330,7 +332,7 @@ def generate_all_in_one_pml(
             f"select {sel}, complex and polymer.protein and chain {chain} and resi {resi_string}"
         )
         lines.append(f"show sticks, {sel}")
-        lines.append(f"color marine, {sel}")
+        lines.append(f"color {pymol_color(Contact.residue_colors[1])}, {sel}")
         lines.append("")
 
     for chain, residues in sorted(contact_residues_by_chain.items()):
@@ -340,7 +342,7 @@ def generate_all_in_one_pml(
             f"select {sel}, complex and polymer.protein and chain {chain} and resi {resi_string}"
         )
         lines.append(f"show sticks, {sel}")
-        lines.append(f"color tv_blue, {sel}")
+        lines.append(f"color {pymol_color(Contact.residue_colors[0])}, {sel}")
         lines.append("")
 
     # Interaction groups
@@ -390,7 +392,7 @@ def generate_all_in_one_pml(
                 counts["hydrophobic"],
                 ligcoo,
                 protcoo,
-                "gray50",
+                pymol_color(Contact.styles["hydrophobic_interaction"][1]),
                 comment,
                 "PLIP_hydrophobic",
             )
@@ -419,7 +421,7 @@ def generate_all_in_one_pml(
                 counts["hbond"],
                 ligcoo,
                 protcoo,
-                "yellow",
+                pymol_color(Contact.styles["hydrogen_bond"][1]),
                 comment,
                 "PLIP_hbonds",
             )
@@ -448,7 +450,7 @@ def generate_all_in_one_pml(
                 counts["pistack"],
                 ligcoo,
                 protcoo,
-                "green",
+                pymol_color(Contact.styles["pi_stack"][1]),
                 comment,
                 "PLIP_pistacking",
             )
@@ -477,7 +479,7 @@ def generate_all_in_one_pml(
                 counts["metal"],
                 metalcoo,
                 targetcoo,
-                "magenta",
+                pymol_color(Contact.styles["metal_complex"][1]),
                 comment,
                 "PLIP_metal",
             )
@@ -487,13 +489,13 @@ def generate_all_in_one_pml(
         "group PLIP_interactions, PLIP_hydrophobic PLIP_hbonds PLIP_pistacking PLIP_metal",
         "",
         "# Display settings",
-        "set dash_width, 2.0",
-        "set dash_gap, 0.25",
-        "set sphere_scale, 0.20",
-        "set stick_radius, 0.16",
+        f"set dash_width, {stroke(Contact.preview_dash_width)}",
+        f"set dash_gap, {Contact.preview_dash_gap}",
+        f"set sphere_scale, {Contact.preview_sphere * Common.marker_scale}",
+        f"set stick_radius, {stroke(Contact.preview_radius)}",
         "hide sticks, (polymer.protein and hydro and neighbor elem C)",
         "hide labels, all",
-        "bg_color white",
+        *pymol_output_settings(),
         "",
         "# Zoom to selected PLIP ligand objects",
         f"zoom {' or '.join(ligand_selections) if ligand_selections else 'complex and (organic or inorganic)'}, 10",

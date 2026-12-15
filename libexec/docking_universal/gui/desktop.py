@@ -4466,7 +4466,11 @@ if QtWidgets is not None:
             representatives = {}
             for root, pose in poses:
                 key = (Path(root), pose.cluster_id)
-                if key not in representatives or (pose.energy_kcal_per_mol, pose.pose_id) < (representatives[key].energy_kcal_per_mol, representatives[key].pose_id):
+                if key not in representatives or (
+                    (pose.energy_kcal_per_mol if pose.energy_kcal_per_mol is not None else float('inf'), pose.pose_id)
+                    < (representatives[key].energy_kcal_per_mol
+                       if representatives[key].energy_kcal_per_mol is not None else float('inf'), representatives[key].pose_id)
+                ):
                     representatives[key] = pose
             if not representatives:
                 self.batch_plip_status.setText('No cluster representatives are available for this compound.')
@@ -4474,8 +4478,13 @@ if QtWidgets is not None:
                 return
             energy_representatives = representatives.copy()
             rows = self.results_model.cluster_comparison(compound)
-            if rows and all('gnina_pose_id' in row for row in rows):
-                wanted = {(Path(row['analysis']), row['gnina_pose_id']) for row in rows}
+            if any('gnina_pose_id' in row for row in rows):
+                wanted = set()
+                for row in rows:
+                    root, cluster = Path(row['analysis']), int(row['cluster_id'])
+                    representative = energy_representatives.get((root, cluster))
+                    pose_id = row.get('gnina_pose_id') or (representative.pose_id if representative else None)
+                    wanted.add((root, pose_id))
                 representatives = {(Path(root), pose.cluster_id): pose for root, pose in poses
                                    if (Path(root), pose.pose_id) in wanted}
             saved = {(Path(item.analysis_root), int(item.cluster_id), item.pose_id)
@@ -4593,10 +4602,22 @@ if QtWidgets is not None:
                 or self.screen_exploratory_approval.isChecked()
             )
             active = getattr(self, "state", None) and self.state.active_job
-            gnina = self.screening_setup_panel.gnina_rescore
+            ranking = self.screening_setup_panel.pose_ranking
             can_rescore = bool(plan.get("gnina_available") and self.screen_analysis.currentData() != "none")
-            gnina.setVisible(can_rescore)
-            gnina.setEnabled(can_rescore and not active)
+            can_combine = can_rescore and plan.get("boltz_available", False)
+            ranking.model().item(ranking.findData("gnina")).setEnabled(can_rescore)
+            ranking.model().item(ranking.findData("consensus")).setEnabled(can_combine)
+            if plan:
+                preferred = self.screening_setup_panel.preferred_pose_ranking
+                index = ranking.findData(preferred)
+                if not ranking.model().item(index).isEnabled():
+                    index = ranking.findData("gnina" if can_rescore else "engine")
+                ranking.setCurrentIndex(index)
+            ranking.setEnabled(can_rescore and not active)
+            ranking.setItemData(ranking.findData("consensus"),
+                                "Scores poses from both engines on their respective receptors." if can_combine
+                                else "Requires local GNINA and a configured Boltz-2 runtime and cache.",
+                                QtCore.Qt.ItemDataRole.ToolTipRole)
             self.screening_setup_panel.another_run_button.setVisible(bool(
                 getattr(self, 'state', None) and self.state.workflow_data.get('latest_screening_output')))
             self.screening_setup_panel.another_run_button.setEnabled(not bool(active))
@@ -4668,9 +4689,9 @@ if QtWidgets is not None:
             cpu = self.screening_setup_panel.cpu_override()
             if cpu is not None:
                 payload['cpu'] = cpu
-            gnina = self.screening_setup_panel.gnina_rescore
-            if gnina.isEnabled() and gnina.isChecked():
-                payload["gnina_rescore"] = True
+            ranking = self.screening_setup_panel.pose_ranking
+            requested_ranking = ranking.currentData() if ranking.isEnabled() else "engine"
+            payload["pose_ranking"] = requested_ranking
             selection = self.screening_setup_panel.library_panel.selection()
             if selection is not None:
                 payload["ligand_selection"] = selection
@@ -6194,27 +6215,36 @@ if QtWidgets is not None:
             previous = [table.item(selected.row(), 0).data(QtCore.Qt.ItemDataRole.UserRole)
                         for selected in selected_rows if table.item(selected.row(), 0)]
             rows = self.results_model.cluster_comparison(compound) if compound else ()
-            gnina = bool(rows) and all('gnina_rank' in row for row in rows)
+            gnina = any('gnina_rank' in row for row in rows)
+            all_ranked = gnina and all('gnina_rank' in row for row in rows)
+            combined = any(row.get('combined_ranking') for row in rows)
             gnina_errors = sorted({row['gnina_error'] for row in rows if 'gnina_error' in row})
+            consensus_notes = sorted({row['consensus_note'] for row in rows if row.get('consensus_note')})
             table.setColumnHidden(9, not gnina)
             table.setColumnHidden(10, not gnina)
-            table.horizontalHeaderItem(0).setText('GNINA rank' if gnina else 'Rank')
+            table.horizontalHeaderItem(0).setText('GNINA rank' if all_ranked else 'Rank')
             title = self.results_review_panel.cluster_comparison_label
-            title.setText('Cluster comparison · ranked by GNINA' if gnina else
+            title.setText('Cluster comparison · Vina + Boltz-2 consensus' if combined else
+                          'Combined ranking unavailable · ranked by GNINA' if all_ranked and consensus_notes else
+                          'Cluster comparison · ranked by GNINA' if all_ranked else
+                          'Cluster comparison · ranking varies by site' if gnina else
                           'GNINA rescoring incomplete · ranked by Vina' if gnina_errors else
                           'Cluster comparison · green = lowest energy')
-            title.setToolTip('\n'.join(gnina_errors))
+            title.setToolTip('\n'.join(gnina_errors + consensus_notes))
             saved_interactions = self.results_model.cluster_interactions(self.state, compound) if compound else ()
             representatives = {}
             for root, pose in (self.results_model.poses(compound) if compound else ()):
                 identity = (str(root), str(pose.cluster_id))
-                if identity not in representatives or (pose.energy_kcal_per_mol, pose.pose_id) < representatives[identity]:
+                if pose.energy_kcal_per_mol is not None and (
+                        identity not in representatives or (pose.energy_kcal_per_mol, pose.pose_id) < representatives[identity]):
                     representatives[identity] = (pose.energy_kcal_per_mol, pose.pose_id)
             gnina_poses = {}
             if gnina:
                 for row in rows:
+                    if 'gnina_pose_id' not in row:
+                        continue
                     identity = (row['analysis'], str(int(row['cluster_id'])))
-                    vina_pose_id = representatives[identity][1]
+                    vina_pose_id = representatives.get(identity, (None, None))[1]
                     gnina_poses[identity] = (row['gnina_pose_id'], vina_pose_id)
                     row['review_pose_id'] = row['gnina_pose_id']
                     row['vina_pose_id'] = vina_pose_id
@@ -6241,13 +6271,15 @@ if QtWidgets is not None:
                 table.setSortingEnabled(False)
                 table.setRowCount(len(rows))
                 for index, row in enumerate(rows):
-                    best = row['gnina_rank'] == 1 if gnina else lowest is not None and scores[index] == lowest
+                    best = row.get('gnina_rank') == 1 if 'gnina_rank' in row else lowest is not None and scores[index] == lowest
                     has_plip = (str(row.get('analysis')), str(int(row['cluster_id']))) in saved_clusters if str(row.get('cluster_id', '')).isdigit() else False
-                    values = (row['gnina_rank'] if gnina else row.get('energy_rank'), row.get('cluster_id'), row.get('site'),
+                    site = row['site'] + ' · Boltz-2' if row.get('pose_source') == 'boltz2' else row['site']
+                    values = (row.get('gnina_rank', row.get('energy_rank')), row.get('cluster_id'), site,
                               row.get('best_energy_kcal_per_mol'), row.get('median_energy_kcal_per_mol'),
                               row.get('pose_count'), row.get('seed_support'), row.get('conformer_support'),
                               'Saved' if has_plip else 'Not yet',
-                              f"{row['gnina_score']:.5f}" if gnina else None, row.get('energy_rank') if gnina else None)
+                              f"{row['gnina_score']:.5f}" if 'gnina_score' in row else None,
+                              row.get('energy_rank') if gnina else None)
                     numeric_columns = {0, 1, 3, 4, 5, 6, 7, 9, 10}
                     for column, value in enumerate(values):
                         item = (NumericTableItem if column in numeric_columns else QtWidgets.QTableWidgetItem)(str(value if value not in (None, '') else '—'))
@@ -6483,7 +6515,8 @@ if QtWidgets is not None:
             self.pose_results.setRowCount(len(rows))
             for row, (analysis, record) in enumerate(rows):
                 values = (
-                    record.pose_id, record.cluster_id, f"{record.energy_kcal_per_mol:g} kcal/mol",
+                    record.pose_id, record.cluster_id,
+                    record.score_label if record.energy_kcal_per_mol is not None else '—',
                     "yes" if record.selected_cluster else "no",
                     record.seed if record.seed is not None else "NA",
                     record.conformer or "NA", record.model if record.model is not None else "NA",
@@ -6494,6 +6527,9 @@ if QtWidgets is not None:
                     if column in {0, 1, 2, 4, 6}:
                         numeric = record.energy_kcal_per_mol if column == 2 else value
                         item.setData(QtCore.Qt.ItemDataRole.UserRole + 1, numeric)
+                    if column == 2:
+                        item.setData(QtCore.Qt.ItemDataRole.UserRole + 2, record.score_label)
+                        item.setToolTip(record.score_label)
                     if column == 7 and value == 'Saved':
                         item.setForeground(QtGui.QColor('#0759a6'))
                         font = item.font(); font.setBold(True); item.setFont(font)
@@ -6552,8 +6588,10 @@ if QtWidgets is not None:
                     compound, analysis, cluster_id, int(pose_id), site=analysis.parent.name,
                 )
             row = selected[0].row()
+            score = self.pose_results.item(row, 2)
             self._request_pose_interaction(analysis, int(pose_id), cluster_id,
-                                           self.pose_results.item(row, 2).text(), mirrored_selection)
+                                           score.data(QtCore.Qt.ItemDataRole.UserRole + 2) or score.text(),
+                                           mirrored_selection)
 
         def _request_pose_interaction(self, analysis, pose_id, cluster_id, score, mirrored_selection, *, force_plip=False):
             force_plip = force_plip or getattr(self, '_force_plip_for_selection', False)

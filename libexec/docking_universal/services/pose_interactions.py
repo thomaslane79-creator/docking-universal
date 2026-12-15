@@ -15,11 +15,18 @@ from typing import Sequence
 class PoseReviewRecord:
     pose_id: int
     cluster_id: int
-    energy_kcal_per_mol: float
+    energy_kcal_per_mol: float | None
     seed: int | None
     conformer: str
     model: int | None
     selected_cluster: bool
+    gnina_score: float | None = None
+
+    @property
+    def score_label(self) -> str:
+        if self.energy_kcal_per_mol is not None:
+            return f"{self.energy_kcal_per_mol:g} kcal/mol"
+        return f"GNINA {self.gnina_score:.5f}" if self.gnina_score is not None else "—"
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -56,9 +63,11 @@ def build_pose_interaction_plan(
     evidence = cache / "plip" / "report.xml"
     manifest = cache / "interaction_manifest.json"
     cached = all(path.is_file() for path in (diagram, evidence, manifest))
+    score = ("--score", str(record.energy_kcal_per_mol)) if record.energy_kcal_per_mol is not None else (
+        "--cnnscore", str(record.gnina_score))
     command = tuple(map(str, worker_command)) + (
         "--cache", str(cache), "--pose-id", str(record.pose_id),
-        "--cluster-id", str(record.cluster_id), "--score", str(record.energy_kcal_per_mol),
+        "--cluster-id", str(record.cluster_id), *score,
         "--renderer-policy", "approved-poseedit-local-v1",
     )
     return PoseInteractionPlan(record, cache, command, diagram, evidence, manifest, cached)
@@ -123,7 +132,31 @@ def read_pose_inventory(analysis_root: Path | str) -> list[PoseReviewRecord]:
         raise ValueError(f"Invalid retained pose inventory: {exc}") from None
     if not records or len({record.pose_id for record in records}) != len(records):
         raise ValueError("Retained pose inventory is empty or contains duplicate pose IDs")
+    from .boltz_consensus import read_consensus
+    consensus, _ = read_consensus(analysis)
+    if consensus:
+        selected = {row["pose_id"] for row in consensus["clusters"]}
+        records.extend(PoseReviewRecord(
+            int(row["pose_id"]), int(row["cluster_id"]), None, None, "Boltz-2",
+            int(row["model"]), row["pose_id"] in selected, float(row["cnnscore"]),
+        ) for row in consensus["candidates"])
     return sorted(records, key=lambda record: record.pose_id)
+
+
+def pose_sources(analysis: Path, pose_id: int) -> tuple[Path, Path, int]:
+    """Return the exact SDF record and receptor used to review a pose."""
+    from .boltz_consensus import CONSENSUS_FILE, candidate_paths, read_consensus
+    inventory = analysis / "clustering_manifest.json"
+    if (analysis / CONSENSUS_FILE).is_file() and inventory.is_file():
+        if pose_id > int(json.loads(inventory.read_text())["pose_count"]):
+            consensus, warning = read_consensus(analysis)
+            if consensus:
+                for row in consensus["candidates"]:
+                    if row["pose_id"] == pose_id:
+                        sdf, receptor = candidate_paths(analysis, consensus, row)
+                        return sdf, receptor, 1
+            raise ValueError(warning or f"Boltz-2 pose {pose_id} is missing from the retained ranking")
+    return analysis / "all_poses.sdf", analysis / "receptor.pdb", pose_id
 
 
 def pose_cache_directory(analysis_root: Path | str, pose_id: int) -> Path:
@@ -190,8 +223,7 @@ def materialize_pose_interaction_inputs(
     record = next((item for item in records if item.pose_id == pose_id), None)
     if record is None:
         raise ValueError(f"Pose {pose_id} is not present in the retained pose inventory")
-    pose_source = analysis / "all_poses.sdf"
-    receptor = analysis / "receptor.pdb"
+    pose_source, receptor, source_index = pose_sources(analysis, pose_id)
     cache = pose_cache_directory(analysis, pose_id)
     cache.mkdir(parents=True, exist_ok=True)
     provenance = {
@@ -210,9 +242,9 @@ def materialize_pose_interaction_inputs(
         except (OSError, json.JSONDecodeError):
             pass
     molecules = list(read_sdf(pose_source, removeHs=False))
-    if pose_id > len(molecules) or molecules[pose_id - 1] is None:
+    if source_index > len(molecules) or molecules[source_index - 1] is None:
         raise ValueError(f"Pose {pose_id} cannot be decoded from {pose_source}")
-    molecule = Chem.Mol(molecules[pose_id - 1])
+    molecule = Chem.Mol(molecules[source_index - 1])
     molecule.SetProp("_Name", f"pose_{pose_id:04d}")
     writer = sdf_writer(cache / "pose.sdf")
     writer.write(molecule)

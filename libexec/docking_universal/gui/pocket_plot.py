@@ -6,15 +6,17 @@ import re
 from pathlib import Path
 
 from .qt import QtCore, QtGui, QtWidgets
+from ..figure_theme import Common, Gui
+from ..figure_drawing import gap, stroke, text
 from ..pocket_metadata import POCKET_COLORS, candidate_pocket_number, candidate_display_labels
 from .pocket_evidence import (
     conformation_summary, has_obstruction_warning,
     LIGAND_EVIDENCE_COLOR, OBSTRUCTION_COLOR, OBSTRUCTION_BACKGROUND,
 )
 
-REMOVED_COMPONENT_COLOR = '#6e2c91'
-REMOVED_COMPONENT_BACKGROUND = '#f3e8fa'
-SUPPORTING_COMPONENT_COLOR = '#66727d'
+REMOVED_COMPONENT_COLOR = Gui.removed
+REMOVED_COMPONENT_BACKGROUND = Gui.removed_background
+SUPPORTING_COMPONENT_COLOR = Gui.supporting
 
 
 def _potential_ligand(observation, include_fragments=False):
@@ -201,7 +203,7 @@ class PocketScorePlot(QtWidgets.QWidget):
                 self.removed_components[identity] = [
                     f"{r['residue']} {r['chain'] or '(blank)'}:{r['number']}" for r in removed]
             pocket_number = candidate_pocket_number(candidate)
-            color = self.COLORS[(pocket_number - 1) % len(self.COLORS)] if pocket_number else '#66727d'
+            color = self.COLORS[(pocket_number - 1) % len(self.COLORS)] if pocket_number else Gui.supporting
             self.points.append((identity, value, color))
         # Rank the displayed points by the detector score; unscored ligand
         # evidence follows them. The stable IDs continue to drive selection.
@@ -220,7 +222,7 @@ class PocketScorePlot(QtWidgets.QWidget):
                            or (self.include_selected and point[0] == self.selected)]
         # The compact view adapts its key to the available width. The full
         # graph retains horizontal scrolling for large numbers of sites.
-        self.setMinimumWidth(0 if self.top_count is not None else max(340, 230 + len(self.points) * 65))
+        self.setMinimumWidth(0 if self.top_count is not None else max(340, self._key_space() + len(self.points) * gap(65)))
         self._adjust_plot_height()
         self.setVisible(bool(self.points))
         self.update()
@@ -250,6 +252,11 @@ class PocketScorePlot(QtWidgets.QWidget):
     def _axis_bottom(self):
         return 150 if self._compact_height else 184
 
+    def _key_space(self):
+        metrics = QtGui.QFontMetricsF(self._plot_font(Gui.legend, legend=True))
+        longest = max((metrics.horizontalAdvance(label) for _, label in self._legend_entries()), default=0)
+        return max(230, math.ceil(longest) + gap(90))
+
     def positions(self):
         if not self.points:
             return []
@@ -257,19 +264,20 @@ class PocketScorePlot(QtWidgets.QWidget):
         lo = min([0, *scores])
         hi = max([0, *scores])
         span = max(hi - lo, 0.01)
+        width = self._plot_width()
         return [QtCore.QPointF(
-            40 + (index + .5) * self._plot_width() / len(self.points),
+            40 + (index + .5) * width / len(self.points),
             self._axis_bottom - (point[1] - lo) / span * (72 if self._compact_height else 94)
             if point[1] is not None else self._axis_bottom + 13,
         ) for index, point in enumerate(self.points)]
 
     def _plot_width(self):
         # Don't spread a small number of sites across a very wide window.
-        space = self.width() - (55 if not self._legend_entries() or self._legend_below() else 230)
-        return max(1, min(max(1, len(self.points)) * 82, space))
+        space = self.width() - (55 if not self._legend_entries() or self._legend_below() else self._key_space())
+        return max(1, min(max(1, len(self.points)) * gap(82), space))
 
     def _legend_below(self):
-        return bool(self._legend_entries()) and self.top_count is not None and self.width() < 230 + max(1, len(self.points)) * 65
+        return bool(self._legend_entries()) and self.top_count is not None and self.width() < self._key_space() + max(1, len(self.points)) * gap(65)
 
     def _legend_entries(self):
         displayed = {identity for identity, _, _ in self.points}
@@ -284,9 +292,19 @@ class PocketScorePlot(QtWidgets.QWidget):
         )
         return [(kind, label) for kind, label, present in entries if present]
 
-    def _legend_columns(self):
+    def _plot_font(self, size, *, legend=False):
         font = QtGui.QFont(self.font())
-        font.setPointSizeF(10)
+        if Common.font_family:
+            font.setFamily(Common.font_family)
+        font.setPointSizeF(text(size, legend=legend))
+        return font
+
+    def _legend_row(self):
+        height = QtGui.QFontMetrics(self._plot_font(Gui.compact_legend, legend=True)).height()
+        return max(gap(Gui.legend_row), height + gap(3))
+
+    def _legend_columns(self):
+        font = self._plot_font(Gui.compact_legend, legend=True)
         metrics = QtGui.QFontMetricsF(font)
         widest = max((metrics.horizontalAdvance(label)
                       for _, label in self._legend_entries()), default=0) + 27
@@ -295,27 +313,27 @@ class PocketScorePlot(QtWidgets.QWidget):
     def paintEvent(self, event):
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
-        painter.fillRect(self.rect(), QtGui.QColor("white"))
-        painter.setPen(QtGui.QColor("#222222"))
-        font = painter.font()
+        painter.fillRect(self.rect(), QtGui.QColor(Common.background))
+        painter.setPen(QtGui.QColor(Common.axis))
+        font = self._plot_font(Gui.title)
         font.setBold(True)
-        font.setPointSize(13)
         painter.setFont(font)
         painter.drawText(12, 20, "Choose a docking region")
         font.setBold(False)
-        font.setPointSize(10)
+        font.setPointSizeF(text(Gui.subtitle))
         painter.setFont(font)
         axis_top = 48 if self._compact_height else 60
         axis_bottom = self._axis_bottom
         if not self._compact_height:
             painter.drawText(12, 38, "Click a site · unscored sites are below the axis")
+        painter.setPen(QtGui.QPen(QtGui.QColor(Common.axis), stroke(1)))
         painter.drawLine(40, axis_top, 40, axis_bottom)
-        painter.drawLine(40, axis_bottom, 40 + self._plot_width(), axis_bottom)
+        painter.drawLine(QtCore.QPointF(40, axis_bottom), QtCore.QPointF(40 + self._plot_width(), axis_bottom))
         painter.save()
         painter.translate(14, (axis_bottom + axis_top) / 2)
         painter.rotate(-90)
         axis_font = painter.font()
-        axis_font.setPointSizeF(15)
+        axis_font.setPointSizeF(text(Gui.axis))
         painter.setFont(axis_font)
         axis_label = f"{self.detector} score"
         metrics = painter.fontMetrics()
@@ -326,12 +344,12 @@ class PocketScorePlot(QtWidgets.QWidget):
         )
         painter.restore()
         value_font = painter.font()
-        value_font.setPointSizeF(12.5)
+        value_font.setPointSizeF(text(Gui.score))
         painter.setFont(value_font)
         for point, position in zip(self.points, self.positions()):
             identity, score, color = point
-            radius = 8 if identity == self.selected else 5
-            painter.setPen(QtGui.QPen(QtGui.QColor("#222222"), 2 if identity == self.selected else 1))
+            radius = (Gui.selection_radius if identity == self.selected else Gui.radius) * Common.marker_scale
+            painter.setPen(QtGui.QPen(QtGui.QColor(Common.axis), stroke(2 if identity == self.selected else 1)))
             painter.setBrush(QtGui.QColor(color))
             if identity in self.input_ligand_sites:
                 self._draw_input_ligand_marker(painter, position, color, radius + 3)
@@ -339,13 +357,13 @@ class PocketScorePlot(QtWidgets.QWidget):
                 painter.drawEllipse(position, radius, radius)
             if self.evidence_counts.get(identity):
                 painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-                painter.setPen(QtGui.QPen(QtGui.QColor(LIGAND_EVIDENCE_COLOR), 2.5))
-                painter.drawEllipse(position, 13, 13)
+                painter.setPen(QtGui.QPen(QtGui.QColor(LIGAND_EVIDENCE_COLOR), stroke(2.5)))
+                painter.drawEllipse(position, Gui.ring_radius * Common.marker_scale, Gui.ring_radius * Common.marker_scale)
             elif self.supporting_counts.get(identity):
                 painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-                painter.setPen(QtGui.QPen(QtGui.QColor(SUPPORTING_COMPONENT_COLOR), 2.5, QtCore.Qt.PenStyle.DashLine))
-                painter.drawEllipse(position, 13, 13)
-            painter.setPen(QtGui.QColor("#222222"))
+                painter.setPen(QtGui.QPen(QtGui.QColor(SUPPORTING_COMPONENT_COLOR), stroke(2.5), QtCore.Qt.PenStyle.DashLine))
+                painter.drawEllipse(position, Gui.ring_radius * Common.marker_scale, Gui.ring_radius * Common.marker_scale)
+            painter.setPen(QtGui.QColor(Common.axis))
             if score is not None:
                 painter.drawText(QtCore.QRectF(position.x() - 48, position.y() - 35, 96, 20),
                                  QtCore.Qt.AlignmentFlag.AlignCenter,
@@ -363,9 +381,7 @@ class PocketScorePlot(QtWidgets.QWidget):
 
     def _adjust_plot_height(self):
         rows = math.ceil(len(self._legend_entries()) / self._legend_columns()) if self._legend_below() else 0
-        height = 250 + rows * 22 if rows else 235
-        if self._compact_height:
-            height -= 184 - self._axis_bottom
+        height = self._axis_bottom + (66 + rows * self._legend_row() if rows else 51)
         if self.height() != height:
             self.setFixedHeight(height)
             self.layoutHeightChanged.emit(height)
@@ -381,36 +397,37 @@ class PocketScorePlot(QtWidgets.QWidget):
             return
         legend_font = painter.font()
         below = self._legend_below()
-        legend_font.setPointSizeF(10 if below else 11.25)
+        legend_font.setPointSizeF(text(Gui.compact_legend if below else Gui.legend, legend=True))
         painter.setFont(legend_font)
         x = 12 if below else 40 + self._plot_width() + 20
-        painter.setPen(QtGui.QColor('#222222'))
+        painter.setPen(QtGui.QColor(Common.axis))
         painter.drawText(QtCore.QPointF(x, self._axis_bottom + 56 if below else 55), 'Key')
         columns = self._legend_columns() if below else 1
         rows = math.ceil(len(entries) / columns)
+        row_height = self._legend_row()
         for index, (kind, label) in enumerate(entries):
             item_x = x + (index // rows) * ((self.width() - 24) / columns) if below else x
-            baseline = self._axis_bottom + 76 + (index % rows) * 22 if below else 78 + index * 22
+            baseline = (self._axis_bottom + 76 + (index % rows) * row_height) if below else 78 + index * row_height
             center = QtCore.QPointF(item_x + 5, baseline - 5)
             if kind in ('ligand', 'support'):
                 color = LIGAND_EVIDENCE_COLOR if kind == 'ligand' else SUPPORTING_COMPONENT_COLOR
                 style = QtCore.Qt.PenStyle.SolidLine if kind == 'ligand' else QtCore.Qt.PenStyle.DashLine
-                painter.setPen(QtGui.QPen(QtGui.QColor(color), 2, style))
+                painter.setPen(QtGui.QPen(QtGui.QColor(color), stroke(2), style))
                 painter.setBrush(QtCore.Qt.BrushStyle.NoBrush)
-                painter.drawEllipse(center, 5, 5)
+                painter.drawEllipse(center, Gui.radius * Common.marker_scale, Gui.radius * Common.marker_scale)
             elif kind == 'input':
-                self._draw_input_ligand_marker(painter, center, '#333333', 6)
+                self._draw_input_ligand_marker(painter, center, Common.outline, 6)
             elif kind == 'obstruction':
                 self._draw_obstruction_marker(painter, QtCore.QRectF(item_x - 2, baseline - 13, 14, 14))
             else:
                 self._draw_removed_component_marker(painter, QtCore.QRectF(item_x - 1, baseline - 11, 12, 12))
-            painter.setPen(QtGui.QColor('#222222'))
+            painter.setPen(QtGui.QColor(Common.axis))
             painter.drawText(QtCore.QPointF(item_x + 19, baseline), label)
 
     @staticmethod
     def _draw_input_ligand_marker(painter, center, color, radius):
         painter.save()
-        painter.setPen(QtGui.QPen(QtGui.QColor('#222222'), 1))
+        painter.setPen(QtGui.QPen(QtGui.QColor(Common.axis), stroke(1)))
         painter.setBrush(QtGui.QColor(color))
         points = []
         for index in range(10):
@@ -436,12 +453,12 @@ class PocketScorePlot(QtWidgets.QWidget):
     @staticmethod
     def _draw_removed_component_marker(painter, rect):
         painter.save()
-        painter.setPen(QtGui.QPen(QtGui.QColor(REMOVED_COMPONENT_COLOR), 1.5))
+        painter.setPen(QtGui.QPen(QtGui.QColor(REMOVED_COMPONENT_COLOR), stroke(1.5)))
         painter.setBrush(QtGui.QColor(REMOVED_COMPONENT_BACKGROUND))
         painter.drawRoundedRect(rect, 2, 2)
         font = painter.font()
         font.setBold(True)
-        font.setPointSize(12 if rect.width() > 16 else 9)
+        font.setPointSizeF(text(12 if rect.width() > 16 else 9))
         painter.setFont(font)
         painter.drawText(rect, QtCore.Qt.AlignmentFlag.AlignCenter, '−')
         painter.restore()
@@ -449,19 +466,19 @@ class PocketScorePlot(QtWidgets.QWidget):
     @staticmethod
     def _draw_obstruction_marker(painter, rect):
         painter.save()
-        painter.setPen(QtGui.QPen(QtGui.QColor(OBSTRUCTION_COLOR), 1.5))
+        painter.setPen(QtGui.QPen(QtGui.QColor(OBSTRUCTION_COLOR), stroke(1.5)))
         painter.setBrush(QtGui.QColor(OBSTRUCTION_BACKGROUND))
         painter.drawEllipse(rect)
         font = painter.font()
         font.setBold(True)
-        font.setPointSize(12 if rect.width() > 16 else 11)
+        font.setPointSizeF(text(12 if rect.width() > 16 else 11))
         painter.setFont(font)
         painter.drawText(rect, QtCore.Qt.AlignmentFlag.AlignCenter, "!")
         painter.restore()
 
     def _hit(self, position):
         for point, center in zip(self.points, self.positions()):
-            label_top = 194 if point[1] is not None else 210
+            label_top = self._axis_bottom + (10 if point[1] is not None else 26)
             label = QtCore.QRectF(center.x() - 32, label_top - 4, 64, 28)
             warning = point[0] in self.conflicts and self.obstruction_marker_rect(center).contains(position)
             removed = point[0] in self.removed_components and self.removed_component_marker_rect(center).contains(position)

@@ -10,8 +10,10 @@ from .explanations import ExplanationLabel, ExplanationWindow
 from .navigation_table import enable_table_sorting, numeric_cell
 
 from ..pocket_metadata import LIGAND_EVIDENCE_GREEN as LIGAND_EVIDENCE_COLOR
-OBSTRUCTION_COLOR = "#a85b00"
-OBSTRUCTION_BACKGROUND = "#fff1b8"
+from ..figure_theme import Gui
+
+OBSTRUCTION_COLOR = Gui.obstruction
+OBSTRUCTION_BACKGROUND = Gui.obstruction_background
 
 
 def has_obstruction_warning(conformation: dict) -> bool:

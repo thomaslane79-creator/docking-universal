@@ -82,6 +82,18 @@ def method_signature(root):
         protocol_bytes = protocol.read_bytes()
         record = {key: manifest[key] for key in required}
         record['protocol_sha256'] = hashlib.sha256(protocol_bytes).hexdigest()
+        gnina_receipts = [_read(path) for path in (root / 'compounds').glob('**/pose_analysis/gnina_ranking.json')]
+        mode = manifest.get('pose_ranking') or ('gnina' if gnina_receipts else 'engine')
+        record['pose_ranking'] = mode
+        if mode in {'gnina', 'consensus'}:
+            if not gnina_receipts or any(row['status'] != 'completed' for row in gnina_receipts):
+                raise ValueError('GNINA scoring was incomplete')
+            record['gnina_executables'] = sorted({row['executable_sha256'] for row in gnina_receipts})
+        if mode == 'consensus':
+            receipts = [_read(path) for path in (root / 'compounds').glob('**/pose_analysis/consensus_ranking.json')]
+            if len(receipts) != len(gnina_receipts) or any(row['status'] != 'completed' for row in receipts):
+                raise ValueError('Combined scoring was incomplete')
+            record['boltz_runtimes'] = sorted({json.dumps(row['runtime'], sort_keys=True) for row in receipts})
         return json.dumps(record, sort_keys=True, separators=(',', ':'))
     except (OSError, ValueError, TypeError, KeyError) as exc:
         raise ValueError(f'Cannot verify the methods for {root.name}: {exc}') from exc
@@ -210,6 +222,7 @@ def build_merged_report(roots, reports, output, python_executable, report_script
                 _stage_reference(item, stage / 'inputs' / item.name)
         summary = _read(first / 'report' / 'study_summary.json')
         summary['compounds'] = []
+        summary['site_pose_rankings'] = []
         inventory = {'compounds': []}
         for number, root in enumerate(roots, 1):
             run_summary = _read(root / 'report' / 'study_summary.json')
@@ -226,6 +239,10 @@ def build_merged_report(roots, reports, output, python_executable, report_script
                 label = f'{retained_compound_name(root, old)} (run {number}: {root.name})'
                 _stage_reference(root / 'compounds' / old, stage / 'compounds' / new)
                 summary['compounds'].append({**compound, 'compound_id': new, 'compound_name': label, 'user_display_name': label})
+                summary['site_pose_rankings'].extend(
+                    {**site, 'compound': label, 'compound_id': new}
+                    for site in run_summary.get('site_pose_rankings', []) if site.get('compound_id') == old
+                )
                 inventory['compounds'].append({**by_id[old], 'compound_id': new, 'compound_name': label, 'user_display_name': label})
                 for asset in (root / 'report').glob(old + '_*'):
                     if asset.is_file():

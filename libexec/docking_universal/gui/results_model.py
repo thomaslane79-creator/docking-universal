@@ -35,9 +35,12 @@ class ClusterInteraction:
     score: object
     population: object
     pose_id: int | None = None
+    gnina_score: float | None = None
 
     @property
     def label(self) -> str:
+        if self.gnina_score is not None:
+            return f"Cluster {self.cluster_id} · {self.site} · Boltz-2 · GNINA {self.gnina_score:.5f}"
         return (
             f"Energy rank {self.rank} · Cluster {self.cluster_id} · {self.site} · "
             f"{self.score} kcal/mol · {self.population} poses"
@@ -105,6 +108,7 @@ class ResultsReviewModel:
     @staticmethod
     def cluster_comparison(compound: Path) -> tuple[dict, ...]:
         """Return every retained cluster, including those without diagrams."""
+        from ..services.boltz_consensus import read_consensus
         from ..services.gnina import read_ranking
 
         rows = []
@@ -112,8 +116,10 @@ class ResultsReviewModel:
             analysis = summary.parent
             site = analysis.parent.name if analysis.parent != Path(compound) else 'primary site'
             scored, error = read_ranking(analysis)
+            consensus, consensus_error = read_consensus(analysis)
             try:
                 with summary.open(newline='') as handle:
+                    base = {}
                     for row in csv.DictReader(handle):
                         values = {**row, 'site': site, 'analysis': str(analysis)}
                         rank = scored.get(row.get('cluster_id'))
@@ -122,12 +128,24 @@ class ResultsReviewModel:
                                           gnina_pose_id=rank["pose_id"])
                         if error:
                             values["gnina_error"] = error
-                        rows.append(values)
+                        if consensus_error:
+                            values["consensus_note"] = consensus_error
+                        base[row["cluster_id"]] = values
+                    if not consensus:
+                        rows.extend(base.values())
+                        continue
+                    for selection in consensus["clusters"]:
+                        identity = str(selection["cluster_id"])
+                        values = base.get(identity, {"cluster_id": identity, "site": site,
+                                                     "analysis": str(analysis), "pose_count": 1})
+                        rows.append(dict(values, gnina_rank=selection["rank"], gnina_score=selection["cnnscore"],
+                                         gnina_pose_id=selection["pose_id"], combined_ranking=True,
+                                         pose_source=selection["method"]))
             except OSError:
                 continue
         def ordering(row):
             try:
-                rank = int(row.get('energy_rank') or 999999)
+                rank = int(row.get('gnina_rank') or row.get('energy_rank') or 999999)
             except ValueError:
                 rank = 999999
             return (str(row['site']), rank)
@@ -181,7 +199,8 @@ class ResultsReviewModel:
             placeholder = analysis / f'cluster_{cluster_id:03d}' / 'interactions' / 'diagram.png'
             cluster = cls.cluster_interaction(placeholder, compound)
             values.append(ClusterInteraction(Path(item.path), analysis, cluster.cluster_id, cluster.site,
-                                             cluster.rank, metadata.get('score', 'NA'), cluster.population, pose_id))
+                                             cluster.rank, metadata.get('score', 'NA'), cluster.population, pose_id,
+                                             metadata.get('gnina_score')))
         # A worker can finish writing a valid result before the host disconnects
         # while registering it. Recover such results directly from the cache.
         existing = {item.diagram.resolve() for item in values}
@@ -199,7 +218,8 @@ class ResultsReviewModel:
             placeholder = analysis / f'cluster_{record.cluster_id:03d}' / 'interactions' / 'diagram.png'
             cluster = cls.cluster_interaction(placeholder, compound)
             values.append(ClusterInteraction(diagram, analysis, cluster.cluster_id, cluster.site,
-                                             cluster.rank, str(record.energy_kcal_per_mol), cluster.population, record.pose_id))
+                                             cluster.rank, str(record.energy_kcal_per_mol), cluster.population, record.pose_id,
+                                             record.gnina_score))
             existing.add(diagram.resolve())
         return tuple(sorted(values, key=lambda item: item.order_key))
 

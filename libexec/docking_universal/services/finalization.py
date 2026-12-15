@@ -53,6 +53,7 @@ def attach_report_reference_figures(protocol, report_root, state):
     for key, name in [('docking_box_overview', 'cavity_panel_B_structure.png'),
                       ('candidate_site_plot', 'cavity_panel_A_selection.png'),
                       ('selected_docking_boxes', 'cavity_selected_box.png'),
+                      ('selected_docking_boxes_metadata', 'cavity_selected_box.metadata.json'),
                       ('candidate_site_overview', 'cavity_panels_AB.png'),
                       ('candidate_site_overview_metadata', 'cavity_panels_AB.metadata.json')]:
         source = report_root / 'report' / name

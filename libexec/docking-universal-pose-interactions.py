@@ -20,7 +20,9 @@ def main() -> int:
     parser.add_argument("--cache", type=Path, required=True)
     parser.add_argument("--pose-id", type=int, required=True)
     parser.add_argument("--cluster-id", type=int, required=True)
-    parser.add_argument("--score", type=float, required=True)
+    scores = parser.add_mutually_exclusive_group(required=True)
+    scores.add_argument("--score", type=float, help="Docking energy in kcal/mol")
+    scores.add_argument("--cnnscore", type=float, help="GNINA CNNscore")
     parser.add_argument("--renderer-policy", required=True)
     parser.add_argument("--plip-command", default=os.environ.get("DOCKING_UNIVERSAL_PLIP", "plip"))
     parser.add_argument("--renderer", type=Path)
@@ -29,7 +31,9 @@ def main() -> int:
         raise ValueError(f"Unsupported interaction renderer policy: {args.renderer_policy}")
     cache = args.cache.expanduser().resolve()
     pose, complex_pdb = cache / "pose.sdf", cache / "complex.pdb"
-    receptor = cache.parent.parent / "receptor.pdb"
+    manifest = cache / "input_manifest.json"
+    receptor = (Path(json.loads(manifest.read_text())["receptor"]) if manifest.is_file()
+                else cache.parent.parent / "receptor.pdb")
     missing = [str(path) for path in (pose, complex_pdb, receptor) if not path.is_file()]
     if missing:
         raise FileNotFoundError("Retained exact-pose input is missing: " + ", ".join(missing))
@@ -79,7 +83,7 @@ def main() -> int:
     (cache / "interaction_manifest.json").write_text(json.dumps({
         "schema_name": "docking-universal-pose-interaction-result", "schema_version": 1,
         "pose_id": args.pose_id, "cluster_id": args.cluster_id,
-        "score_kcal_per_mol": args.score, "renderer_policy": APPROVED_POLICY,
+        "score_kcal_per_mol": args.score, "gnina_cnnscore": args.cnnscore, "renderer_policy": APPROVED_POLICY,
         "network_used": False, "ligand": str(pose), "receptor": str(receptor),
         "plip_xml": str((plip / "report.xml").resolve()), "diagram": str(diagram),
     }, indent=2) + "\n")

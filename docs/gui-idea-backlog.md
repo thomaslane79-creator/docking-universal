@@ -11,6 +11,20 @@ poses in Results Review. Validate against the local Apple Silicon scorer.
 A larger cross-docking panel with audited training overlap will inform a
 default and the manuscript claim.
 
+The user approved default GNINA ranking for Vina screening on December 13.
+Add a separate Vina and Boltz-2 option that scores each pose on the receptor
+used to generate it. Keep the score type and exact pose and receptor pairing
+visible in review. Validate the default, the combined run, and reopening
+existing results. The full PoseX comparison continues in its original checkout.
+
+### Guidance for choosing docking options (2026-12-13)
+
+The user requested in-app coaching based on the paired benchmarks. Use the
+existing site-selection explanation and add a compact ranking explanation
+beside the screening control. Explain when reusing a pose pool is sufficient
+and when an independent pose source may help. Score comparisons and runtime
+measurements from held-out cases inform future defaults.
+
 ### Example-driven tutorial wiki (end-of-project deliverable)
 
 The user wants a comprehensive, multi-chapter, example-driven tutorial covering all available

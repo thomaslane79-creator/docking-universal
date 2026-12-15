@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+from docking_universal.figure_drawing import style_molecule
 from docking_universal.sdf_io import read_sdf, WINDOWS
 
 
@@ -51,11 +52,13 @@ def draw_with_rdkit(source: Path, output: Path, width: int, height: int, legend:
     AllChem.Compute2DCoords(molecule)
     if output.suffix.lower() == ".svg":
         drawer = Draw.MolDraw2DSVG(width, height)
+        style_molecule(drawer.drawOptions())
         drawer.DrawMolecule(molecule, legend=legend)
         drawer.FinishDrawing()
         output.write_text(drawer.GetDrawingText())
     else:
-        image = Draw.MolToImage(molecule, size=(width, height), legend=legend)
+        image = Draw.MolToImage(molecule, size=(width, height), legend=legend,
+                                options=style_molecule(Draw.MolDrawOptions()))
         image.save(output)
     if converted:
         Path(converted.name).unlink(missing_ok=True)

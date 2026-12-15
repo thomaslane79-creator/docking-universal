@@ -3477,6 +3477,41 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertEqual(table.item(0, 10).text(), '4')
         self.assertEqual(table.item(0, 3).text(), '-8.0')
 
+    def test_screening_defaults_to_gnina_and_offers_combined_when_available(self):
+        panel = self.window.screening_setup_panel
+        ranking = panel.pose_ranking
+        index = ranking.findData('consensus')
+        self.window._screening_plan = {'gnina_available': True, 'boltz_available': False}
+        self.window._update_screening_controls()
+        self.assertEqual(ranking.currentData(), 'gnina')
+        self.assertFalse(ranking.model().item(index).isEnabled())
+        self.window._screening_plan['boltz_available'] = True
+        self.window._update_screening_controls()
+        self.assertTrue(ranking.model().item(index).isEnabled())
+        ranking.setCurrentIndex(index)
+        ranking.activated.emit(index)
+        self.window._update_screening_controls()
+        self.assertEqual(ranking.currentData(), 'consensus')
+
+    def test_combined_cluster_selects_boltz_pose_without_a_vina_energy(self):
+        from docking_universal.services.pose_interactions import PoseReviewRecord
+        compound = self.root / 'compound'
+        analysis = compound / 'pose_analysis'
+        row = {'cluster_id': '2', 'site': 'primary site', 'analysis': str(analysis),
+               'gnina_rank': 1, 'gnina_pose_id': 3, 'gnina_score': .93, 'pose_source': 'boltz2',
+               'combined_ranking': True}
+        poses = [(analysis, PoseReviewRecord(3, 2, None, None, 'Boltz-2', 1, True, .93))]
+        table = self.window.cluster_comparison
+        with patch.object(self.window.results_model, 'cluster_comparison', return_value=(row,)), \
+             patch.object(self.window.results_model, 'poses', return_value=poses), \
+             patch.object(self.window, '_selected_screening_compound', return_value=compound), \
+             patch.object(self.window, '_request_pose_interaction') as request:
+            self.window._populate_cluster_comparison(compound)
+            table.selectRow(0)
+            request.assert_called_once_with(analysis, 3, 2, 'GNINA 0.93000', False)
+        self.assertEqual(table.item(0, 3).text(), '—')
+        self.assertIn('Boltz-2', table.item(0, 2).text())
+
     def test_uncached_pose_displays_before_interaction_analysis(self):
         from types import SimpleNamespace
         from unittest.mock import Mock

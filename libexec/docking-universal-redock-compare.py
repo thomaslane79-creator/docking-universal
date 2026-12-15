@@ -11,6 +11,8 @@ import json
 import shutil
 import subprocess
 from pathlib import Path
+from docking_universal.figure_theme import Common, Plot, Scene
+from docking_universal.figure_drawing import pymol_color, pymol_output_settings, stroke, text as font_size
 from docking_universal.sdf_io import read_sdf, sdf_writer, write_pdb, read_pdb
 from docking_universal.tool_commands import locate_script_tool
 from docking_universal.meeko_export import export_sdf
@@ -96,7 +98,7 @@ def write_overlay_pml(output_dir, rmsd):
     pml_path = output_dir / "crystal_vs_top_pose.pml"
     lines = [
         "# Crystallographic ligand versus top-scoring redocked pose",
-        "# Magenta carbon: crystal; red carbon: this run's lowest-energy pose (not global cluster rank)",
+        f"# Crystal {Common.experimental}, run lowest energy {Common.ranks[0]}",
         f"# Symmetry-aware in-place heavy-atom RMSD: {rmsd:.3f} A",
         "reinitialize",
         f"cd {output_dir}",
@@ -107,16 +109,16 @@ def write_overlay_pml(output_dir, rmsd):
         "remove (receptor and polymer.protein and hydro and neighbor elem C)",
         "select nearby_residues, byres (receptor within 5 of (crystal_ligand or docked_ligand))",
         "show sticks, nearby_residues",
-        "color gray60, nearby_residues",
+        f"color {Scene.nearby}, nearby_residues",
         "hide sticks, (nearby_residues and hydro and neighbor elem C)",
         "show sticks, crystal_ligand",
-        "color magenta, crystal_ligand and elem C",
+        f"color {pymol_color(Common.experimental)}, crystal_ligand and elem C",
         "util.cnc crystal_ligand",
         "show sticks, docked_ligand",
-        "color red, docked_ligand and elem C",
+        f"color {pymol_color(Common.ranks[0])}, docked_ligand and elem C",
         "util.cnc docked_ligand",
-        "set stick_radius, 0.18",
-        "bg_color white",
+        f"set stick_radius, {stroke(Scene.overlay_radius)}",
+        *pymol_output_settings(),
         "zoom crystal_ligand or docked_ligand, 8",
         "orient crystal_ligand or docked_ligand",
     ]
@@ -129,16 +131,18 @@ def safe_value(value):
     return str(value).replace("-", "m").replace(".", "p").replace("+", "p")
 
 
+def _comparison_color(index, top_index, best_rmsd_index):
+    if index == top_index:
+        return pymol_color(Common.ranks[0])
+    return pymol_color(Plot.closest if index == best_rmsd_index else Common.other)
+
+
 def write_all_poses_pml(output_dir, rows, top_index, best_rmsd_index):
     """Write an inspectable PyMOL browser for every scored retained pose."""
     pml_path = output_dir / "crystal_vs_all_poses.pml"
-    carbon_colors = [
-        "gray70", "cyan", "orange", "violet", "salmon",
-        "teal", "yelloworange", "marine", "wheat", "purple",
-    ]
     lines = [
         "# Crystallographic ligand versus every redocked pose",
-        "# Magenta: crystal; red: this run's lowest-energy pose; green: local closest when distinct; other poses gray",
+        f"# Crystal {Common.experimental}, lowest energy {Common.ranks[0]}, closest {Plot.closest}, other {Common.other}",
         "# Local diagnostic only; final report assigns colors by global cluster energy rank.",
         "# Every pose is an individually toggleable object in the docked_poses group.",
         "reinitialize",
@@ -165,31 +169,26 @@ def write_all_poses_pml(output_dir, rows, top_index, best_rmsd_index):
     lines.extend([
         "hide everything, all",
         "show cartoon, receptor and polymer.protein",
-        "color slate, receptor and polymer.protein",
-        "set cartoon_transparency, 0.65, receptor",
+        f"color {Scene.structure}, receptor and polymer.protein",
+        f"set cartoon_transparency, {Scene.comparison_transparency}, receptor",
         "show sticks, crystal_ligand",
-        "color magenta, crystal_ligand and elem C",
+        f"color {pymol_color(Common.experimental)}, crystal_ligand and elem C",
         "util.cnc crystal_ligand",
     ])
 
     for index, object_name in enumerate(object_names):
-        if index == top_index:
-            color = "red"
-        elif index == best_rmsd_index:
-            color = "green"
-        else:
-            color = "gray70"
+        color = _comparison_color(index, top_index, best_rmsd_index)
         lines.extend([
             f"show sticks, {object_name}",
             f"color {color}, {object_name} and elem C",
             f"util.cnc {object_name}",
-            f"set stick_transparency, {0.0 if index in (top_index, best_rmsd_index) else 0.25}, {object_name}",
+            f"set stick_transparency, {0.0 if index in (top_index, best_rmsd_index) else Scene.comparison_other_transparency}, {object_name}",
         ])
 
     lines.extend([
         f"group docked_poses, {' '.join(object_names)}",
-        "set stick_radius, 0.16",
-        "bg_color white",
+        f"set stick_radius, {stroke(Scene.comparison_radius)}",
+        *pymol_output_settings(),
         "zoom crystal_ligand or docked_poses, 8",
         "orient crystal_ligand or docked_poses",
     ])
@@ -202,7 +201,7 @@ def write_pose_browser_pml(output_dir, rows, top_index, best_rmsd_index, contact
     pml_path = output_dir / "crystal_pose_browser.pml"
     lines = [
         "# Scene-based crystallographic-ligand/redocked-pose browser",
-        "# Local diagnostic: magenta crystal; red lowest energy; green local closest if distinct; gray other poses.",
+        f"# Crystal {Common.experimental}, lowest energy {Common.ranks[0]}, closest {Plot.closest}, other {Common.other}",
         "# Final reports use global cluster ranks, which are not known at this per-run stage.",
         f"# Each scene shows one pose and receptor residues within {contact_cutoff:.1f} A.",
         "# Use the PyMOL scene buttons or type: scene next / scene previous",
@@ -212,16 +211,16 @@ def write_pose_browser_pml(output_dir, rows, top_index, best_rmsd_index, contact
         "load crystal_ligand.sdf, crystal_ligand",
         "hide everything, all",
         "show cartoon, receptor and polymer.protein",
-        "color slate, receptor and polymer.protein",
-        "set cartoon_transparency, 0.70, receptor",
+        f"color {Scene.structure}, receptor and polymer.protein",
+        f"set cartoon_transparency, {Scene.comparison_label_transparency}, receptor",
         "show sticks, crystal_ligand",
-        "color magenta, crystal_ligand and elem C",
+        f"color {pymol_color(Common.experimental)}, crystal_ligand and elem C",
         "util.cnc crystal_ligand",
-        "set stick_radius, 0.17",
-        "bg_color white",
-        "set label_color, black",
-        "set label_font_id, 7",
-        "set label_outline_color, white",
+        f"set stick_radius, {stroke(Scene.comparison_label_radius)}",
+        *pymol_output_settings(),
+        f"set label_color, {pymol_color(Common.ink)}",
+        f"set label_font_id, {Scene.label_font}",
+        f"set label_outline_color, {pymol_color(Common.background)}",
     ]
 
     pose_objects = []
@@ -256,29 +255,29 @@ def write_pose_browser_pml(output_dir, rows, top_index, best_rmsd_index, contact
             f"Pose {model} | {status_text} | Energy {score_text} kcal/mol | "
             f"RMSD {rmsd_text} A"
         )
-        carbon_color = "red" if index == top_index else "green" if index == best_rmsd_index else "gray70"
+        carbon_color = _comparison_color(index, top_index, best_rmsd_index)
 
         lines.extend([
             f"load pose_{model:03d}.sdf, {pose_object}",
             f"create {site_object}, byres (receptor within {contact_cutoff:.3f} of {pose_object})",
             f"hide everything, {site_object}",
             f"show sticks, {site_object}",
-            f"color skyblue, {site_object} and elem C",
+            f"color {Scene.site_sticks}, {site_object} and elem C",
             f"util.cnc {site_object}",
             f"hide sticks, ({site_object} and hydro and neighbor elem C)",
-            f"set stick_radius, 0.13, {site_object}",
-            f"set label_size, 12, {site_object}",
-            f"set label_color, gray20, {site_object}",
+            f"set stick_radius, {stroke(Scene.comparison_site_radius)}, {site_object}",
+            f"set label_size, {font_size(Scene.comparison_site_size)}, {site_object}",
+            f"set label_color, {Scene.site_ink}, {site_object}",
             f"label {site_object} and name CA, \"%s%s/%s\" % (resn,resi,chain)",
             f"show sticks, {pose_object}",
-            f"set stick_radius, 0.18, {pose_object}",
+            f"set stick_radius, {stroke(Scene.overlay_radius)}, {pose_object}",
             f"color {carbon_color}, {pose_object} and elem C",
             f"util.cnc {pose_object}",
             f"pseudoatom {label_object}, selection={pose_object}, label=\"{display_label}\"",
             f"hide nonbonded, {label_object}",
             f"show labels, {label_object}",
-            f"set label_size, 18, {label_object}",
-            f"set label_color, black, {label_object}",
+            f"set label_size, {font_size(Scene.comparison_label_size)}, {label_object}",
+            f"set label_color, {pymol_color(Common.ink)}, {label_object}",
             f"set label_position, [0.0, 8.0, 0.0], {label_object}",
         ])
 

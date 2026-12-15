@@ -1,4 +1,5 @@
 import unittest
+from pathlib import Path
 
 from rdkit import Chem
 
@@ -18,6 +19,22 @@ class LigandParentTests(unittest.TestCase):
         self.assertEqual(audit['parent_heavy_atoms'], 7)
         self.assertEqual(len(audit['removed_fragments']), 2)
         self.assertEqual(len(Chem.GetMolFrags(molecule)), 3)
+
+    def test_pyronaridine_with_four_disconnected_phosphates(self):
+        # The bundled SDF is the parent. Reconstruct a salt record in memory
+        # and compare its result to the unmodified reference compound.
+        fixture = (Path(__file__).resolve().parents[1] / "examples" / "tutorials"
+                   / "03_receptor_recovery" / "inputs" / "pyronaridine_pubchem_107771.sdf")
+        reference = Chem.SDMolSupplier(str(fixture))[0]
+        sample = reference
+        phosphate = Chem.MolFromSmiles("OP(=O)(O)O")
+        for _ in range(4):
+            sample = Chem.CombineMols(sample, phosphate)
+        parent, audit = docking_parent(sample)
+        self.assertEqual(len(audit["removed_fragments"]), 4)
+        self.assertEqual(audit["parent_heavy_atoms"], reference.GetNumHeavyAtoms())
+        self.assertEqual(Chem.MolToSmiles(parent), Chem.MolToSmiles(reference))
+        self.assertEqual(len(Chem.GetMolFrags(sample)), 5)
 
     def test_unrecognized_second_component_requires_review(self):
         with self.assertRaisesRegex(ValueError, 'Separate the components'):

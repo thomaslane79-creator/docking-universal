@@ -467,9 +467,11 @@ class EmbeddedEvidenceCameraTests(unittest.TestCase):
             widget = FakeWidget()
             adapter = EmbeddedPymolAdapter(widget)
             camera = widget.cmd.get_view()
-            for color in ('red', 'marine', 'gold', 'green', 'magenta'):
+            from docking_universal.figure_theme import Common
+            expected = Common.ranks + (Common.evidence, Common.experimental)
+            for color, hex_value in zip(('red', 'marine', 'gold', 'green', 'magenta'), expected):
                 adapter.show_linked_pose(ligand, receptor, frame_receptor=False, ligand_color=color)
-                self.assertIn((color, 'du_review_pose and elem C'), widget.cmd.colors)
+                self.assertIn(('0x' + hex_value[1:], 'du_review_pose and elem C'), widget.cmd.colors)
                 self.assertEqual(widget.cmd.get_view(), camera)
             with self.assertRaises(ValueError):
                 adapter.show_linked_pose(ligand, receptor, ligand_color='invalid')
@@ -840,7 +842,9 @@ class EmbeddedEvidenceCameraTests(unittest.TestCase):
         self.assertEqual(result["edge_representation"], "cylinders")
         self.assertEqual(result["edge_radius_angstrom"], 0.22)
         self.assertEqual(result["color"], "marine")
-        self.assertEqual(box_cgo[8:11], [0.0, 0.5, 1.0])
+        from docking_universal.figure_theme import Plot
+        from docking_universal.figure_drawing import rgb
+        self.assertEqual(box_cgo[8:11], list(rgb(Plot.pockets[1])))
 
     def test_candidate_highlight_replaces_retained_and_redundant_evidence_boxes(self):
         from unittest.mock import patch
@@ -917,7 +921,8 @@ class EmbeddedEvidenceCameraTests(unittest.TestCase):
                 )
             adapter.sync_evidence_ligands([evidence])
             self.assertEqual(widget.cmd.disabled[-1], "ligand_site_representative")
-            self.assertTrue(any(call[0] == "green" for call in widget.cmd.colors))
+            from docking_universal.figure_theme import Common
+            self.assertTrue(any(call[0] == "0x" + Common.evidence[1:] for call in widget.cmd.colors))
 
             adapter.sync_evidence_ligands([])
             self.assertEqual(widget.cmd.enabled[-1], "ligand_site_representative")

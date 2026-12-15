@@ -451,14 +451,23 @@ _entity_src_gen.pdbx_host_org_scientific_name 'Escherichia coli'
         from PIL.PngImagePlugin import PngInfo
         from docking_universal.pose_visuals import PAIRED_CONTACT_PALETTE
         from docking_universal.poseedit_renderer import LAYOUT_REVISION
+        from docking_universal.report_figure_style import (
+            DOCKING_REGION_STYLE, renderer_fingerprint, write_figure_style,
+        )
         refs = {}
         for key in ('docking_box_overview', 'selected_docking_boxes', 'control_experimental_2d', 'control_experimental_3d'):
             path = self.study / (key + '.png')
             info = PngInfo()
             if key == 'control_experimental_3d':
                 info.add_text('du_contact_palette', PAIRED_CONTACT_PALETTE)
+                info.add_text('du_renderer_sha256', renderer_fingerprint("contact_scene"))
             Image.new('RGB', (40, 40), 'white').save(path, pnginfo=info)
             refs[key] = {'path': str(path), 'sha256': hashlib.sha256(path.read_bytes()).hexdigest()}
+            if key == 'selected_docking_boxes':
+                write_figure_style(path, DOCKING_REGION_STYLE)
+                metadata = path.with_suffix('.metadata.json')
+                refs[key + '_metadata'] = {
+                    'path': str(metadata), 'sha256': hashlib.sha256(metadata.read_bytes()).hexdigest()}
         xml = self.study / 'control_experimental_plip_xml.xml'
         xml.write_text('<report><bindingsite><interactions><hydrogen_bonds><hydrogen_bond/>'
                        '</hydrogen_bonds></interactions></bindingsite></report>')
@@ -467,6 +476,7 @@ _entity_src_gen.pdbx_host_org_scientific_name 'Escherichia coli'
         metadata.write_text(json.dumps({"schema_name": "docking-universal-poseedit-render",
                                         "renderer_policy": "approved-poseedit-local-v1",
                                         "layout_revision": LAYOUT_REVISION,
+                                        "renderer_sha256": renderer_fingerprint("diagram"),
                                         "plip_xml": "/old-machine/report.xml",
                                         "crop": {"height": 40, "diagramOnlyHeight": 40}}))
         refs["control_experimental_2d_metadata"] = {"path": str(metadata), "sha256": hashlib.sha256(metadata.read_bytes()).hexdigest()}

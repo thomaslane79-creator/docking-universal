@@ -1,6 +1,6 @@
 # Consistent report generation
 
-[Report figure reference](report-figure-reference.md) shows the current pocket, selected-region, cluster and paired interaction layouts.
+Edit [figure_theme.py](../libexec/docking_universal/figure_theme.py) for shared figure styling. The [report figure reference](report-figure-reference.md) shows the current pocket, selected-region, cluster and paired interaction layouts.
 
 The production PDF, HTML and Markdown reports share reader-facing protocol
 settings and compound-overview tables in `docking_universal.reporting`.

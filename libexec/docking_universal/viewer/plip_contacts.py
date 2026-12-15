@@ -3,19 +3,9 @@ import math
 import xml.etree.ElementTree as ET
 from ..plip_sites import retained_binding_site
 
-# The first three colors match the retained 2D renderer legend.
-STYLES = {
-    'hydrogen_bond': ('Hydrogen bond', '#477ec7', True),
-    'hydrophobic_interaction': ('Hydrophobic contact', '#009b49', False),
-    'pi_stack': ('π–π stacking', '#33cccc', True),
-    'salt_bridge': ('Salt bridge', '#d89200', True),
-    'pi_cation_interaction': ('π–cation', '#b46bd3', True),
-    'water_bridge': ('Water bridge', '#749dff', True),
-    'halogen_bond': ('Halogen bond', '#ce55bd', True),
-    'metal_complex': ('Metal coordination', '#777777', True),
-}
+from ..figure_theme import Contact
 
-
+STYLES = Contact.styles
 # PoseEdit draws these three classes. Paired report figures share its palette.
 PAIRED_CONTACT_PREFIXES = {
     'hydrophobic_interaction': 'plip_hydrophobic_',
@@ -24,7 +14,7 @@ PAIRED_CONTACT_PREFIXES = {
 }
 
 
-REPORT_CONTACT_RESIDUE_COLORS = ('#743bb5', '#8c9aa8')
+REPORT_CONTACT_RESIDUE_COLORS = Contact.residue_colors
 
 
 def style_paired_report_contacts(cmd):

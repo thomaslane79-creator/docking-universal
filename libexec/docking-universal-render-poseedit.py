@@ -14,7 +14,9 @@ import tempfile
 from pathlib import Path
 from docking_universal.poseedit_renderer import LAYOUT_REVISION
 from docking_universal.browser_runtime import find_chromium
-from docking_universal.viewer.plip_contacts import PAIRED_CONTACT_PREFIXES, STYLES
+from docking_universal.report_figure_style import renderer_fingerprint
+from docking_universal.viewer.plip_contacts import PAIRED_CONTACT_PREFIXES
+from docking_universal.figure_drawing import diagram_theme
 
 POLICY = "approved-poseedit-local-v1"
 
@@ -65,9 +67,9 @@ def main() -> int:
         command(sys.executable, root / "plip_scene.py", "--report", args.plip_xml,
                 "--ligand", args.ligand, "--receptor", args.receptor,
                 "--output-root", work, "--ligand-id", args.ligand_id)
+        (work / "theme.json").write_text(json.dumps(diagram_theme(PAIRED_CONTACT_PREFIXES)), encoding="utf-8")
         command(sys.executable, root / "boundary_scene.py", "--output-root", work)
-        colors = {kind: STYLES[kind][1] for kind in PAIRED_CONTACT_PREFIXES}
-        command(node, root / "build_page.mjs", work, root / "assets", json.dumps(colors))
+        command(node, root / "build_page.mjs", work, root / "assets")
         environment = os.environ.copy()
         environment["CHROME_PATH"] = str(chrome)
         environment["RENDER_SCALE"] = str(args.scale)
@@ -85,6 +87,7 @@ def main() -> int:
         "schema_name": "docking-universal-poseedit-render", "schema_version": 1,
         "renderer_policy": POLICY, "network_used": False, "scale": args.scale,
         "layout_revision": LAYOUT_REVISION,
+        "renderer_sha256": renderer_fingerprint("diagram"),
         "ligand_spacing": args.ligand_spacing,
         "alignment_reference": str(args.alignment_reference.resolve()) if args.alignment_reference else None,
         "alignment_reference_sha256": hashlib.sha256(args.alignment_reference.read_bytes()).hexdigest() if args.alignment_reference else None,

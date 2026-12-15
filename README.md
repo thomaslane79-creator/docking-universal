@@ -27,14 +27,31 @@ For an example without a deposited control ligand, see the [exploratory tutorial
 - **Screen compounds.** Load SDF, MOL, CSV, TSV, or XLSX and select the compounds to run. With multiple approved sites, the same ligand ensemble and locked settings run independently at each site. Docking results, clusters, and interactions stay labeled by site.
 - **Review and export.** Autosaved studies retain the docking results, decisions, and logs. Pose clustering uses symmetry-aware heavy-atom RMSD in the receptor frame and assigns poses to their lowest-energy representatives. Use paired PLIP and PyMOL views and export the available control, screening, or full study report. Choose compressed or high-resolution PDFs. [Current report figures](docs/report-figure-reference.md)
 
-**Optional GNINA pilot.** With a local GNINA executable configured, preview a
-Vina screening workload and select **Rescore poses with GNINA**. Results Review
-shows the GNINA pose score and both ranks, and selecting a cluster opens its
-highest-scoring GNINA pose. The screening report presents the Vina energy
-ranking. Each site retains its GNINA scores, exact pose IDs, and scoring log.
-Use a GNINA executable on your PATH or set `DOCKING_UNIVERSAL_GNINA` to its
-path. The equivalent screening option is `--gnina-rescore`. The pilot has been
-tested on Apple Silicon. See [GNINA's model and scoring documentation](https://github.com/gnina/gnina).
+**Pose ranking.** Vina screening defaults to **Vina + GNINA** when a local
+GNINA executable is available. Use GNINA on your PATH or set
+`DOCKING_UNIVERSAL_GNINA` to its executable path. Results Review shows both
+rankings and opens the highest-scoring GNINA pose in each cluster. Without
+GNINA, screening uses the docking engine's scores.
+
+**Vina + Boltz-2 + GNINA** is an optional screening mode. It predicts three
+Boltz-2 structures from the observed receptor sequence and the leading Vina
+ligand state. It uses the approved pocket to align each prediction and checks
+the ligand's identity, geometry and position. GNINA scores Vina poses on the
+prepared receptor and Boltz-2 poses on their own predicted receptors. A
+qualifying Boltz-2 pose can lead when it outscores the top Vina pose. Review
+opens each pose with its own receptor. The energy tables report docking
+energies in kcal/mol, and the separate GNINA rankings use unitless CNNscores.
+
+For combined mode, make a local `boltz` installation available on PATH or set
+`DOCKING_UNIVERSAL_BOLTZ_PYTHON` to its Python executable. Set
+`DOCKING_UNIVERSAL_BOLTZ_CACHE` to a prepared cache containing the
+`boltz2_conf.ckpt` checkpoint and `mols` component directory. The default cache
+is `BOLTZ_CACHE` or `~/.boltz`. The default accelerator is CPU. Set
+`DOCKING_UNIVERSAL_BOLTZ_ACCELERATOR` to `gpu` or `mps` if supported by the local
+installation. The run uses local single-sequence inference without an online
+alignment service. Choose the method in **Pose ranking** after previewing the
+screening workload, or use `--pose-ranking consensus` from the command line.
+[GNINA documentation](https://github.com/gnina/gnina) · [Boltz prediction documentation](https://github.com/jwohlwend/boltz/blob/main/docs/prediction.md)
 - **Choose an engine.** AutoDock Vina is the default. QuickVina-W is available as a separate engine. The optional Apple Silicon AutoDock-GPU route is experimental and uses AD4 scoring. [Engine and GPU guide](docs/ad4-gpu-guide.md)
 
 ## Validation and scope

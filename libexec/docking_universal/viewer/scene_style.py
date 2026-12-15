@@ -3,8 +3,32 @@ import math
 import re
 import sys
 
+from ..figure_drawing import pymol_color, rgb, stroke, text
+from ..figure_theme import Common, Gui, Scene
+from ..pocket_metadata import POCKET_COLORS, POCKET_COLOR_RGB
 
-SELECTED_BOX_RADIUS = 0.22
+# Older reviews stored PyMOL names. Keep their identifiers and use the same
+# color for a box, its surface and its plot marker in both viewer processes.
+_LEGACY_COLORS = dict(zip(
+    ("red", "marine", "gold", "magenta", "cyan", "orange", "violet", "yellow"), POCKET_COLORS,
+))
+_LEGACY_COLORS["green"] = Common.evidence
+POCKET_RGB = {**POCKET_COLOR_RGB, "du_report_unscored": rgb(Gui.supporting),
+              **{key: rgb(color) for key, color in _LEGACY_COLORS.items()}}
+
+
+def set_pocket_color(cmd, color, selection):
+    if color in _LEGACY_COLORS:
+        # Avoid redefining built-in colors used by other open objects.
+        cmd.color(pymol_color(_LEGACY_COLORS[color]), selection)
+        return
+    if color in POCKET_RGB:
+        cmd.set_color(color, POCKET_RGB[color])
+    cmd.color(color, selection)
+
+
+
+SELECTED_BOX_RADIUS = stroke(Scene.live_box_radius)
 
 
 def show_removed_residue_markers(cmd, markers, *, labels_visible=True, previous_float_labels=None):
@@ -29,22 +53,22 @@ def show_removed_residue_markers(cmd, markers, *, labels_visible=True, previous_
         cmd.set('auto_zoom', 0)
         for index, (marker, position) in enumerate(zip(markers, positions), start=1):
             cmd.pseudoatom(name, pos=list(position), label=marker['label'], vdw=0.85, resi=str(index),
-                           color='purple', state=1)
+                           color=Scene.live_marker, state=1)
         cmd.hide('everything', name)
         cmd.show('spheres', name)
         settings = {
-            'label_color': 'black',
-            'label_outline_color': 'white',
+            'label_color': pymol_color(Common.ink),
+            'label_outline_color': pymol_color(Common.background),
             'label_font_id': 7,
-            'label_size': 14,
-            'label_bg_color': 'white',
+            'label_size': text(Scene.live_marker_label),
+            'label_bg_color': pymol_color(Common.background),
             'label_bg_transparency': 0.0,
             'label_bg_outline': 1,
             'label_padding': [0.17, 0.12, 0],
             'label_position': [0, 0, 1],
             'label_connector': 1,
             'label_connector_color': 'gray25',
-            'label_connector_width': 1.3,
+            'label_connector_width': stroke(1.3),
         }
         for setting, value in settings.items():
             cmd.set(setting, value, name)

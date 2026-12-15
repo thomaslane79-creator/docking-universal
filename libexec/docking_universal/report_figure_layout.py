@@ -5,28 +5,29 @@ import hashlib
 import json
 from pathlib import Path
 
+from .figure_drawing import flatten_image, gap as spacing, image_font, pixels, stroke, text, themed_plot
+from .figure_theme import Common, Layout, Plot
 from .pocket_metadata import LIGAND_EVIDENCE_GREEN, POCKET_COLORS
 from .pose_visuals import RANK_COLOR_HEX as TOP_COLORS, paired_report_diagram_crop
 from .report_figure_style import (
     CONTROL_CLUSTER_STYLE, PAIRED_INTERACTION_STYLE, POCKET_OVERVIEW_STYLE,
-    SCREENING_CLUSTER_STYLE, write_figure_style,
+    SCREENING_CLUSTER_STYLE, renderer_fingerprint, write_figure_style,
 )
 
 
 def draw_report_panel_heading(fig, left, top, letter, title, *, printed_scale):
     """Draw matching label and title sizes after the PDF scales each panel."""
     width = fig.get_figwidth()
-    fig.text(left, top, letter, fontsize=11 / printed_scale,
-             weight='bold', va='baseline', color='#17212b')
-    fig.text(left + 16 / (printed_scale * width * 72), top, title,
-             fontsize=9 / printed_scale, weight='bold', va='baseline', color='#17212b')
+    fig.text(left, top, letter, fontsize=text(Layout.label_points) / printed_scale,
+             weight='bold' if Layout.heading_bold else 'normal', va='baseline', color=Common.heading)
+    fig.text(left + (text(Layout.label_points) + spacing(5)) / (printed_scale * width * 72), top, title,
+             fontsize=text(Layout.title_points) / printed_scale, weight='bold' if Layout.heading_bold else 'normal', va='baseline', color=Common.heading)
 
 
+@themed_plot
 def combine_evidence_panels(panel_a, panel_b, output, retained, visible_indices=None, *,
                             ligand_examples=(), ligand_rings=False):
     """Lay out the cropped images at equal height with a centered pocket key."""
-    import matplotlib
-    matplotlib.use('Agg')
     import matplotlib.pyplot as plt
     from matplotlib.lines import Line2D
     from PIL import Image, ImageChops
@@ -34,35 +35,38 @@ def combine_evidence_panels(panel_a, panel_b, output, retained, visible_indices=
     pictures = []
     for path in (panel_a, panel_b):
         with Image.open(path) as source:
-            picture = source.convert('RGB')
-        bounds = ImageChops.difference(picture, Image.new('RGB', picture.size, 'white')).getbbox()
+            picture = flatten_image(source)
+        bounds = ImageChops.difference(picture, Image.new('RGB', picture.size, Common.background)).getbbox()
         pictures.append(picture.crop(bounds) if bounds else picture)
 
     indices = visible_indices if visible_indices is not None else list(range(1, min(10, len(retained)) + 1))
-    pocket_key_fontsize, pocket_marker_size = 19, 11
+    pocket_key_fontsize = text(Layout.pocket_key_size, legend=True)
+    pocket_marker_size = Layout.pocket_marker * Common.marker_scale
     handles = [Line2D([], [], marker='o', color='none', markerfacecolor=POCKET_COLORS[(i-1) % len(POCKET_COLORS)],
-                      markeredgecolor='#333333', markersize=pocket_marker_size, label=f'P{i}') for i in indices]
-    panel_height, margin, heading = 5.6, .22, .64
+                      markeredgecolor=Common.outline, markeredgewidth=stroke(1), markersize=pocket_marker_size, label=f'P{i}') for i in indices]
+    panel_height = Layout.pocket_height
+    margin = Layout.pocket_margin * Common.spacing_scale
+    heading = text(Layout.pocket_heading)
     evidence_handles = []
     if ligand_rings:
         evidence_handles.append(Line2D([], [], linestyle='none', marker='o', markerfacecolor='none',
-                                       markeredgecolor=LIGAND_EVIDENCE_GREEN, markeredgewidth=1.8,
-                                       markersize=10, label='Site with ligand evidence'))
+                                       markeredgecolor=LIGAND_EVIDENCE_GREEN, markeredgewidth=stroke(1.8),
+                                       markersize=10 * Common.marker_scale, label='Site with ligand evidence'))
     elif ligand_examples:
-        evidence_handles.append(Line2D([], [], color=LIGAND_EVIDENCE_GREEN, linewidth=2.6,
+        evidence_handles.append(Line2D([], [], color=LIGAND_EVIDENCE_GREEN, linewidth=stroke(2.6),
                                        label='Representative evidence ligand'))
-    evidence_height = .36 if evidence_handles else 0
-    key_height = (.51 if handles else 0) + evidence_height
+    evidence_height = text(.36, legend=True) if evidence_handles else 0
+    key_height = (text(.51, legend=True) if handles else 0) + evidence_height
     # Bound each panel's footprint so a wide structure cannot shrink the whole
     # page figure. imshow fits the full image within the slot at its own aspect.
     plot_aspect, structure_aspect = (picture.width / picture.height for picture in pictures)
     widths = [panel_height * plot_aspect, panel_height * min(1.75, max(.65, structure_aspect))]
-    gap = sum(widths) * .085
+    gap = sum(widths) * Layout.panel_gap * Common.spacing_scale
     width = sum(widths) + 2 * margin + gap
     height = panel_height + heading + key_height + 2 * margin
-    fig = plt.figure(figsize=(width, height), facecolor='white')
+    fig = plt.figure(figsize=(width, height), facecolor=Common.background)
     left = margin
-    printed_scale = min(7 / width, 4.15 / height)
+    printed_scale = min(Layout.width_inches / width, Layout.max_height_inches / height)
     titles = ('Pocket prediction scores' if handles else 'Pocket predictions',
               'Pocket surfaces' if handles else 'Receptor overview')
     for label, title, picture, panel_width in zip(('A', 'B'), titles, pictures, widths):
@@ -77,7 +81,7 @@ def combine_evidence_panels(panel_a, panel_b, output, retained, visible_indices=
         # Measure the single ranked row so even high-numbered pockets fit.
         legend_options = dict(handles=handles, loc='lower center', ncol=len(handles),
                               bbox_to_anchor=(.5, (.02 + evidence_height) / height),
-                              borderaxespad=0, frameon=False, columnspacing=1.0,
+                              borderaxespad=0, frameon=False, columnspacing=Common.spacing_scale,
                               handletextpad=.35)
         legend = fig.legend(fontsize=pocket_key_fontsize, **legend_options)
         fig.canvas.draw()
@@ -93,17 +97,18 @@ def combine_evidence_panels(panel_a, panel_b, output, retained, visible_indices=
         evidence_options = dict(handles=evidence_handles, loc='lower center',
                                 bbox_to_anchor=(.5, .02 / height), borderaxespad=0, frameon=False,
                                 handletextpad=.45)
-        evidence_key = fig.legend(fontsize=16, **evidence_options)
+        evidence_key = fig.legend(fontsize=text(Layout.evidence_key_size, legend=True), **evidence_options)
         fig.canvas.draw()
         evidence_width = evidence_key.get_window_extent().width
         available = fig.bbox.width * (width - 2 * margin) / width
         if evidence_width > available:
             evidence_key.remove()
-            fig.legend(fontsize=16 * available / evidence_width, **evidence_options)
-    fig.savefig(output, dpi=240, facecolor='white')
+            fig.legend(fontsize=text(Layout.evidence_key_size, legend=True) * available / evidence_width, **evidence_options)
+    fig.savefig(output, dpi=Plot.dpi, facecolor=Common.background)
     plt.close(fig)
     write_figure_style(output, POCKET_OVERVIEW_STYLE, visible_pockets=indices, ligand_rings=ligand_rings,
                        ligand_examples=list(ligand_examples),
+                       panels_renderer_sha256=renderer_fingerprint("panels"),
                        panels_sha256=[hashlib.sha256(path.read_bytes()).hexdigest() for path in (panel_a, panel_b)])
     return True
 
@@ -116,6 +121,7 @@ def recompose_pocket_overview(panel_a, panel_b, metadata, output):
         recipe = json.loads(metadata.read_text())
         panel_hashes = [hashlib.sha256(path.read_bytes()).hexdigest() for path in (panel_a, panel_b)]
         if (recipe.get('figure_style') != POCKET_OVERVIEW_STYLE
+                or recipe.get('panels_renderer_sha256') != renderer_fingerprint("panels")
                 or recipe.get('panels_sha256') != panel_hashes):
             return False
         visible = recipe['visible_pockets']
@@ -126,64 +132,64 @@ def recompose_pocket_overview(panel_a, panel_b, metadata, output):
                                    ligand_examples=examples, ligand_rings=rings)
 
 
+@themed_plot
 def combine_docking_cluster_panels(panel_a, panel_b, output, *, control=False):
     """Use the report width for paired docking panels and a shared cluster key."""
-    import matplotlib
-    matplotlib.use("Agg")
     import matplotlib.pyplot as plt
     from PIL import Image, ImageChops
 
     panels = []
     for path in (panel_a, panel_b):
         with Image.open(path) as source:
-            layer = source.convert("RGBA")
-        white = Image.new("RGBA", layer.size, "white")
-        picture = Image.alpha_composite(white, layer).convert("RGB")
-        bounds = ImageChops.difference(picture, white.convert("RGB")).getbbox()
+            picture = flatten_image(source)
+        bounds = ImageChops.difference(picture, Image.new("RGB", picture.size, Common.background)).getbbox()
         panels.append(picture.crop(bounds) if bounds else picture)
 
     with panel_a.with_suffix(".csv").open(newline="") as source:
         top_clusters = [row for row in csv.DictReader(source)
                         if row["energy_rank"] in ("1", "2", "3")]
 
-    canvas_height = 8.15
-    fig = plt.figure(figsize=(16, canvas_height), facecolor="white")
+    canvas_width, canvas_height = Layout.cluster_canvas
+    fig = plt.figure(figsize=Layout.cluster_canvas, facecolor=Common.background)
     panel_bottoms = []
     for picture, slot, heading_left, letter, title in (
-        (panels[0], (.022, .143, .495, .770), .022, "A",
+        (panels[0], Layout.cluster_slots[0], Layout.cluster_slots[0][0], "A",
          "Control pose clusters" if control else "Docked pose clusters"),
-        (panels[1], (.575, .171, .385, .714), .555, "B",
+        (panels[1], Layout.cluster_slots[1], Layout.cluster_slots[1][0] - .02, "B",
          "Lowest-energy representatives" if control else "Cluster representatives"),
     ):
-        draw_report_panel_heading(fig, heading_left, .941, letter, title, printed_scale=7 / 16)
+        draw_report_panel_heading(fig, heading_left, .941, letter, title, printed_scale=min(
+            Layout.width_inches / canvas_width, Layout.max_height_inches / canvas_height))
         axes = fig.add_axes(slot, anchor="C")
         axes.imshow(picture)
         axes.set_axis_off()
         axes.apply_aspect()
         panel_bottoms.append(axes.get_position().y0)
 
-    legend_top = min(panel_bottoms) - .022
+    legend_top = min(panel_bottoms) - Layout.cluster_key_gap * Common.spacing_scale
     column_width = .33
+    key_size = text(Layout.cluster_key_size, legend=True)
+    line_height = .040 * key_size / 16
     for row in top_clusters:
         rank = int(row["energy_rank"])
         x = .022 + (rank - 1) * column_width
         rmsd = row["rmsd_angstrom"]
         distance = "RMSD N/A" if rmsd == "NA" else f"{float(rmsd):.2f} Å RMSD"
-        fig.text(x, legend_top, "●", color=TOP_COLORS[rank - 1], fontsize=15, va="top")
+        fig.text(x, legend_top, "●", color=TOP_COLORS[rank - 1], fontsize=key_size * 15 / 16, va="top")
         population = int(row["pose_count"])
         label = f"Cluster {row['cluster_id']} ({population} {'pose' if population == 1 else 'poses'})"
-        fig.text(x + .021, legend_top, label,
-                 fontsize=16, weight="bold", va="top")
-        fig.text(x + .021, legend_top - .040, f"{float(row['best_energy_kcal_per_mol']):.2f} kcal/mol  ·  {distance}",
-                 fontsize=15, va="top")
-    footer_depth = .095
+        fig.text(x + .021 * key_size / 16, legend_top, label,
+                 fontsize=key_size, weight="bold", va="top")
+        fig.text(x + .021 * key_size / 16, legend_top - line_height, f"{float(row['best_energy_kcal_per_mol']):.2f} kcal/mol  ·  {distance}",
+                 fontsize=key_size * 15 / 16, va="top")
+    footer_depth = 2.375 * line_height
     if control:
-        fig.text(.5, legend_top - .080, "Energy and RMSD minima can come from different poses.",
-                 ha="center", va="top", fontsize=14, color="#465560")
-        footer_depth = .118
+        fig.text(.5, legend_top - 2 * line_height, "Energy and RMSD minima can come from different poses.",
+                 ha="center", va="top", fontsize=key_size * 14 / 16, color=Common.secondary)
+        footer_depth = 2.95 * line_height
     from matplotlib.transforms import Bbox
 
-    fig.savefig(output, dpi=240, facecolor="white", bbox_inches=Bbox.from_extents(0, (legend_top - footer_depth) * canvas_height, 16, canvas_height))
+    fig.savefig(output, dpi=Plot.dpi, facecolor=Common.background, bbox_inches=Bbox.from_extents(0, (legend_top - footer_depth) * canvas_height, canvas_width, canvas_height))
     plt.close(fig)
     write_figure_style(output, CONTROL_CLUSTER_STYLE if control else SCREENING_CLUSTER_STYLE)
     return True
@@ -285,7 +291,7 @@ def keep_report_headings(story):
 
 def combine_paired_interaction(pair, output, *, screening_control_reference=False):
     """Place one verified 3D scene and its matching 2D diagram together."""
-    from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
+    from PIL import Image, ImageChops, ImageDraw, ImageOps
     scene, diagram = Path(pair['scene']), Path(pair['diagram'])
     manifest = pair.get('diagram_manifest')
     artwork = paired_report_diagram_crop(scene, diagram, manifest=manifest)
@@ -304,54 +310,69 @@ def combine_paired_interaction(pair, output, *, screening_control_reference=Fals
     panels = []
     for source in (scene, diagram):
         with Image.open(source) as original:
-            picture = original.convert('RGB')
+            picture = flatten_image(original)
         if source == diagram:
             picture = picture.crop((0, 0, picture.width, round(picture.height * artwork)))
-        bounds = ImageChops.difference(picture, Image.new('RGB', picture.size, 'white')).getbbox()
+        bounds = ImageChops.difference(picture, Image.new('RGB', picture.size, Common.background)).getbbox()
         if bounds:
             picture = picture.crop((max(0, bounds[0]-20), max(0, bounds[1]-20),
                                     min(picture.width, bounds[2]+20), min(picture.height, bounds[3]+20)))
         panels.append(picture)
-    panel_width = 1125
-    scene_panel = ImageOps.contain(panels[0], (panel_width, 810), Image.Resampling.LANCZOS)
+    margin = spacing(Layout.pair_margin)
+    panel_gap = spacing(Layout.pair_gap)
+    panel_width = (Layout.pair_width - 2 * margin - panel_gap) // 2
+    scene_panel = ImageOps.contain(panels[0], (panel_width, Layout.pair_image_height), Image.Resampling.LANCZOS)
     # Keep the interaction diagram subordinate to the 3D structure.
     diagram_panel = ImageOps.contain(
-        panels[1], (round(panel_width * 0.85), round(scene_panel.height * 0.85)),
+        panels[1], (round(panel_width * Layout.pair_diagram_ratio), round(scene_panel.height * Layout.pair_diagram_ratio)),
         Image.Resampling.LANCZOS,
     )
     panels = (scene_panel, diagram_panel)
-    diagram_column = 55 + panel_width + 40
-    panel_lefts = (55 + (panel_width - scene_panel.width) // 2,
+    diagram_column = margin + panel_width + panel_gap
+    panel_lefts = (margin + (panel_width - scene_panel.width) // 2,
                    diagram_column + (panel_width - diagram_panel.width) // 2)
     panel_height = max(picture.height for picture in panels)
-    legend_y = 170 + panel_height + 43
+    image_top = round(text(Layout.pair_heading + Layout.pair_title)) + spacing(80)
+    legend_y = image_top + panel_height + spacing(26) + round(text(Layout.pair_legend, legend=True) / 2)
     no_contacts = kinds == set()
     contact_colors = [(STYLES[kind][0], STYLES[kind][1])
                       for kind in PAIRED_CONTACT_PREFIXES if kind in kinds]
-    height = legend_y + 51
-    canvas = Image.new('RGB', (2400, height), 'white')
+    height = legend_y + spacing(34) + round(text(Layout.pair_legend, legend=True) / 2)
+    canvas = Image.new('RGB', (Layout.pair_width, height), Common.background)
     draw = ImageDraw.Draw(canvas)
-    font_path = Path('/System/Library/Fonts/Helvetica.ttc')
-    def font(size):
-        return ImageFont.truetype(str(font_path), size) if font_path.is_file() else ImageFont.load_default()
     rank = int(pair.get('energy_rank', 1))
+    heading_x = margin + spacing(10)
+    heading_top = spacing(42)
     if not screening_control_reference:
         color = pair['color']
-        draw.rounded_rectangle((15, 15, 2385, height - 15), radius=38, outline=color, width=10)
-        draw.rounded_rectangle((65, 42, 125, 102), radius=9, fill=color)
-        draw.text((95, 72), 'ABC'[rank-1], fill='white', font=font(42), anchor='mm')
+        inset = spacing(15)
+        draw.rounded_rectangle((inset, inset, canvas.width - inset, height - inset),
+                               radius=spacing(Layout.pair_border_radius), outline=color,
+                               width=pixels(Layout.pair_border_width))
+        badge = round(text(Layout.pair_badge_size)) + spacing(18)
+        draw.rounded_rectangle((heading_x, heading_top, heading_x + badge, heading_top + badge),
+                               radius=spacing(9), fill=color)
+        draw.text((heading_x + badge // 2, heading_top + badge // 2), 'ABC'[rank-1],
+                  fill=Layout.badge_ink, font=image_font(Layout.pair_badge_size), anchor='mm')
+        heading_x += badge + spacing(25)
     heading = pair.get('heading') or f"Energy rank {rank}  ·  Cluster {pair['cluster_id']}  ·  {pair.get('score') or 'N/A'} kcal/mol"
-    draw.text((65 if screening_control_reference else 150, 42), heading, fill='#1c2b38', font=font(52))
+    heading_font = image_font(Layout.pair_heading)
+    available = canvas.width - margin - heading_x
+    heading_width = draw.textlength(heading, font=heading_font)
+    if heading_width > available:
+        heading_font = image_font(Layout.pair_heading * available / heading_width)
+    draw.text((heading_x, heading_top), heading, fill=Common.heading, font=heading_font)
     panel_titles = ('3D · pose and nearby residues', '2D · PLIP detected no contacts') if no_contacts else (
         '3D · pose and contacting residues', '2D · PLIP interactions',
     )
     for title, picture, left in zip(panel_titles, panels, panel_lefts):
-        draw.text((left + picture.width // 2, 120), title, fill='#334a5a',
-                  font=font(38), anchor='mt')
-    canvas.paste(scene_panel, (panel_lefts[0], 170 + (panel_height - scene_panel.height) // 2))
+        draw.text((left + picture.width // 2, image_top - round(text(Layout.pair_title)) - spacing(12)),
+                  title, fill=Layout.pair_title_color,
+                  font=image_font(Layout.pair_title), anchor='mt')
+    canvas.paste(scene_panel, (panel_lefts[0], image_top + (panel_height - scene_panel.height) // 2))
     # Center the visible diagram strokes in the artwork row. Sparse labels and
     # bonds at the edges can pull the bounding box away from the molecule.
-    ink = ImageOps.invert(diagram_panel.convert('L'))
+    ink = ImageChops.difference(diagram_panel, Image.new('RGB', diagram_panel.size, Common.background)).convert('L')
     ink = ink.resize((128, 128), Image.Resampling.BOX)
     weights = list(ink.resize((1, 128), Image.Resampling.BOX).tobytes())
     total_ink = sum(weights)
@@ -362,7 +383,7 @@ def combine_paired_interaction(pair, output, *, screening_control_reference=Fals
         ) / (128 * total_ink)
     diagram_offset = round(panel_height / 2 - diagram_center)
     diagram_offset = min(max(0, diagram_offset), panel_height - diagram_panel.height)
-    canvas.paste(diagram_panel, (panel_lefts[1], 170 + diagram_offset))
+    canvas.paste(diagram_panel, (panel_lefts[1], image_top + diagram_offset))
     residue_colors = REPORT_CONTACT_RESIDUE_COLORS
     items = [('3D residues:', None, False)]
     if not no_contacts:
@@ -371,50 +392,50 @@ def combine_paired_interaction(pair, output, *, screening_control_reference=Fals
     if contact_colors:
         items.append(('Contact lines:', None, False))
         items.extend((label, line_color, True) for label, line_color in contact_colors)
-    legend_font = font(34)
-    gap = 24
+    legend_font = image_font(Layout.pair_legend, legend=True)
+    gap = spacing(Layout.pair_legend_gap)
     width_for_icons = sum(42 if swatch else 0 for _, swatch, _ in items)
     width_for_text = sum(draw.textlength(label, font=legend_font) for label, _, _ in items)
     space_for_text = canvas.width - 140 - width_for_icons - gap * (len(items) - 1)
     if width_for_text > space_for_text:
-        legend_font = font(int(34 * space_for_text / width_for_text))
+        legend_font = image_font(Layout.pair_legend * space_for_text / width_for_text, legend=True)
     total_width = (width_for_icons + gap * (len(items) - 1)
                    + sum(round(draw.textlength(label, font=legend_font)) for label, _, _ in items))
     x = (canvas.width - total_width) // 2
     for label, swatch, dashed in items:
         if swatch and dashed:
             for offset in (0, 18):
-                draw.rounded_rectangle((x + offset, legend_y - 3, x + offset + 13,
-                                        legend_y + 3), radius=2, fill=swatch, outline='#333333')
+                draw.rounded_rectangle((x + offset, legend_y - pixels(3), x + offset + 13,
+                                        legend_y + pixels(3)), radius=2, fill=swatch, outline=Common.outline)
         elif swatch:
             draw.rectangle((x, legend_y - 12, x + 25, legend_y + 12), fill=swatch)
         if swatch:
             x += 42
-        draw.text((x, legend_y), label, fill='#243744', font=legend_font, anchor='lm')
+        draw.text((x, legend_y), label, fill=Layout.pair_legend_color, font=legend_font, anchor='lm')
         x += round(draw.textlength(label, font=legend_font)) + gap
 
     output.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(output, dpi=(220, 220))
+    canvas.save(output, dpi=(Layout.pair_dpi,) * 2)
     write_figure_style(output, PAIRED_INTERACTION_STYLE)
     return True
 
 
 def combine_ligand_evidence_panels(panel_a, panel_b, output):
     """Compose a labeled pair of interaction images."""
-    from PIL import Image, ImageChops, ImageDraw, ImageFont
+    from PIL import Image, ImageChops, ImageDraw
 
-    a = Image.open(panel_a).convert("RGB")
-    b = Image.open(panel_b).convert("RGB")
-    bbox = ImageChops.difference(b, Image.new("RGB", b.size, "white")).getbbox()
+    with Image.open(panel_a) as left, Image.open(panel_b) as right:
+        a, b = flatten_image(left), flatten_image(right)
+    bbox = ImageChops.difference(b, Image.new("RGB", b.size, Common.background)).getbbox()
     if bbox:
         # Keep only a narrow visual margin around the receptor.  The source
         # render's former wide margin made the protein appear misaligned even
         # when the composite frames had identical bounds.
-        pad = 30
+        pad = spacing(30)
         b = b.crop((max(0, bbox[0]-pad), max(0, bbox[1]-pad), min(b.width, bbox[2]+pad), min(b.height, bbox[3]+pad)))
-    canvas_w, canvas_h = 4800, 2400
-    margin, gap, label_h = 70, 60, 150
-    left_w, legend_col_w = 1800, 480
+    canvas_w, canvas_h = Layout.evidence_canvas
+    margin, gap, label_h = spacing(70), spacing(60), round(text(150))
+    left_w, legend_col_w = Layout.evidence_column, Layout.evidence_key_column
     right_w = canvas_w - 2 * margin - 2 * gap - left_w - legend_col_w
 
     def fit(image, width, height):
@@ -423,7 +444,7 @@ def combine_ligand_evidence_panels(panel_a, panel_b, output):
 
     a = fit(a, left_w, canvas_h - 2 * margin - label_h)
     b = fit(b, right_w - 80, 1600)
-    canvas = Image.new("RGB", (canvas_w, canvas_h), "white")
+    canvas = Image.new("RGB", (canvas_w, canvas_h), Common.background)
     group_height = max(a.height, b.height)
     a_x = margin + (left_w - a.width) // 2
     a_y = margin + label_h + (group_height - a.height) // 2
@@ -432,22 +453,21 @@ def combine_ligand_evidence_panels(panel_a, panel_b, output):
     canvas.paste(a, (a_x, a_y))
     canvas.paste(b, (b_x, b_y))
     draw = ImageDraw.Draw(canvas)
-    font_path = Path("/System/Library/Fonts/Helvetica.ttc")
-    font = ImageFont.truetype(str(font_path), 80) if font_path.is_file() else ImageFont.load_default()
+    font = image_font(Layout.evidence_labels * Layout.label_points / 11, bold=Layout.heading_bold)
     label_y = max(36, min(a_y, b_y) - 115)
-    draw.text((margin, label_y), "A", fill="black", font=font)
-    draw.text((b_x, label_y), "B", fill="black", font=font)
-    content = ImageChops.difference(canvas, Image.new("RGB", canvas.size, "white")).getbbox()
+    draw.text((margin, label_y), "A", fill=Common.heading, font=font)
+    draw.text((b_x, label_y), "B", fill=Common.heading, font=font)
+    content = ImageChops.difference(canvas, Image.new("RGB", canvas.size, Common.background)).getbbox()
     if content:
         canvas = canvas.crop((max(0, content[0] - 35), 0, min(canvas.width, content[2] + 35),
                               min(canvas.height, content[3] + 70)))
-    canvas.save(output, quality=95, dpi=(440, 440))
+    canvas.save(output, quality=95, dpi=(Layout.snapshot_dpi,) * 2)
     return True
 
 
 def combine_cluster_snapshots(analysis, rows, output):
     """Build a compact, consistently labeled figure from up to three 3D renders."""
-    from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
+    from PIL import Image, ImageChops, ImageDraw, ImageOps
 
     colors = TOP_COLORS
     entries = []
@@ -462,35 +482,19 @@ def combine_cluster_snapshots(analysis, rows, output):
     if not entries:
         return False
 
-    font_path = Path("/System/Library/Fonts/Helvetica.ttc")
-    label_font = ImageFont.truetype(str(font_path), 168) if font_path.is_file() else ImageFont.load_default()
-    caption_font = ImageFont.truetype(str(font_path), 120) if font_path.is_file() else ImageFont.load_default()
-    cell_w, image_h = 3600, 2400
-    if len(entries) == 1:
-        canvas_w, canvas_h = 2800, 1940
-        positions = [(350, 140)]
-        cell_w, image_h = 2100, 1320
-    elif len(entries) == 2:
-        canvas_w, canvas_h = 7544, 2780
-        positions = [(20, 60), (3860, 60)]
-    else:
-        # Three selected clusters need enough area for inspection.  Put two
-        # panels across the top and the third beneath them rather than making
-        # three unreadably narrow horizontal thumbnails.
-        # The 16 px border expands each 1800 px panel to 1832 px.  Use the
-        # same 88 px frame-to-frame spacing horizontally and vertically.
-        canvas_w, canvas_h = 7544, 5440
-        image_h = 2400
-        positions = [(20, 60), (3860, 60), (1940, 2700)]
-    canvas = Image.new("RGB", (canvas_w, canvas_h), "white")
+    label_font = image_font(Layout.snapshot_labels * Layout.label_points / 11, bold=Layout.heading_bold)
+    caption_font = image_font(Layout.snapshot_captions, legend=True)
+    (canvas_w, canvas_h), (cell_w, image_h), positions = Layout.snapshots[len(entries)]
+    canvas = Image.new("RGB", (canvas_w, canvas_h), Common.background)
     draw = ImageDraw.Draw(canvas)
     panel_letters = "ABC"
     sources = []
     for index, ((row, source, color), (x, y)) in enumerate(zip(entries, positions)):
-        snapshot = Image.open(source).convert("RGB")
-        content = ImageChops.difference(snapshot, Image.new("RGB", snapshot.size, "white")).getbbox()
+        with Image.open(source) as original:
+            snapshot = flatten_image(original)
+        content = ImageChops.difference(snapshot, Image.new("RGB", snapshot.size, Common.background)).getbbox()
         if content:
-            pad = 64
+            pad = spacing(64)
             snapshot = snapshot.crop((
                 max(0, content[0] - pad), max(0, content[1] - pad),
                 min(snapshot.width, content[2] + pad), min(snapshot.height, content[3] + pad),
@@ -498,21 +502,21 @@ def combine_cluster_snapshots(analysis, rows, output):
         # Retain the complete labeled snapshot. Filling a wider panel with
         # ImageOps.fit crops top/bottom callouts even though the PyMOL PNG is
         # intact. White-only trimming above keeps the framing compact.
-        inner_w = int((cell_w - 72) * 0.92)
+        inner_w = int((cell_w - 72) * Layout.snapshot_inset)
         # Reserve a clear header inside the border for the panel letter.
-        header_h = 260
-        inner_h = int((image_h - header_h - 48) * 0.92)
+        header_h = round(text(260 * Layout.label_points / 11))
+        inner_h = int((image_h - header_h - 48) * Layout.snapshot_inset)
         snapshot = ImageOps.contain(
             snapshot, (inner_w, inner_h),
             method=Image.Resampling.LANCZOS,
         )
-        frame = Image.new("RGB", (cell_w, image_h), "white")
+        frame = Image.new("RGB", (cell_w, image_h), Common.background)
         frame.paste(snapshot, ((cell_w - snapshot.width) // 2,
                                header_h + (image_h - header_h - snapshot.height) // 2))
-        frame = ImageOps.expand(frame, border=32, fill="white")
+        frame = ImageOps.expand(frame, border=32, fill=Common.background)
         frame_draw = ImageDraw.Draw(frame)
         frame_draw.rounded_rectangle((16, 16, frame.width - 17, frame.height - 17),
-                                     radius=120, outline=color, width=32)
+                                     radius=Layout.snapshot_radius, outline=color, width=pixels(Layout.snapshot_border))
         canvas.paste(frame, (x, y))
         draw.text((x + 144, y + 100), panel_letters[index], fill=color, font=label_font)
         score = row.get("best_energy_kcal_per_mol", "NA")
@@ -521,7 +525,7 @@ def combine_cluster_snapshots(analysis, rows, output):
         draw.text((x + (cell_w - (bounds[2] - bounds[0])) / 2, y + image_h + 96), caption, fill=color, font=caption_font)
         sources.append(str(source.resolve()))
     output.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(output, dpi=(440, 440))
+    canvas.save(output, dpi=(Layout.snapshot_dpi,) * 2)
     output.with_suffix(".manifest.json").write_text(json.dumps({
         "schema_name": "docking-universal-top-cluster-snapshots", "schema_version": 1,
         "selection": "up to three lowest-energy distinct clusters",

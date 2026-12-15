@@ -156,6 +156,8 @@ class EvidenceInteractionTests(unittest.TestCase):
         self.assertNotEqual(first, evidence_inputs(self.observation)["cache"])
 
     def test_cached_drawing_revision_requires_exact_sources_and_keeps_old_png(self):
+        from docking_universal.report_figure_style import renderer_fingerprint
+
         cache = materialize_inputs(evidence_inputs(self.observation))
         (cache/'plip').mkdir()
         (cache/'plip/report.xml').write_text('<report/>')
@@ -165,6 +167,7 @@ class EvidenceInteractionTests(unittest.TestCase):
         image.write_bytes(b'new')
         self.assertFalse(evidence_diagram_current(cache))
         result = dict(layout_revision=LAYOUT_REVISION, diagram_file=image.name, diagram_kind="poseedit_interactions",
+                      renderer_sha256=renderer_fingerprint("diagram"),
                       source_hashes={key:hashlib.sha256(path.read_bytes()).hexdigest() for key,path in {
                           'ligand':cache/'ligand.sdf','receptor':cache/'receptor.pdb',
                           'plip':cache/'plip/report.xml','diagram':image}.items()})

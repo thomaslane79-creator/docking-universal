@@ -4,6 +4,7 @@ from ..sdf_io import read_sdf, sdf_writer
 import hashlib
 import json
 from ..poseedit_renderer import LAYOUT_REVISION
+from ..report_figure_style import renderer_fingerprint
 
 INPUT_CACHE_DIRECTORY = 'input_evidence_interactions'
 RELATED_CACHE_DIRECTORY = 'evidence_interactions'
@@ -27,9 +28,13 @@ def evidence_diagram_current(cache):
         result = json.loads((cache / "result.json").read_text())
         sources = {"ligand": cache / "ligand.sdf", "receptor": cache / "receptor.pdb",
                    "plip": cache / "plip/report.xml", "diagram": evidence_diagram_path(cache)}
-        return result.get("diagram_kind") == "poseedit_interactions" and result.get("layout_revision") == LAYOUT_REVISION and all(
-            result.get("source_hashes", {}).get(key) == hashlib.sha256(path.read_bytes()).hexdigest()
-            for key, path in sources.items())
+        return (
+            result.get("diagram_kind") == "poseedit_interactions"
+            and result.get("layout_revision") == LAYOUT_REVISION
+            and result.get("renderer_sha256") == renderer_fingerprint("diagram")
+            and all(result.get("source_hashes", {}).get(key) == hashlib.sha256(path.read_bytes()).hexdigest()
+                    for key, path in sources.items())
+        )
     except (OSError, ValueError, TypeError, AttributeError):
         return False
 

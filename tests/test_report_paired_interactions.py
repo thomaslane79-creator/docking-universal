@@ -14,16 +14,19 @@ class PairedInteractionTests(unittest.TestCase):
         from PIL.PngImagePlugin import PngInfo
         from docking_universal.pose_visuals import PAIRED_CONTACT_PALETTE
         from docking_universal.poseedit_renderer import LAYOUT_REVISION
+        from docking_universal.report_figure_style import renderer_fingerprint
 
         with Image.open(scene) as image:
             rendered = image.copy()
         info = PngInfo()
         info.add_text('du_contact_palette', PAIRED_CONTACT_PALETTE)
+        info.add_text('du_renderer_sha256', renderer_fingerprint("contact_scene"))
         rendered.save(scene, pnginfo=info)
         diagram.with_suffix('.manifest.json').write_text(report.json.dumps({
             'schema_name': 'docking-universal-poseedit-render',
             'renderer_policy': 'approved-poseedit-local-v1',
             'layout_revision': LAYOUT_REVISION,
+            'renderer_sha256': renderer_fingerprint("diagram"),
             'plip_xml': str(xml),
             'crop': crop or {'height': 60, 'diagramOnlyHeight': 60},
         }))

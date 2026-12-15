@@ -23,6 +23,10 @@ from importlib import metadata
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from docking_universal.figure_drawing import (
+    add_report_figure_styles, flatten_image, gap, pymol_color, pymol_output_settings, stroke,
+)
+from docking_universal.figure_theme import Common, Layout, Scene
 from docking_universal_bundle import (  # noqa: E402
     CONTROL_VALIDATED,
     LIGAND_GUIDED_EXPLORATORY,
@@ -525,8 +529,9 @@ def evidence_decision(record, evidence_root, score_threshold_used,
 def crop_balanced(source, destination):
     try:
         from PIL import Image, ImageChops, ImageOps
-        picture = Image.open(source).convert("RGB")
-        background = Image.new("RGB", picture.size, "white")
+        with Image.open(source) as original:
+            picture = flatten_image(original)
+        background = Image.new("RGB", picture.size, Common.background)
         difference = ImageChops.difference(picture, background).convert("L")
         difference = difference.point(lambda value: 255 if value > 8 else 0)
         bounds = difference.getbbox()
@@ -534,8 +539,8 @@ def crop_balanced(source, destination):
             shutil.copy2(source, destination)
             return
         cropped = picture.crop(bounds)
-        padding = max(24, round(min(cropped.size) * 0.035))
-        ImageOps.expand(cropped, border=padding, fill="white").save(destination)
+        padding = gap(max(24, round(min(cropped.size) * 0.035)))
+        ImageOps.expand(cropped, border=padding, fill=Common.background).save(destination)
     except (ImportError, OSError, ValueError):
         shutil.copy2(source, destination)
 
@@ -554,20 +559,23 @@ def render_box_figure(cli, preparation, report, no_visuals, receptor_pdb=None, l
         return str(Path(path).resolve()).replace("\\", "/").replace('"', '\\"')
     commands = [
         f'load "{quoted(receptor_pdb)}", receptor',
-        "hide everything, receptor", "show cartoon, receptor", "color gray70, receptor",
+        "hide everything, receptor", "show cartoon, receptor", f"color {Scene.receptor}, receptor",
         "remove (receptor and hydro and neighbor elem C)",
     ]
     if ligand_pdb:
         commands += [
             f'load "{quoted(ligand_pdb)}", site_anchor', "hide everything, site_anchor",
-            "show sticks, site_anchor", "color magenta, site_anchor", "set stick_radius, 0.22, site_anchor",
+            "show sticks, site_anchor", f"color {pymol_color(Common.experimental)}, site_anchor",
+            f"set stick_radius, {stroke(Scene.protocol_anchor_radius)}, site_anchor",
             "select site_residues, byres (receptor within 5.0 of site_anchor)",
-            "show sticks, site_residues", "color gray40, site_residues", "set stick_radius, 0.14, site_residues",
+            "show sticks, site_residues", f"color {Scene.protocol_site}, site_residues",
+            f"set stick_radius, {stroke(Scene.protocol_site_radius)}, site_residues",
         ]
     commands += [
         f'load "{quoted(box_pdb)}", docking_box', "hide everything, docking_box", "show lines, docking_box",
-        "color orange, docking_box", "set line_width, 3, docking_box", "bg_color white",
-        "set ray_opaque_background, on", "set antialias, 2", "set cartoon_transparency, 0.10",
+        f"color {Scene.protocol_box}, docking_box", f"set line_width, {stroke(Scene.protocol_box_width)}, docking_box",
+        *pymol_output_settings(),
+        "set ray_opaque_background, on", f"set cartoon_transparency, {Scene.protocol_transparency}",
         "orient receptor", "zoom receptor, 4", "set orthoscopic, on",
     ]
     pml.write_text("\n".join(commands) + "\n")
@@ -615,7 +623,7 @@ def write_ligand_guided_pdf(out, protocol, figure):
     styles.add(ParagraphStyle(name="SectionDU", parent=styles["Heading1"], fontSize=15, leading=18, spaceBefore=8, spaceAfter=6))
     styles.add(ParagraphStyle(name="BodyDU", parent=styles["BodyText"], fontSize=9.2, leading=12.2, spaceAfter=7))
     styles.add(ParagraphStyle(name="SmallDU", parent=styles["BodyText"], fontSize=8.2, leading=10.5))
-    styles.add(ParagraphStyle(name="CaptionDU", parent=styles["BodyText"], fontSize=8.5, leading=11, spaceBefore=10, spaceAfter=7))
+    add_report_figure_styles(styles)
     P = lambda text, style="BodyDU": Paragraph(text, styles[style])
     parameters = protocol["parameters"]
     box = protocol["docking_box"]
@@ -674,7 +682,10 @@ def write_ligand_guided_pdf(out, protocol, figure):
     if removal_note:
         story.insert(5, P(removal_note, "SmallDU"))
     if figure and Path(figure).is_file():
-        item = Image(str(figure)); item._restrictSize(3.6*inch, 2.72*inch); item.hAlign = "CENTER"; story.append(item)
+        item = Image(str(figure))
+        item._restrictSize(*(size * inch for size in Layout.protocol_size_inches))
+        item.hAlign = "CENTER"
+        story.extend([item, Spacer(1, gap(10))])
         story.append(P(f"<b>Figure 1. Ligand-guided docking region for {protocol['target']}.</b> {protocol['site_anchor']} from the selected structure is shown within the prepared receptor. The wireframe records the {box['size_x']} × {box['size_y']} × {box['size_z']} Å Vina-format search box. The ligand identifies the region of interest but does not constitute pose-recovery validation.", "CaptionDU"))
     references = [
         P("1. Eberhardt J, Santos-Martins D, Tillack AF, Forli S. AutoDock Vina 1.2.0. J Chem Inf Model. 2021;61:3891-3898. doi:10.1021/acs.jcim.1c00203", "SmallDU"),

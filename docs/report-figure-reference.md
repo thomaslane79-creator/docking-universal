@@ -34,8 +34,27 @@ The 3D ligand uses its cluster color. The 2D diagram uses black carbon bonds and
 
 ![Matching 3D and 2D views with one shared interaction legend](assets/report-figure-reference/paired-interactions.webp)
 
+## Editing the style
+
+Edit [figure_theme.py](../libexec/docking_universal/figure_theme.py) in the copy of Docking Universal you run. Restart the app or launch a new command, then regenerate the report or export. The control, protocol, screening and full study reports use the same settings as their corresponding standalone figures. The interactive graphs and PyMOL views also read this file.
+
+| To change | Edit |
+| --- | --- |
+| All text, legend size, line weights, markers or spacing | `Common.text_scale`, `legend_scale`, `line_scale`, `marker_scale` or `spacing_scale` |
+| Fonts, background, text and ranked colors | `Common` |
+| Axes, grid, scores, pocket and ligand-site palettes | `Plot` |
+| A/B labels, panel proportions, borders, legends, PDF headings and captions | `Layout` |
+| Receptor, surface, stick, box and saved 3D view settings | `Scene` |
+| Interaction names, line colors, residue boxes and leaders | `Contact` |
+| 2D interaction drawing and standalone key | `Diagram` |
+| Interactive graph, warning markers, alternate conformations and image export | `Gui` |
+
+For example, set `Common.legend_scale` to `0.9` to make legend text ten percent smaller. The general text scale and legend scale multiply. Use six-digit hex colors for the shared palette. When renaming a pocket color, update the corresponding `Plot.pocket_names` entry used in text descriptions. Native molecular views use their own available fonts and units. Explicit export settings such as transparent backgrounds still take precedence.
+
+The drawing helpers translate those settings into each graphics library’s units. The [layout module](../libexec/docking_universal/report_figure_layout.py) assembles panels, and the [figure builders](../libexec/docking-universal-report-figures.py) select what appears. Styling does not change the saved coordinates, measurements or rankings.
+
 ## Keeping the reference current
 
-These examples come from verified 1SWE and 1STP QuickVina-W exports and the 2R8N pocket review. The same production renderer builds each figure type. Re-export can reuse a saved image only when its style receipt matches the current revision. That receipt identifies the layout and verifies the image bytes. A renderer change requires a revision update to invalidate earlier artwork. [Shared layout code](../libexec/docking_universal/report_figure_layout.py)
+These examples come from verified 1SWE and 1STP QuickVina-W exports and the 2R8N pocket review. Renderer fingerprints include the effective settings used by each layer. A title change can reuse the 3D panel. A contact color change invalidates the paired 2D and 3D artwork. If a portable protocol lacks the inputs needed to rebuild a panel, regenerate from the original study.
 
-After approving a shared style change, update the compositor and its [shared layout revision](../libexec/docking_universal/report_figure_style.py). Re-export the affected figures from retained results, review a fresh report and a saved-results export, then replace the images here. Portable protocols created with the shared renderer retain the pocket panels or paired control inputs needed to recompose their figures. Older bundles with a current verified pocket composite can still display it. A superseded composite requires the original study to regenerate it. Opening a saved PDF displays the historical export as it was generated.
+Check a new report and a saved-results export before replacing these reference images. Existing PDFs, images and saved PyMOL sessions retain their original appearance.

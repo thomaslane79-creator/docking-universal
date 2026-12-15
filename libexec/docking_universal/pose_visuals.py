@@ -4,9 +4,11 @@ import hashlib
 import json
 from pathlib import Path
 
+from .figure_theme import Common
+
 RANK_COLORS = ("red", "marine", "gold")
-RANK_COLOR_HEX = ("#d62728", "#1f77b4", "#d9a400")
-REPORT_POSE_COLORS = {**dict(zip(RANK_COLORS, RANK_COLOR_HEX)), "magenta": "#b638a0"}
+RANK_COLOR_HEX = Common.ranks
+REPORT_POSE_COLORS = {**dict(zip(RANK_COLORS, RANK_COLOR_HEX)), "magenta": Common.experimental, "green": Common.evidence}
 LIGAND_COLORS = (*RANK_COLORS, "gray70", "green", "magenta")
 PAIRED_CONTACT_PALETTE = 'poseedit-v3'
 
@@ -15,15 +17,19 @@ def paired_report_diagram_crop(scene, diagram, *, manifest=None):
     """Return the retained artwork fraction only for the current shared style."""
     from PIL import Image
     from .poseedit_renderer import LAYOUT_REVISION
+    from .report_figure_style import renderer_fingerprint
 
     if not approved_interaction_diagram(diagram, manifest):
         return None
     try:
         metadata = json.loads(Path(manifest or Path(diagram).with_suffix('.manifest.json')).read_text())
-        if metadata.get('layout_revision') != LAYOUT_REVISION or not metadata.get('plip_xml'):
+        if (metadata.get('layout_revision') != LAYOUT_REVISION
+                or metadata.get('renderer_sha256') != renderer_fingerprint("diagram")
+                or not metadata.get('plip_xml')):
             return None
         with Image.open(scene) as image:
-            if image.info.get('du_contact_palette') != PAIRED_CONTACT_PALETTE:
+            if (image.info.get('du_contact_palette') != PAIRED_CONTACT_PALETTE
+                    or image.info.get('du_renderer_sha256') != renderer_fingerprint("contact_scene")):
                 return None
         crop = metadata.get('crop') or {}
         artwork, height = crop.get('diagramOnlyHeight'), crop.get('height')

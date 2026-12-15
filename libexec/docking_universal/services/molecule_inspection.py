@@ -398,6 +398,8 @@ def drawing_for_entry(entry):
         molecule, audit = docking_parent(molecule)
         note = salt_summary(audit)
     drawer = rdMolDraw2D.MolDraw2DCairo(1000, 700)
+    from ..figure_drawing import style_molecule
+    style_molecule(drawer.drawOptions())
     rdMolDraw2D.PrepareAndDrawMolecule(drawer, Chem.RemoveHs(molecule))
     drawer.FinishDrawing()
     basis = '2D from the selected local compound.' + (' ' + note if note else '')

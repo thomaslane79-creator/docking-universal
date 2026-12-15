@@ -259,7 +259,13 @@ class StudyViewerCoordinator:
         pose = Path(analysis_root).resolve() / "pose_interactions" / f"pose_{pose_id:04d}" / "pose.sdf"
         if not pose.is_file():
             raise FileNotFoundError(f"Exact retained pose has not been materialized: {pose}")
-        self.adapter.show_review_pose(pose)
+        from ..services.pose_interactions import pose_sources
+        analysis = Path(analysis_root).resolve()
+        _, receptor, _ = pose_sources(analysis, pose_id)
+        if receptor != analysis / "receptor.pdb":
+            self.adapter.show_linked_pose(pose, receptor)
+        else:
+            self.adapter.show_review_pose(pose)
         return pose
 
     def show_evidence_ligand(self, path: Path | str, receptor_path: Path | str | None = None) -> Path:

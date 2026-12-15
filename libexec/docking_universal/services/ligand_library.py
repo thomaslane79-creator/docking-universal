@@ -198,6 +198,8 @@ def ligand_record_preview(source, fingerprint, identifier, column_mapping=None):
         return {'record_id': identifier, 'png_base64': previews[identifier]}
     molecule = Chem.RemoveHs(Chem.Mol(snapshot['molecules'][identifier]))
     drawer = rdMolDraw2D.MolDraw2DCairo(600, 420)
+    from ..figure_drawing import style_molecule
+    style_molecule(drawer.drawOptions())
     rdMolDraw2D.PrepareAndDrawMolecule(drawer, molecule)
     drawer.FinishDrawing()
     previews[identifier] = base64.b64encode(drawer.GetDrawingText()).decode('ascii')

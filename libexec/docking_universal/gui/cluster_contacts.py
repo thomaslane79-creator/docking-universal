@@ -1,4 +1,5 @@
 """Compact controls for the exact representative currently in the live scene."""
+from ..figure_drawing import stroke
 from .qt import QtCore, QtGui, QtWidgets
 
 
@@ -30,7 +31,7 @@ class ContactTypeControls(QtWidgets.QWidget):
             swatch.setDevicePixelRatio(ratio)
             swatch.fill(QtCore.Qt.GlobalColor.transparent)
             painter = QtGui.QPainter(swatch)
-            pen = QtGui.QPen(QtGui.QColor(color), 3)
+            pen = QtGui.QPen(QtGui.QColor(color), stroke(3))
             if dashed:
                 pen.setStyle(QtCore.Qt.PenStyle.DashLine)
             painter.setPen(pen)

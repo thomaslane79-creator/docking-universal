@@ -7,21 +7,19 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from docking_universal.figure_drawing import pymol_color, pymol_output_settings, rgb, stroke, text
+from docking_universal.figure_theme import Common, Plot, Scene
+from docking_universal.pocket_metadata import POCKET_COLORS as POCKET_HEX
 
-POCKET_COLORS = (
-    ("du_red", "[0.8392, 0.1529, 0.1569]"),
-    ("du_blue", "[0.1216, 0.4667, 0.7059]"),
-    ("du_gold", "[0.8510, 0.6431, 0.0000]"),
-    ("du_magenta", "[0.8392, 0.1529, 0.7569]"),
-    ("du_cyan", "[0.0000, 0.6510, 0.6980]"),
-    ("du_orange", "[0.9490, 0.5569, 0.1686]"),
-    ("du_purple", "[0.5804, 0.4039, 0.7412]"),
+
+# Use different names for site and pocket colors so one cannot overwrite the other.
+POCKET_COLORS = tuple(
+    ("du_" + (Plot.pocket_names[i] if i < len(Plot.pocket_names) else f"pocket_{i+1}"),
+     str(list(rgb(color)))) for i, color in enumerate(POCKET_HEX)
 )
-SITE_COLORS = (
-    ("du_forest", "[0.1333, 0.5451, 0.1333]"),
-    ("du_cyan", "[0.0000, 0.6510, 0.6980]"),
-    ("du_orange", "[0.9490, 0.5569, 0.1686]"),
-    ("du_purple", "[0.5804, 0.4039, 0.7412]"),
+SITE_COLORS = tuple(
+    ("forest" if i == 0 else f"du_site_{i+1}", str(list(rgb(color))))
+    for i, color in enumerate(Plot.ligand_sites)
 )
 
 
@@ -99,13 +97,13 @@ def build_combined_review_scene(root, records):
         f"load {receptor.resolve()}, {target}",
         "hide everything, all",
         f"show cartoon, {target}",
-        f"color gray70, {target}",
-        "bg_color white",
+        f"color {Scene.receptor}, {target}",
+        *pymol_output_settings(),
         "set transparency_mode, 1",
-        "set label_size, 18",
-        "set label_outline_color, black",
+        f"set label_size, {text(Scene.comparison_label_size)}",
+        f"set label_outline_color, {pymol_color(Common.ink)}",
     ]
-    for color_name, rgb in dict(POCKET_COLORS + SITE_COLORS).items():
+    for color_name, rgb in POCKET_COLORS + SITE_COLORS:
         lines.append(f"set_color {color_name}, {rgb}")
     ligand_dir = next(iter(sorted(root.glob("*_receptor_prep/ligand"))), None)
     if ligand_dir is None and (root / "ligand").is_dir():
@@ -119,8 +117,8 @@ def build_combined_review_scene(root, records):
             lines += [
                 f"load {ligand_path.resolve()}, {object_name}",
                 f"show sticks, {object_name}",
-                f"color magenta, {object_name}",
-                f"set stick_radius, 0.22, {object_name}",
+                f"color {pymol_color(Common.experimental)}, {object_name}",
+                f"set stick_radius, {stroke(Scene.protocol_anchor_radius)}, {object_name}",
                 f'label first {object_name}, "{ligand_path.stem}"',
             ]
     for index, record in enumerate(records, start=1):
@@ -138,14 +136,14 @@ def build_combined_review_scene(root, records):
                 f"load {core.resolve()}, pocket_{index}_cavity",
                 f"hide everything, pocket_{index}_cavity",
                 f"show surface, pocket_{index}_cavity",
-                f"set transparency, 0.45, pocket_{index}_cavity",
+                f"set transparency, {Scene.preview_transparency}, pocket_{index}_cavity",
                 f"color {color_name}, pocket_{index}_cavity",
             ]
         if box_pdb.is_file():
             lines += [
                 f"load {box_pdb.resolve()}, pocket_{index}_box",
                 f"show sticks, pocket_{index}_box",
-                f"set stick_radius, 0.18, pocket_{index}_box",
+                f"set stick_radius, {stroke(Scene.overlay_radius)}, pocket_{index}_box",
                 f"color {color_name}, pocket_{index}_box",
                 f"disable pocket_{index}_box",
             ]
@@ -156,10 +154,10 @@ def build_combined_review_scene(root, records):
             lines += [
                 f"load {center.resolve()}, pocket_{index}_center",
                 f"show spheres, pocket_{index}_center",
-                f"set sphere_scale, 0.35, pocket_{index}_center",
+                f"set sphere_scale, {Scene.preview_sphere * Common.marker_scale}, pocket_{index}_center",
                 f"color {color_name}, pocket_{index}_center",
                 f'label pocket_{index}_center, "Pocket {index}"',
-                f"set label_color, white, pocket_{index}_center",
+                f"set label_color, {pymol_color(Common.background)}, pocket_{index}_center",
                 f"set label_position, [0.0, 0.0, 2.5], pocket_{index}_center",
             ]
             lines.append(
@@ -286,10 +284,10 @@ def build_labeled_candidate_scene(receptor, candidates, pocket_evidence, evidenc
     lines = [
         "# Docking Universal labeled docking-box review",
         f'load "{receptor.resolve()}", receptor',
-        "hide everything, all", "show cartoon, receptor", "color gray70, receptor",
-        "bg_color white", "set transparency_mode, 1", "set internal_gui_width, 360",
+        "hide everything, all", "show cartoon, receptor", f"color {Scene.receptor}, receptor",
+        *pymol_output_settings(), "set transparency_mode, 1", "set internal_gui_width, 360",
     ]
-    for color_name, rgb in POCKET_COLORS:
+    for color_name, rgb in POCKET_COLORS + SITE_COLORS:
         lines.append(f"set_color {color_name}, {rgb}")
     label_groups = []
     for candidate_index, candidate in enumerate(candidates, 1):
@@ -304,7 +302,7 @@ def build_labeled_candidate_scene(receptor, candidates, pocket_evidence, evidenc
         elif pocket_match and int(pocket_match.group(1)) <= 3:
             color = POCKET_COLORS[int(pocket_match.group(1)) - 1][0]
         elif pocket_match:
-            color = "gray60"
+            color = Scene.nearby
         else:
             color = POCKET_COLORS[(candidate_index - 1) % len(POCKET_COLORS)][0]
         objects = []
@@ -315,7 +313,7 @@ def build_labeled_candidate_scene(receptor, candidates, pocket_evidence, evidenc
             lines += [
                 f'load "{box_pdb.resolve()}", {box_object}',
                 f"hide everything, {box_object}", f"show sticks, {box_object}",
-                f"set stick_radius, 0.16, {box_object}", f"color {color}, {box_object}",
+                f"set stick_radius, {stroke(Scene.preview_box_radius)}, {box_object}", f"color {color}, {box_object}",
             ]
         pocket_numbers = [int(value) for value in re.findall(r"P(\d+)", label)]
         for pocket_number in pocket_numbers:
@@ -330,7 +328,7 @@ def build_labeled_candidate_scene(receptor, candidates, pocket_evidence, evidenc
             lines += [
                 f'load "{pocket_path.resolve()}", {pocket_object}',
                 f"hide everything, {pocket_object}", f"show surface, {pocket_object}",
-                f"set transparency, 0.45, {pocket_object}", f"color {color}, {pocket_object}",
+                f"set transparency, {Scene.preview_transparency}, {pocket_object}", f"color {color}, {pocket_object}",
             ]
         evidence_group = evidence_by_label.get(label.upper())
         evidence_members = (evidence_group or {}).get("members") or []
@@ -353,7 +351,7 @@ def build_labeled_candidate_scene(receptor, candidates, pocket_evidence, evidenc
             lines += [
                 f'load "{ligand_path.resolve()}", {ligand_object}',
                 f"hide everything, {ligand_object}", f"show sticks, {ligand_object}",
-                f"set stick_radius, 0.25, {ligand_object}",
+                f"set stick_radius, {stroke(Scene.preview_ligand_radius)}, {ligand_object}",
                 f"color {ligand_color}, {ligand_object}",
             ]
         if objects:

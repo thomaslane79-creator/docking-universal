@@ -33,6 +33,10 @@ from docking_universal_bundle import (
 )
 from docking_universal_process import run_checked
 from docking_universal.screening_progress import write_screening_progress
+from docking_universal.services.boltz_consensus import find_boltz, rescore_consensus
+from docking_universal.services.gnina import (
+    POSE_RANKING_LABELS, add_pose_ranking_arguments, find_gnina, rescore, resolve_pose_ranking,
+)
 
 
 def sha256(path):
@@ -66,7 +70,7 @@ def main():
     parser.add_argument("--non-interactive", action="store_true")
     parser.add_argument("--check-only", action="store_true", help="validate protocol, ligand, receptor, and box without docking")
     parser.add_argument("--analysis", choices=("none", "summary", "representatives"), default="representatives", help="none: docking only; summary: cluster tables; representatives: tables plus selected PLIP/PyMOL output (default)")
-    parser.add_argument("--gnina-rescore", action="store_true", help="rank retained Vina poses locally with GNINA")
+    add_pose_ranking_arguments(parser)
     parser.add_argument("--representatives", type=int, default=3, help="number of lowest-energy distinct pose clusters analyzed (default: 3)")
     parser.add_argument("--cluster-rmsd", type=float, default=1.5, help="cross-run symmetry-aware no-fit heavy-atom RMSD cutoff in A (default: 1.5)")
     parser.add_argument("--mk-export", default="mk_export.py")
@@ -243,16 +247,20 @@ def main():
                 raise SystemExit('AD4 map extents differ from the locked protocol; create a new AD4 protocol')
             region['ad4_grid']=actual
 
-    gnina = None
-    if args.gnina_rescore:
-        from docking_universal.services.gnina import find_gnina, rescore
-        gnina = find_gnina()
-        if engine != "vina" or args.analysis == "none" or gnina is None:
-            parser.error("--gnina-rescore requires a local GNINA executable and Vina cluster analysis")
+    gnina = find_gnina()
+    boltz = find_boltz() if args.pose_ranking == "consensus" else None
+    try:
+        ranking_method = resolve_pose_ranking(args.pose_ranking, engine, args.analysis,
+                                              gnina_available=gnina is not None, boltz_available=boltz is not None)
+    except ValueError as exc:
+        parser.error(str(exc))
+    if args.pose_ranking == "auto" and ranking_method == "engine" and engine == "vina" and args.analysis != "none":
+        print("Local GNINA is unavailable. Results will be ranked by Vina energy.")
 
     if args.check_only:
         print("Input check: PASS")
         print(f"Engine: {engine}")
+        print(f"Pose ranking: {POSE_RANKING_LABELS[ranking_method]}")
         print(f"Independent seeds: {len(parameters['seeds'])}")
         print(f"Docking sites: {len(boxes)}")
         if protocol_path:
@@ -362,6 +370,8 @@ def main():
         "boxes": [{"site_number": site, "box": str(path)} for site, _, path in site_roots],
         "docking_site_count": len(boxes),
         "engine": engine,
+        "pose_ranking": ranking_method,
+        "site_pose_rankings": [],
         **({'scoring_function':'AD4','ad4_settings':parameters['ad4'],
             'ad4_grids':[region['ad4_grid'] for region in boxes]} if engine=='adgpu' else {}),
         "seeds": seeds,
@@ -393,11 +403,32 @@ def main():
             "--out", analysis, "--cluster-rmsd", args.cluster_rmsd,
             "--representatives", args.representatives, "--mk-export", args.mk_export,
         ])
-        if gnina is not None:
+        if ranking_method != "engine":
             feedback('gnina', f'Rescoring Vina poses with GNINA for site {site_number}/{len(boxes)}…')
             ranking = rescore(analysis, receptor, gnina)
+            scored = {"site": site_number, "method": "gnina", "status": ranking["status"]}
             if ranking["status"] == "failed":
                 print(f"GNINA rescoring failed for site {site_number}: {ranking['message']}", file=sys.stderr)
+                scored.update(method="engine", message=ranking["message"])
+            elif ranking_method == "consensus":
+                feedback('boltz', f'Predicting and scoring Boltz-2 poses for site {site_number}/{len(boxes)}…')
+                result = rescore_consensus(analysis, site_box, gnina, boltz, ranking)
+                if result["status"] == "completed" and result["candidates"]:
+                    scored.update(method="consensus", eligible_boltz_poses=len(result["candidates"]),
+                                  lead_source=result["clusters"][0]["method"], rejected=result["rejected"])
+                    ranking = result
+                elif result["status"] == "completed":
+                    scored.update(status="fallback", message="No Boltz-2 pose passed screening",
+                                  eligible_boltz_poses=0, rejected=result["rejected"])
+                else:
+                    scored.update(status="fallback", message=result["message"])
+                    print(f"Combined ranking unavailable for site {site_number}: {result['message']}", file=sys.stderr)
+            if ranking["status"] == "completed":
+                scored["representatives"] = [{
+                    "rank": row["rank"], "cluster": row["cluster_id"], "pose": row["pose_id"],
+                    "source": row.get("method", "vina"), "cnnscore": row["cnnscore"],
+                } for row in ranking["clusters"][:args.representatives]]
+            manifest["site_pose_rankings"].append(scored)
         if args.analysis == "representatives":
             feedback('visuals', f'Rendering representative 3D views for site {site_number}/{len(boxes)}…')
             run([
@@ -431,6 +462,10 @@ def main():
                         "--contact-residue-labels",
                         "--pymol", args.pymol,
                     ])
+    if manifest["site_pose_rankings"]:
+        staged = out / ".screen_manifest.json.tmp"
+        staged.write_text(json.dumps(manifest, indent=2) + "\n")
+        staged.replace(out / "screen_manifest.json")
     feedback('finished', 'Compound processing finished; advancing to the next compound or library report…')
     print(f"Unknown docking complete: {out}")
     print(f"Combined scores: {combined}")

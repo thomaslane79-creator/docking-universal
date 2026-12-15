@@ -17,6 +17,9 @@ from pymol import cgo, cmd
 from pymol.wizard import Wizard
 sys.path.insert(0, os.environ.get('DU_PYMOL_BRIDGE_LIBEXEC') or str(Path(__file__).resolve().parent))
 from docking_universal.pocket_metadata import POCKET_COLOR_RGB
+from docking_universal.figure_theme import Common, Scene
+from docking_universal.viewer.scene_style import POCKET_RGB, set_pocket_color
+from docking_universal.figure_drawing import pymol_color, stroke
 
 
 PROTOCOL_VERSION = 1
@@ -115,7 +118,7 @@ class BridgeCore:
             self.cmd.load(str(path), name)
             self.cmd.hide("everything", name)
             self.cmd.show("sticks", name)
-            self.cmd.color("gray70", f"{name} and elem C")
+            self.cmd.color(Scene.receptor, f"{name} and elem C")
             self.cmd.zoom(name, buffer=5)
             return {"object_name": name, "path": str(path), "atoms": int(self.cmd.count_atoms(name))}
         if operation == "show_evidence_ligand":
@@ -144,7 +147,7 @@ class BridgeCore:
                         if object_name != "receptor":
                             self.cmd.delete(object_name)
                 self.cmd.show("cartoon", "receptor")
-                self.cmd.color("gray70", "receptor")
+                self.cmd.color(Scene.receptor, "receptor")
                 # Replace, rather than accumulate, experimental observations when
                 # the user double-clicks different evidence rows.  The wildcard
                 # also clears suffixed variants left by repeated scene loads.
@@ -157,8 +160,8 @@ class BridgeCore:
                 self.cmd.load(str(path), name, zoom=0)
                 self.cmd.hide("everything", name)
                 self.cmd.show("sticks", name)
-                self.cmd.color("green", f"{name} and elem C")
-                self.cmd.set("stick_radius", 0.32, name)
+                self.cmd.color(pymol_color(Common.evidence), f"{name} and elem C")
+                self.cmd.set("stick_radius", stroke(Scene.live_ligand_radius), name)
                 return {"object_name": name, "path": str(path), "atoms": int(self.cmd.count_atoms(name))}
             finally:
                 self.cmd.set_view(view)
@@ -184,14 +187,14 @@ class BridgeCore:
                         if object_name != "receptor":
                             self.cmd.delete(object_name)
                 self.cmd.show("cartoon", "receptor")
-                self.cmd.color("gray70", "receptor")
+                self.cmd.color(Scene.receptor, "receptor")
                 for index, path in enumerate(paths, 1):
                     name = f"du_evidence_ligand_{index}"
                     self.cmd.load(str(path), name, zoom=0)
                     self.cmd.hide("everything", name)
                     self.cmd.show("sticks", name)
-                    self.cmd.color("green", f"{name} and elem C")
-                    self.cmd.set("stick_radius", 0.32, name)
+                    self.cmd.color(pymol_color(Common.evidence), f"{name} and elem C")
+                    self.cmd.set("stick_radius", stroke(Scene.live_ligand_radius), name)
                 return {"object_names": [f"du_evidence_ligand_{index}" for index in range(1, len(paths) + 1)]}
             finally:
                 self.cmd.set_view(view)
@@ -205,7 +208,7 @@ class BridgeCore:
                 # into the background while the evidence browser has focus.
                 self.cmd.hide("everything", "all")
                 self.cmd.show("cartoon", "receptor")
-                self.cmd.color("gray70", "receptor")
+                self.cmd.color(Scene.receptor, "receptor")
                 # Keep the report receptor/pockets/boxes intact; only replace the
                 # evidence objects managed by this interaction panel.
                 for object_name in list(self.cmd.get_names("objects") or []):
@@ -216,8 +219,8 @@ class BridgeCore:
                     self.cmd.load(str(path), name, zoom=0)
                     self.cmd.hide("everything", name)
                     self.cmd.show("sticks", name)
-                    self.cmd.color("green", f"{name} and elem C")
-                    self.cmd.set("stick_radius", 0.32, name)
+                    self.cmd.color(pymol_color(Common.evidence), f"{name} and elem C")
+                    self.cmd.set("stick_radius", stroke(Scene.live_ligand_radius), name)
                 return {"object_names": [f"du_evidence_ligand_{i}" for i in range(1, len(paths) + 1)]}
             finally:
                 self.cmd.set_view(view)
@@ -232,12 +235,8 @@ class BridgeCore:
             self.cmd.load(str(path), name)
             self.cmd.hide("everything", name)
             self.cmd.show("spheres", name)
-            if color in POCKET_COLOR_RGB:
-                self.cmd.set_color(color, POCKET_COLOR_RGB[color])
-            elif color == 'du_report_unscored':
-                self.cmd.set_color(color, (0.4, 0.447, 0.49))
-            self.cmd.color(color, name)
-            self.cmd.set("sphere_scale", 0.35, name)
+            set_pocket_color(self.cmd, color, name)
+            self.cmd.set("sphere_scale", Scene.preview_sphere * Common.marker_scale, name)
             return {"object_name": name, "path": str(path), "atoms": int(self.cmd.count_atoms(name)), "color": color}
         if operation in {"apply_selection", "get_selection"}:
             name = self._name(payload.get("name", ""))
@@ -279,14 +278,7 @@ class BridgeCore:
             center = self._vector(payload.get("center"), "center")
             size = self._vector(payload.get("size"), "size", positive=True)
             color_name = str(payload.get("color", "red"))
-            colors = {
-                "red": (1.0, 0.0, 0.0), "marine": (0.0, 0.5, 1.0),
-                "gold": (1.0, 0.65, 0.0), "magenta": (1.0, 0.0, 1.0),
-                "cyan": (0.0, 1.0, 1.0), "orange": (1.0, 0.5, 0.0),
-                "violet": (0.56, 0.37, 0.6),
-                "du_report_unscored": (0.4, 0.447, 0.49),
-                **POCKET_COLOR_RGB,
-            }
+            colors = POCKET_RGB
             if color_name not in colors:
                 raise ValueError(f"Unsupported docking-box color: {color_name}")
             source_object_name = payload.get("source_object_name")

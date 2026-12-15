@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Ensure report assets remain independent for every selected docking site."""
 
+import ast
 import importlib.util
 import tempfile
 import unittest
@@ -60,6 +61,65 @@ class MultiSiteReportFigureTests(unittest.TestCase):
             output.write_bytes(b"replaced artwork")
             with self.assertRaisesRegex(SystemExit, "outdated or unverified layout"):
                 checked_cluster_figure(output, SCREENING_CLUSTER_STYLE)
+
+    def test_layout_edit_invalidates_composites_but_keeps_current_source_panels(self):
+        from docking_universal import report_figure_style as style
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source, layout, figure, overlay = (
+                root / name for name in ("draw.py", "layout.py", "figure.png", "overlay.png")
+            )
+            for file in (source, layout, figure, overlay):
+                file.write_bytes(b"original")
+            with mock.patch.multiple(style, _LIBEXEC=root, _RENDERER_FILES={
+                "panels": (source,), "layout": (layout,),
+            }):
+                style.write_figure_style(figure, style.SCREENING_CLUSTER_STYLE)
+                style.write_figure_style(overlay, style.POSE_OVERLAY_STYLE)
+                self.assertTrue(style.read_figure_style(figure, style.SCREENING_CLUSTER_STYLE))
+                layout.write_bytes(b"new layout without a manual revision bump")
+                self.assertFalse(style.read_figure_style(figure, style.SCREENING_CLUSTER_STYLE))
+                self.assertTrue(style.read_figure_style(overlay, style.POSE_OVERLAY_STYLE))
+                source.write_bytes(b"new source panel")
+                self.assertFalse(style.read_figure_style(overlay, style.POSE_OVERLAY_STYLE))
+
+    def test_current_overlay_can_be_copied_without_starting_pymol(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            receptor, ligand, retained, copied = (
+                root / name for name in ("receptor.pdb", "pose.sdf", "panel.png", "export.png")
+            )
+            receptor.write_bytes(b"receptor coordinates")
+            ligand.write_bytes(b"ligand coordinates")
+
+            def render(command, **_kwargs):
+                recipe = Path(command[-1]).read_text()
+                png_call = next(line for line in recipe.splitlines() if line.startswith("cmd.png("))
+                target = Path(ast.literal_eval(ast.parse(png_call, mode="eval").body.args[0]))
+                target.write_bytes(b"rendered overlay")
+                return FIGURES.subprocess.CompletedProcess(command, 0, "", "")
+
+            with mock.patch.object(FIGURES.subprocess, "run", side_effect=render) as pymol:
+                self.assertTrue(FIGURES.render_overlay(
+                    receptor, [ligand], ["red"], retained, retained.with_suffix(".pse"), "pymol",
+                ))
+                self.assertTrue(FIGURES.render_overlay(
+                    receptor, [ligand], ["red"], copied, copied.with_suffix(".pse"), None, retained=retained,
+                ))
+                self.assertEqual(copied.read_bytes(), retained.read_bytes())
+                pymol.assert_called_once()
+                ligand.write_bytes(b"changed ligand coordinates")
+                self.assertFalse(FIGURES.render_overlay(
+                    receptor, [ligand], ["red"], copied, copied.with_suffix(".pse"), None, retained=retained,
+                ))
+            silent_exit = FIGURES.subprocess.CompletedProcess([], 0, "", "")
+            with mock.patch.object(FIGURES.subprocess, "run", return_value=silent_exit):
+                self.assertFalse(FIGURES.render_overlay(
+                    receptor, [ligand], ["red"], retained, retained.with_suffix(".pse"), "pymol",
+                    retained=retained,
+                ))
+            self.assertEqual(retained.read_bytes(), b"rendered overlay")
 
     def test_control_energy_tie_uses_the_chart_pose_interactions(self):
         with tempfile.TemporaryDirectory() as temporary:

@@ -59,6 +59,20 @@ class PocketPlotTests(unittest.TestCase):
         self.assertEqual(panel.table.rowCount(), 1)
         self.assertEqual(panel.table.item(0, 1).text(), '5CYM')
         self.assertNotIn('outside', panel.heading.text())
+    def test_theme_changes_the_graph_without_moving_selection_off_the_marker(self):
+        from unittest.mock import patch
+        from docking_universal.figure_theme import Common
+
+        with patch.object(Common, 'background', '#f2e6dc'), patch.object(Common, 'legend_scale', 1.15):
+            plot = PocketScorePlot(top_count=5)
+            self.addCleanup(plot.close)
+            plot.set_study(SimpleNamespace(workflow_data={}), [{'id': 'P1', 'evidence': {'score': 8}}])
+            for compact in (False, True):
+                plot.set_compact_height(compact)
+                plot.resize(520, plot.height())
+                self.assertEqual(plot.grab().toImage().pixelColor(0, 0).name(), Common.background)
+                self.assertEqual(plot._hit(plot.positions()[0])[0], 'P1')
+
     def test_compact_graph_moves_the_entire_key_below_at_narrow_widths(self):
         plot = PocketScorePlot(top_count=5)
         self.addCleanup(plot.close)

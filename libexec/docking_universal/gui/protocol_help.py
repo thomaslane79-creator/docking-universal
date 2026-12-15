@@ -2,6 +2,27 @@
 from html import escape
 
 
+POSE_RANKING_HINTS = {
+    'gnina': 'Start here for most Vina screens. Rerank the poses already found.',
+    'consensus': 'Try for selected ligands when another pocket conformation could matter.',
+    'engine': 'Use for engine-only comparisons or when GNINA is unavailable.',
+}
+
+POSE_RANKING_GUIDE = (
+    'Vina + GNINA is the starting option for most Vina screens. GNINA evaluates the saved '
+    'poses in the prepared receptor and can promote a different pose from the same search. '
+    'Choose docking engine scores to repeat an engine-only comparison or when GNINA is unavailable.\n\n'
+    'Vina + Boltz-2 + GNINA adds a source of poses when a different pocket conformation could '
+    'matter. Boltz-2 predicts the ligand and receptor together for the leading Vina ligand '
+    'state. GNINA scores each pose on its corresponding receptor. Try this on selected '
+    'ligands when the quick review leaves the binding mode uncertain.\n\n'
+    'When a deposited ligand is available, first check whether redocking recovers its pose. '
+    'Then inspect the first few distinct cluster representatives. Compare contacts, clashes '
+    'and receptor changes when rankings disagree. Experimental measurements establish '
+    'binding affinity.'
+)
+
+
 SETTINGS_HELP = {
     'output_directory': ('Final output folder',
         'Where the final report and reusable protocol bundle will be saved.',
@@ -39,6 +60,7 @@ SETTINGS_HELP = {
     'seeds': ('Independent repeat runs (seeds)',
         'How many docking searches to repeat from each prepared starting shape.',
         'Each repeat uses a different random-number seed, so it may find a different pose. '
+        'Review and rerank the existing poses first when the search already found plausible alternatives. '
         'More repeats cost more time and help assess search repeatability, not experimental '
         'correctness. Runs multiply across starting shapes, chemical states, compounds and '
         'approved sites. Repeats are not extra chemical states or extra conformers.'),
@@ -152,7 +174,7 @@ INLINE_HELP = {
     'engine': 'Changing programs may change results. No program proves that a ligand binds.',
     'ph': 'Sets ligand chemical states; the prepared receptor is unchanged.',
     'conformers': 'More starting shapes mean more docking runs.',
-    'seeds': 'Repeats test search repeatability, not experimental correctness.',
+    'seeds': 'Repeat to check whether the search reliably finds similar poses.',
     'base_seed': 'Keep it when comparing settings. A larger number is not better.',
     'exhaustiveness': 'Higher effort usually takes longer; it does not guarantee accuracy.',
     'modes': 'Maximum individual poses per run, not clusters. Fewer may be returned.',

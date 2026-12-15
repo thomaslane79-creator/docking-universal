@@ -1556,8 +1556,10 @@ class ProtocolWorkflowRunner:
             protocol.path, ligand_source, expected_protocol_sha256=protocol.sha256,
             ligand_selection=ligand_selection,
         ).to_dict()
+        from .services.boltz_consensus import find_boltz
         from .services.gnina import find_gnina
         plan["gnina_available"] = plan["engine"] == "vina" and find_gnina() is not None
+        plan["boltz_available"] = plan["gnina_available"] and find_boltz() is not None
         return plan
 
     def start_screening(
@@ -1582,7 +1584,7 @@ class ProtocolWorkflowRunner:
         allowed = {
             "ligand_source", "output_directory", "analysis", "representatives",
             "cluster_rmsd", "exploratory_use_approved", "stop_on_error",
-            "ligand_selection", "cpu", "gnina_rescore",
+            "ligand_selection", "cpu", "gnina_rescore", "pose_ranking",
         }
         unknown = set(payload) - allowed
         if unknown:
@@ -1601,11 +1603,17 @@ class ProtocolWorkflowRunner:
         analysis = str(payload.get("analysis", "representatives"))
         if analysis not in {"none", "summary", "representatives"}:
             raise ValueError("Screening analysis must be none, summary, or representatives")
-        gnina_rescore = payload.get("gnina_rescore", False)
-        if type(gnina_rescore) is not bool:
-            raise ValueError("GNINA rescoring must be enabled or disabled")
-        if gnina_rescore and (not plan["gnina_available"] or analysis == "none"):
-            raise ValueError("GNINA rescoring requires a local GNINA executable and Vina cluster analysis")
+        from .services.gnina import resolve_pose_ranking
+        requested_ranking = payload.get("pose_ranking", "auto")
+        if "gnina_rescore" in payload:
+            if type(payload["gnina_rescore"]) is not bool or "pose_ranking" in payload:
+                raise ValueError("Choose one valid screening ranking option")
+            requested_ranking = "gnina" if payload["gnina_rescore"] else "engine"
+        pose_ranking = resolve_pose_ranking(
+            requested_ranking, plan["engine"], analysis,
+            gnina_available=plan.get("gnina_available", False),
+            boltz_available=plan.get("boltz_available", False),
+        )
         representatives = int(payload.get("representatives", 3))
         cluster_rmsd = float(payload.get("cluster_rmsd", 1.5))
         if representatives < 1 or cluster_rmsd <= 0:
@@ -1620,14 +1628,12 @@ class ProtocolWorkflowRunner:
             "--ligands", str(Path(str(payload["ligand_source"])).resolve()),
             "--out", str(output), "--name", f"{study_id}_screen",
             "--analysis", analysis, "--representatives", str(representatives),
-            "--cluster-rmsd", str(cluster_rmsd), "--non-interactive",
+            "--cluster-rmsd", str(cluster_rmsd), "--non-interactive", "--pose-ranking", pose_ranking,
         ]
         if plan["exploratory_authorization_required"]:
             command.append("--accept-exploratory-protocol")
         if payload.get("stop_on_error") is True:
             command.append("--stop-on-error")
-        if gnina_rescore:
-            command.append("--gnina-rescore")
         if payload.get("ligand_selection") is not None:
             selection_root = output.parent / f".{output.name}.docking-universal-application-logs"
             selection_root.mkdir(parents=True, exist_ok=True)
@@ -1646,8 +1652,10 @@ class ProtocolWorkflowRunner:
             log_directory=output.parent / f".{output.name}.docking-universal-application-logs",
             log_name="locked-protocol-screening", check=False,
         )
+        restart_payload = {key: value for key, value in payload.items() if key != "gnina_rescore"}
+        restart_payload["pose_ranking"] = pose_ranking
         expected_revision = self._retain_restart_request(
-            study_id, 'screening', payload, request_id, expected_revision)
+            study_id, 'screening', restart_payload, request_id, expected_revision)
         cancellation = threading.Event()
         persisted = threading.Event()
         start_result = {}
@@ -1930,6 +1938,7 @@ class ProtocolWorkflowRunner:
                         "analysis_root": str(plan.cache.parent.parent),
                         "pose_id": plan.record.pose_id, "cluster_id": plan.record.cluster_id,
                         "score": plan.record.energy_kcal_per_mol,
+                        "gnina_score": plan.record.gnina_score,
                         "renderer_policy": "approved-poseedit-local-v1",
                     },
                 ))
