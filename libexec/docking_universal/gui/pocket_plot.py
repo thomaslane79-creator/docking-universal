@@ -222,7 +222,8 @@ class PocketScorePlot(QtWidgets.QWidget):
                            or (self.include_selected and point[0] == self.selected)]
         # The compact view adapts its key to the available width. The full
         # graph retains horizontal scrolling for large numbers of sites.
-        self.setMinimumWidth(0 if self.top_count is not None else max(340, self._key_space() + len(self.points) * gap(65)))
+        self.setMinimumWidth(0 if self.top_count is not None else max(
+            340, self._key_space(Gui.legend) + len(self.points) * gap(65)))
         self._adjust_plot_height()
         self.setVisible(bool(self.points))
         self.update()
@@ -252,10 +253,23 @@ class PocketScorePlot(QtWidgets.QWidget):
     def _axis_bottom(self):
         return 150 if self._compact_height else 184
 
-    def _key_space(self):
-        metrics = QtGui.QFontMetricsF(self._plot_font(Gui.legend, legend=True))
+    def _key_space(self, size):
+        metrics = QtGui.QFontMetricsF(self._plot_font(size, legend=True), self)
         longest = max((metrics.horizontalAdvance(label) for _, label in self._legend_entries()), default=0)
         return max(230, math.ceil(longest) + gap(90))
+
+    def _legend_layout(self):
+        """Return placement, font size and space reserved outside the x axis."""
+        if not self._legend_entries():
+            return False, Gui.legend, 55
+        # Native font widths vary. Try the theme's compact type before taking
+        # vertical space from the evidence table. Keep the full plot scrollable.
+        available = self.width() - max(1, len(self.points)) * gap(65)
+        for size in (Gui.legend, Gui.compact_legend):
+            space = self._key_space(size)
+            if self.top_count is None or space <= available:
+                return False, size, space
+        return True, Gui.compact_legend, 55
 
     def positions(self):
         if not self.points:
@@ -273,11 +287,13 @@ class PocketScorePlot(QtWidgets.QWidget):
 
     def _plot_width(self):
         # Don't spread a small number of sites across a very wide window.
-        space = self.width() - (55 if not self._legend_entries() or self._legend_below() else self._key_space())
+        _, _, reserved = self._legend_layout()
+        space = self.width() - reserved
         return max(1, min(max(1, len(self.points)) * gap(82), space))
 
     def _legend_below(self):
-        return bool(self._legend_entries()) and self.top_count is not None and self.width() < self._key_space() + max(1, len(self.points)) * gap(65)
+        below, _, _ = self._legend_layout()
+        return below
 
     def _legend_entries(self):
         displayed = {identity for identity, _, _ in self.points}
@@ -395,10 +411,8 @@ class PocketScorePlot(QtWidgets.QWidget):
         entries = self._legend_entries()
         if not entries:
             return
-        legend_font = painter.font()
-        below = self._legend_below()
-        legend_font.setPointSizeF(text(Gui.compact_legend if below else Gui.legend, legend=True))
-        painter.setFont(legend_font)
+        below, size, _ = self._legend_layout()
+        painter.setFont(self._plot_font(size, legend=True))
         x = 12 if below else 40 + self._plot_width() + 20
         painter.setPen(QtGui.QColor(Common.axis))
         painter.drawText(QtCore.QPointF(x, self._axis_bottom + 56 if below else 55), 'Key')

@@ -96,6 +96,30 @@ class PocketPlotTests(unittest.TestCase):
         self.assertFalse(plot._legend_below())
         self.assertEqual(plot.height(), 235)
 
+    def test_side_key_uses_compact_type_when_only_that_size_fits(self):
+        from unittest.mock import patch
+        from docking_universal.figure_theme import Gui
+
+        plot = PocketScorePlot(top_count=5)
+        self.addCleanup(plot.close)
+        plot.set_study(SimpleNamespace(workflow_data={}),
+                       [{'id': f'P{i}', 'evidence': {'score': i}} for i in range(1, 6)])
+        plot.input_ligand_sites.add('P1')
+        # Simulate wide native font metrics on any platform. Check both sides
+        # of the measured breakpoint without assuming a specific system font.
+        with patch.object(Gui, 'legend', 28):
+            normal = plot._key_space(Gui.legend)
+            compact = plot._key_space(Gui.compact_legend)
+            self.assertGreater(normal, compact)
+            axes = 5 * 65
+            plot.resize(axes + normal, plot.height())
+            self.assertEqual(plot._legend_layout(), (False, Gui.legend, normal))
+            plot.resize(axes + compact, plot.height())
+            self.assertEqual(plot._legend_layout(), (False, Gui.compact_legend, compact))
+            self.assertEqual(plot._plot_width(), axes)
+            plot.resize(axes + compact - 1, plot.height())
+            self.assertTrue(plot._legend_below())
+
     def test_other_input_ligands_are_optional_in_panel_and_graph(self):
         candidate = {'id': 'P5', 'evidence': {'score': 2, 'input_ligand_evidence': {
             'status': 'verified', 'observation_count': 0, 'observations': [],
