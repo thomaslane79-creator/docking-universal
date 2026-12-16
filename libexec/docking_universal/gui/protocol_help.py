@@ -8,18 +8,43 @@ POSE_RANKING_HINTS = {
     'engine': 'Use for engine-only comparisons or when GNINA is unavailable.',
 }
 
+DOCKING_METHOD_HELP = {
+    "Vina docking limitations": (
+        "Vina uses a finite, stochastic search inside the chosen box and an approximate scoring function. "
+        "It can miss a plausible pose during sampling or find it and rank it poorly. Docking Universal’s "
+        "standard Vina workflow holds the prepared receptor fixed and omits explicit waters. A misplaced "
+        "box, a different receptor conformation, or an incorrect ligand protonation or tautomer can be "
+        "more consequential than extra search effort. The Vina score is a model-based estimate, "
+        "not a measured binding free energy or an experimental affinity."
+    ),
+    "GNINA rescoring": (
+        "Docking Universal gives GNINA the saved Vina poses and prepared receptor in score-only mode. "
+        "GNINA’s learned CNNscore judges pose plausibility and can change the cluster order and which "
+        "saved pose represents each cluster. This step keeps the pose coordinates and cluster membership. "
+        "It does not search for missing poses, refine coordinates, or use CNNaffinity to rank poses. "
+        "Performance depends on the receptor model and how well the learned score generalizes to the system."
+    ),
+    "Redocking and cross-docking": (
+        "Redocking tests pose recovery using the receptor structure that contained the experimental ligand. "
+        "Cross-docking places that ligand into a different structure of the receptor, often from a complex "
+        "with a different ligand. Differences in pocket geometry can make cross-docking harder. Redocking "
+        "checks pose recovery in the original structure, while cross-docking checks transfer to a different one."
+    ),
+    "Vina and Boltz-2 consensus": (
+        "The Vina + Boltz-2 + GNINA option adds a source of poses. Boltz-2 predicts the ligand and receptor "
+        "together for the leading Vina ligand state. GNINA scores each pose on its corresponding receptor "
+        "for the combined ranking. A different receptor conformation can yield a different plausible pose."
+    ),
+}
+
 POSE_RANKING_GUIDE = (
-    'Vina + GNINA is the starting option for most Vina screens. GNINA evaluates the saved '
-    'poses in the prepared receptor and can promote a different pose from the same search. '
-    'Choose docking engine scores to repeat an engine-only comparison or when GNINA is unavailable.\n\n'
-    'Vina + Boltz-2 + GNINA adds a source of poses when a different pocket conformation could '
-    'matter. Boltz-2 predicts the ligand and receptor together for the leading Vina ligand '
-    'state. GNINA scores each pose on its corresponding receptor. Try this on selected '
-    'ligands when the quick review leaves the binding mode uncertain.\n\n'
-    'When a deposited ligand is available, first check whether redocking recovers its pose. '
-    'Then inspect the first few distinct cluster representatives. Compare contacts, clashes '
-    'and receptor changes when rankings disagree. Experimental measurements establish '
-    'binding affinity.'
+    "Vina + GNINA is the starting option for most Vina screens. Choose docking engine scores to repeat "
+    "an engine-only comparison or when GNINA is unavailable.\n\n"
+    + DOCKING_METHOD_HELP["GNINA rescoring"] + "\n\n"
+    + DOCKING_METHOD_HELP["Vina and Boltz-2 consensus"] + "\n\n"
+    "When a deposited ligand is available, first check whether redocking recovers its pose. "
+    "Then inspect the first few distinct cluster representatives. Compare contacts, clashes and "
+    "receptor changes when rankings disagree. Experimental measurements establish binding affinity."
 )
 
 

@@ -38,6 +38,8 @@ class DesktopWorkspaceTests(unittest.TestCase):
         help_text = self.window._screen_help.content.toPlainText()
         self.assertIn("Maximum Cα backbone RMSD", help_text)
         self.assertIn("Water in the pocket", help_text)
+        self.assertIn("Vina docking limitations", help_text)
+        self.assertIn("GNINA rescoring", help_text)
         self.assertIn("original resolution", help_text)
         self.assertEqual(self.store.load("desktop").to_dict(), before)
 
@@ -54,11 +56,23 @@ class DesktopWorkspaceTests(unittest.TestCase):
             "else:\n"
             "    p = json.load(sys.stdin)\n"
             "    assert 'Water in the pocket' in p['reference']\n"
+            "    assert 'Vina docking limitations' in p['reference']\n"
+            "    assert 'CNNscore' in p['reference']['GNINA rescoring']\n"
+            "    if p['results']:\n"
+            "        assert 'lowest cluster energy (kcal/mol) -8.5' in p['results']\n"
+            "        assert 'GNINA rank 1' in p['results']\n"
+            "        assert '/private' not in p['results'] and 'private-compound' not in str(p)\n"
             "    answer = '<b>Example</b> ' + p['screen']['name'] + str(bool(p['previous']))\n"
+            "    if p['results']: answer += ' with numerical summary'\n"
             "    print(json.dumps({'status': 'answer', 'answer': answer}))\n"
         )
         helper.chmod(0o755)
-        dialog = MacAssistantDialog(helper, self.window._assistant_snapshot, self.window._open_screen_help, self.window)
+        dialog = MacAssistantDialog(
+            helper, self.window._assistant_snapshot, self.window._open_screen_help, self.window,
+            selected_results=self.window._assistant_result_selection,
+            results_summary=self.window._assistant_result_summary,
+        )
+        self.window._mac_assistant = dialog
         self.addCleanup(dialog.close)
         self.window._workflow_target = "study_setup_dock"
         dialog.open_assistant()
@@ -75,6 +89,36 @@ class DesktopWorkspaceTests(unittest.TestCase):
             dialog.ask()
             self._wait_for_assistant(dialog)
             self.assertIn(response, dialog.transcript.toPlainText())
+        from docking_universal.gui.qt import QtCore, QtWidgets
+
+        compound = self.root / "private-compound"
+        saved = compound / "site_1" / "pose_analysis"
+        saved.mkdir(parents=True)
+        (saved / "cluster_summary.csv").write_text(
+            "cluster_id,energy_rank,best_energy_kcal_per_mol,pose_count\n"
+            "1,1,-8.5,5\n2,2,-7.5,9\n"
+        )
+        self.window._workflow_target = "screening_results_dock"
+        table = self.window.screening_results
+        with QtCore.QSignalBlocker(table):
+            table.setRowCount(1)
+            item = QtWidgets.QTableWidgetItem("Private compound")
+            item.setData(QtCore.Qt.ItemDataRole.UserRole, str(compound))
+            table.setItem(0, 0, item)
+            table.selectRow(0)
+        with patch("docking_universal.services.gnina.read_ranking", return_value=(
+            {"2": {"rank": 1, "cnnscore": 0.82, "pose_id": 7}}, ""
+        )):
+            self.window._populate_cluster_comparison(compound)
+        self.assertFalse(dialog.results_button.isHidden())
+        dialog.question.setText("Which cluster ranks first?")
+        dialog.results_button.click()
+        self._wait_for_assistant(dialog)
+        self.assertIn("Results reviewFalse with numerical summary", dialog.transcript.toPlainText())
+        dialog.question.setText("What does absolute pose RMSD measure?")
+        dialog.ask_button.click()
+        self._wait_for_assistant(dialog)
+        self.assertEqual(dialog._previous["answer"], "<b>Example</b> Results reviewFalse")
         dialog.close()
         self.assertEqual(dialog.transcript.toPlainText(), "")
 

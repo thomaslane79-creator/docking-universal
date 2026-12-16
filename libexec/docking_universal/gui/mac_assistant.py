@@ -44,14 +44,16 @@ class MacAssistantDialog(QtWidgets.QDialog):
         "failed": "The model couldn’t answer. Try rephrasing or open the built-in help.",
     }
 
-    def __init__(self, helper, snapshot, open_help, parent):
+    def __init__(self, helper, snapshot, open_help, parent, *, selected_results=None, results_summary=None):
         super().__init__(parent, QtCore.Qt.WindowType.Window)
         self.setWindowTitle("Ask Docking Universal")
         self.setObjectName("local_docking_assistant")
         self.resize(600, 370)
         self._snapshot = snapshot
+        self._selected_results = selected_results
+        self._results_summary = results_summary
         self._previous = None
-        self._previous_screen = None
+        self._previous_context = None
         self._available = False
         self._pending = None
         self._timed_out = False
@@ -78,7 +80,7 @@ class MacAssistantDialog(QtWidgets.QDialog):
         self.transcript.setAccessibleName("Conversation")
         self.transcript.setReadOnly(True)
         self.transcript.setMaximumBlockCount(120)
-        self.transcript.setPlaceholderText("Try asking how pocket water affects docking or where to find pose files.")
+        self.transcript.setPlaceholderText("Try asking about Vina’s limitations or what GNINA rescoring means.")
         layout.addWidget(self.transcript, 1)
         row = QtWidgets.QHBoxLayout()
         self.question = QtWidgets.QLineEdit()
@@ -91,6 +93,11 @@ class MacAssistantDialog(QtWidgets.QDialog):
         self.ask_button = QtWidgets.QPushButton("Ask")
         self.ask_button.clicked.connect(self.ask)
         row.addWidget(self.ask_button)
+        self.results_button = QtWidgets.QPushButton("Ask with results")
+        self.results_button.setToolTip("Include saved cluster scores and ranks for the selected compound.")
+        self.results_button.clicked.connect(lambda: self.ask(include_results=True))
+        self.results_button.hide()
+        row.addWidget(self.results_button)
         layout.addLayout(row)
         buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self.close)
@@ -100,33 +107,45 @@ class MacAssistantDialog(QtWidgets.QDialog):
         for button in buttons.buttons():
             button.setAutoDefault(False)
         self.ask_button.setAutoDefault(False)
+        self.results_button.setAutoDefault(False)
         self._update_controls()
 
     def open_assistant(self):
         if not self.isVisible():
             self._available = False
-            self._previous = self._previous_screen = None
+            self._previous = self._previous_context = None
             self.question.clear()
             self.transcript.clear()
             self.status.setText("Checking Apple Intelligence…")
             self._start(["--check"], None, self.CHECK_TIMEOUT_MS)
+        self.update_results_available()
         self.show()
         self.raise_()
         self.activateWindow()
 
-    def ask(self):
+    def update_results_available(self, *_):
+        self.results_button.setVisible(bool(self._selected_results and self._selected_results()))
+
+    def ask(self, *, include_results=False):
         question = self.question.text().strip()
         if not (self._available and self._pending is None and question):
             return
         screen = self._snapshot()
-        previous = self._previous if screen == self._previous_screen else None
-        request = {"question": question, "screen": screen, "previous": previous, "reference": METHODS}
+        selection = self._selected_results() if include_results and self._selected_results else None
+        results = self._results_summary() if selection else None
+        if include_results and not results:
+            self.status.setText("Select a compound with saved clusters in Results review.")
+            return
+        context = (screen, selection, results)
+        previous = self._previous if context == self._previous_context else None
+        request = {"question": question, "screen": screen, "previous": previous, "reference": METHODS,
+                   "results": results}
         payload = json.dumps(request, ensure_ascii=False).encode("utf-8")
         if len(payload) > 16_384:
             self.status.setText("The question and screen context are too long. Try a shorter question.")
             return
         self.status.setText(f'Answering for {screen["name"]}…')
-        self._start([], (question, screen, payload), self.ANSWER_TIMEOUT_MS)
+        self._start([], (question, context, payload), self.ANSWER_TIMEOUT_MS)
 
     def _start(self, arguments, request, timeout):
         self._pending = request if request is not None else ()
@@ -143,7 +162,9 @@ class MacAssistantDialog(QtWidgets.QDialog):
     def _update_controls(self):
         enabled = self._available and self._pending is None
         self.question.setEnabled(enabled)
-        self.ask_button.setEnabled(enabled and bool(self.question.text().strip()))
+        has_question = enabled and bool(self.question.text().strip())
+        self.ask_button.setEnabled(has_question)
+        self.results_button.setEnabled(has_question)
 
     def _timeout(self):
         self._timed_out = True
@@ -174,10 +195,12 @@ class MacAssistantDialog(QtWidgets.QDialog):
             self.status.setText("Apple Intelligence is ready.")
             self.question.setFocus()
         elif request and status == "answer" and isinstance(reply.get("answer"), str) and reply["answer"].strip():
-            question, screen, _ = request
+            question, context, _ = request
+            screen, _, results = context
+            header = screen["name"] + (" · saved cluster summary" if results else "")
             answer = reply["answer"].strip()
-            self.transcript.appendPlainText(f'{screen["name"]}\nYou · {question}\n\n{answer}\n')
-            self._previous_screen = screen
+            self.transcript.appendPlainText(f'{header}\nYou · {question}\n\n{answer}\n')
+            self._previous_context = context
             self._previous = {"question": question, "answer": answer[:1800]}
             self.question.clear()
             self.status.setText("Apple Intelligence")
@@ -193,7 +216,7 @@ class MacAssistantDialog(QtWidgets.QDialog):
     def done(self, result):
         self._timer.stop()
         self._pending = None
-        self._previous = self._previous_screen = None
+        self._previous = self._previous_context = None
         self.question.clear()
         self.transcript.clear()
         if self._process.state() != QtCore.QProcess.ProcessState.NotRunning:

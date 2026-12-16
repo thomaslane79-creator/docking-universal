@@ -1200,8 +1200,25 @@ if QtWidgets is not None:
             if self._mac_assistant is None:
                 self._mac_assistant = MacAssistantDialog(
                     self._mac_assistant_helper, self._assistant_snapshot, self._open_screen_help, self,
+                    selected_results=self._assistant_result_selection,
+                    results_summary=self._assistant_result_summary,
                 )
             self._mac_assistant.open_assistant()
+
+        def _assistant_result_selection(self):
+            if (getattr(self, "_workflow_target", None) == "screening_results_dock"
+                    and self.cluster_comparison.rowCount()):
+                return self._selected_screening_compound()
+            return None
+
+        def _assistant_result_summary(self):
+            from .assistant_context import saved_cluster_summary
+
+            table = self.cluster_comparison
+            return saved_cluster_summary(
+                item.data(QtCore.Qt.ItemDataRole.UserRole) or {}
+                for row in range(table.rowCount()) if (item := table.item(row, 0)) is not None
+            )
 
         def _open_screen_help(self) -> None:
             from .explanations import ExplanationWindow
@@ -2624,6 +2641,8 @@ if QtWidgets is not None:
                     self.centralWidget().setFocus()
                 else:
                     self.right_review_stack.setCurrentWidget(self.right_review_blank)
+            if self._mac_assistant is not None and self._mac_assistant.isVisible():
+                self._mac_assistant.update_results_available()
 
         def _update_stage_review_visibility(self) -> None:
             self._refresh_input_preview_button()
@@ -6353,6 +6372,8 @@ if QtWidgets is not None:
                     if any((row.get('analysis'), row.get('cluster_id')) == (old.get('analysis'), old.get('cluster_id')) for old in previous):
                         table.selectionModel().select(table.model().index(index, 0), QtCore.QItemSelectionModel.SelectionFlag.Select | QtCore.QItemSelectionModel.SelectionFlag.Rows)
                 table.setSortingEnabled(sorting)
+            if self._mac_assistant is not None and self._mac_assistant.isVisible():
+                self._mac_assistant.update_results_available()
             return gnina_poses
 
         def _show_multiple_result_poses(self, selections) -> None:

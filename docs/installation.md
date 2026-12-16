@@ -20,10 +20,17 @@ Choose [Mac](#macos-apple-silicon), [Windows](#windows-64-bit-intel-or-amd), or 
 With a macOS 26 or newer SDK, setup builds the assistant on Apple Silicon.
 On macOS 26 or later, enable Apple Intelligence and let the system model finish
 downloading, then use **Help → Ask Docking Universal…** in a study. It can explain
-the current screen, docking methodology, scoring, and where to find study
-outputs. Answers use Apple’s model on this Mac, require no separate account,
+the current screen, general docking methodology, and where to find study
+outputs. For example, ask about Vina’s limitations or what GNINA rescoring
+means from any workflow screen. Answers use Apple’s model on this Mac, require no separate account,
 and are cleared when the window closes. The app shares selected setting values
 and built-in help with the model. It can only answer in text.
+
+In **Results review**, select a compound and use **Ask with results** to add
+its saved cluster summary to a question. Compare the leading clusters by
+energy, GNINA or consensus rank, and how often the cluster was sampled.
+The assistant receives summary values for up to three sites. Raw docking
+files and coordinates stay outside the assistant.
 
 **Help → Current screen help…** and the in-line **Explain…** links work on every
 platform, including when the optional helper or system model is unavailable.

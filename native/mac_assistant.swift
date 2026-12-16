@@ -6,6 +6,7 @@ private struct Request: Decodable {
     let screen: Screen
     let previous: Turn?
     let reference: [String: String]
+    let results: String?
 
     struct Screen: Codable {
         let name: String
@@ -76,11 +77,19 @@ let reference = String(decoding: try encoder.encode(request.reference), as: UTF8
 let prior = String(decoding: try encoder.encode(request.previous), as: UTF8.self)
 let session = LanguageModelSession(model: model, instructions: """
     Docking Universal is the name of this desktop application.
-    Answer the question about the app or general docking methodology in plain language.
-    Use the supplied screen and reference for app settings, features, and file locations.
-    If a study detail or app feature is unknown, say so.
-    You can describe general scientific principles separately from the app's capabilities.
-    Answer directly in two to four sentences. Omit unrelated settings and summaries.
+    Answer questions about the app or general docking methodology from any workflow screen.
+    If the question is about a method or a scientific concept, answer it directly from
+    the reference and general docking knowledge. Use the current screen only if the
+    user asks about their study, app settings, or how to do something in the app.
+    Discuss a method's availability in the app only when asked about app support.
+    If an app-specific fact is unknown, say so. Omit unrelated settings.
+    Give a direct, concise answer, with more detail when the question calls for it.
+    Use plain text, with simple bullets when useful.
+    When saved cluster results are provided, compare the reported values at the same site.
+    Distinguish model scores from measured affinity. Use only the reported numbers, and
+    acknowledge that the summary may omit sites or clusters. A cluster’s minimum energy
+    and highest CNNscore may be from different poses. Explain the reported evidence
+    without claiming to have inspected raw coordinates or experimental data.
     You are the read-only help assistant inside the app. Your limits are separate
     from the application's features and from the user's ability to operate it.
     If the user asks you to do something, answer the relevant question and say
@@ -96,12 +105,15 @@ do {
         Docking methods, outputs, and app capability reference:
         \(reference)
 
-        Previous exchange for this same screen:
+        Saved cluster summary for the selected compound:
+        \(request.results ?? "No saved results included in this question.")
+
+        Previous exchange for this same screen and results selection:
         \(prior)
 
         User question:
         \(request.question)
-        """, options: GenerationOptions(temperature: 0.1, maximumResponseTokens: 170))
+        """, options: GenerationOptions(temperature: 0.1, maximumResponseTokens: 235))
     try send("answer", answer: result.content)
 } catch {
     // Do not surface native error payloads, which may echo prompt data.

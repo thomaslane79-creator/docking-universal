@@ -1,6 +1,10 @@
 """Project the current workflow screen onto a small, read-only help snapshot."""
 
-from .protocol_help import SETTINGS_HELP
+from collections import defaultdict
+import math
+import re
+
+from .protocol_help import DOCKING_METHOD_HELP, SETTINGS_HELP
 
 
 SCREENS = {
@@ -40,8 +44,8 @@ SCREENS = {
 
 # Brief app-specific reference for questions outside the current screen.
 METHODS = {
+    **DOCKING_METHOD_HELP,
     "Scoring and pose recovery": (
-        "Vina estimates poses and a docking score. GNINA can rerank saved poses using a learned model. "
         "AD4 and Vina scores use different functions and should not be compared as the same energy scale. "
         "A good score is not experimental affinity, and a high-ranked pose can miss the deposited pose. "
         "Pose recovery, contact patterns, and ranking provide different checks."
@@ -162,3 +166,59 @@ def screen_snapshot(window):
             artifact.kind == "screening_report" for artifact in state.artifacts
         ) else "No")
     return snapshot
+
+
+def saved_cluster_summary(rows):
+    """Summarize app-parsed clusters using only bounded, validated fields."""
+    def integer(value):
+        return int(str(value)) if re.fullmatch(r"[0-9]{1,9}", str(value)) else None
+
+    def decimal(value):
+        try:
+            number = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return number if math.isfinite(number) else None
+
+    sites = defaultdict(list)
+    for row in rows:
+        cluster = integer(row.get("cluster_id"))
+        if cluster is None:
+            continue
+        fields = {
+            "cluster": cluster,
+            "energy rank": integer(row.get("energy_rank")),
+            "lowest cluster energy (kcal/mol)": decimal(row.get("best_energy_kcal_per_mol")),
+            "population": integer(row.get("pose_count")),
+            "seeds represented": integer(row.get("seed_support")),
+            "starting shapes represented": integer(row.get("conformer_support")),
+            "GNINA CNNscore": decimal(row.get("gnina_score")),
+        }
+        rank = "consensus rank" if row.get("combined_ranking") else "GNINA rank"
+        fields[rank] = integer(row.get("gnina_rank"))
+        sites[str(row.get("site", ""))].append((fields, rank))
+    if not sites:
+        return None
+    lines = [f"Selected compound: {sum(map(len, sites.values()))} listed clusters across {len(sites)} sites.",
+             "Leaders shown for up to three sites. A cluster minimum energy and its highest CNNscore "
+             "can come from different poses. Counts and scores are retained outputs."]
+    for index, (site, entries) in enumerate(sorted(sites.items())[:3], 1):
+        title = site if site == "primary site" or re.fullmatch(r"site_[0-9]{1,6}", site) else f"Site {index}"
+        lines.append(f"{title}: {len(entries)} clusters.")
+        energy = [item for item, _ in entries if item["energy rank"] is not None]
+        scored = [(item[rank], item) for item, rank in entries if item[rank] is not None]
+        leaders = sorted(energy, key=lambda item: item["energy rank"])[:3]
+        leaders += [item for _, item in sorted(scored, key=lambda pair: pair[0])[:3]]
+        if not leaders:
+            leaders = [item for item, _ in entries[:3]]
+        seen = set()
+        for item in leaders:
+            if item["cluster"] in seen:
+                continue
+            seen.add(item["cluster"])
+            labels = (
+                f"{key} {value}" if isinstance(value, int) else f"{key} {value:.6g}"
+                for key, value in item.items() if value is not None
+            )
+            lines.append(", ".join(labels))
+    return "\n".join(lines)
