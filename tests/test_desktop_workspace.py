@@ -59,8 +59,8 @@ class DesktopWorkspaceTests(unittest.TestCase):
             "    assert 'Vina docking limitations' in p['reference']\n"
             "    assert 'CNNscore' in p['reference']['GNINA rescoring']\n"
             "    if p['results']:\n"
-            "        assert 'lowest cluster energy (kcal/mol) -8.5' in p['results']\n"
-            "        assert 'GNINA rank 1' in p['results']\n"
+            "        assert 'docking energy and GNINA favor different clusters' in p['results']\n"
+            "        assert '-8.5' not in p['results'] and '0.82' not in p['results']\n"
             "        assert '/private' not in p['results'] and 'private-compound' not in str(p)\n"
             "    answer = '**<b>Example</b>** ' + p['screen']['name'] + str(bool(p['previous']))\n"
             "    if p['results']: answer += ' with numerical summary'\n"
@@ -114,7 +114,10 @@ class DesktopWorkspaceTests(unittest.TestCase):
         dialog.question.setText("Which cluster ranks first?")
         dialog.results_button.click()
         self._wait_for_assistant(dialog)
-        self.assertIn("Results reviewFalse with numerical summary", dialog.transcript.toPlainText())
+        transcript = dialog.transcript.toPlainText()
+        self.assertIn("Lowest docking energy · Cluster 1 (-8.5 kcal/mol)", transcript)
+        self.assertIn("GNINA leader · Cluster 2 (CNNscore 0.82)", transcript)
+        self.assertIn("Results reviewFalse with numerical summary", transcript)
         dialog.question.setText("What does absolute pose RMSD measure?")
         dialog.ask_button.click()
         self._wait_for_assistant(dialog)

@@ -27,10 +27,10 @@ and are cleared when the window closes. The app shares selected setting values
 and built-in help with the model. It can only answer in text.
 
 In **Results review**, select a compound and use **Ask with results** to add
-its saved cluster summary to a question. Compare the leading clusters by
-energy, GNINA or consensus rank, and how often the cluster was sampled.
-The assistant receives summary values for up to three sites. Raw docking
-files and coordinates stay outside the assistant.
+its saved cluster summary to a question. The app displays the energy and
+GNINA or consensus leaders and other leading clusters for up to three sites.
+The assistant explains the displayed comparison. Raw docking files and
+coordinates stay outside the assistant.
 
 **Help → Current screen help…** and the in-line **Explain…** links work on every
 platform, including when the optional helper or system model is unavailable.

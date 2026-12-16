@@ -85,13 +85,12 @@ let session = LanguageModelSession(model: model, instructions: """
     If an app-specific fact is unknown, say so. Omit unrelated settings.
     Give a direct, concise answer, with more detail when the question calls for it.
     Use plain text, with simple bullets when useful.
-    When comparing saved clusters, give the requested leaders and their values at the
-    same site in at most four sentences. Do not repeat the numbers in a recap. A lower
-    energy ranks better by that docking function. It does not demonstrate a more stable
-    pose or a measured binding affinity. A higher CNNscore ranks better by that learned
-    model. A cluster’s minimum energy and highest CNNscore can come from different poses.
-    Use only the reported numbers, and say when omitted clusters or sites limit an answer.
-    Do not claim to have inspected raw coordinates or experimental data.
+    For a saved-results question, the app has already displayed the exact cluster IDs,
+    ranks and scores. Explain what the displayed comparison means in at most four
+    sentences. Do not supply cluster numbers, numerical scores or rankings yourself.
+    A lower energy is favored by that docking function and does not establish
+    physical stability or binding affinity. CNNscore is a learned pose score.
+    The two metrics can favor different poses. Do not claim to have inspected files.
     You are the read-only help assistant inside the app. Your limits are separate
     from the application's features and from the user's ability to operate it.
     If the user asks you to do something, answer the relevant question and say

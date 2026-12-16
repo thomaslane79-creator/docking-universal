@@ -1,6 +1,7 @@
 """Project the current workflow screen onto a small, read-only help snapshot."""
 
 from collections import defaultdict
+from dataclasses import dataclass
 import math
 import re
 
@@ -168,6 +169,12 @@ def screen_snapshot(window):
     return snapshot
 
 
+@dataclass(frozen=True)
+class SavedClusterSummary:
+    display: str
+    interpretation: str
+
+
 def saved_cluster_summary(rows):
     """Summarize app-parsed clusters using only bounded, validated fields."""
     def integer(value):
@@ -199,16 +206,38 @@ def saved_cluster_summary(rows):
         sites[str(row.get("site", ""))].append((fields, rank))
     if not sites:
         return None
-    lines = [f"Selected compound: {sum(map(len, sites.values()))} listed clusters across {len(sites)} sites.",
-             "Leaders shown for up to three sites. A cluster minimum energy and its highest CNNscore "
-             "can come from different poses. Counts and scores are retained outputs."]
+    site_label = "site" if len(sites) == 1 else "sites"
+    lines = [f"Saved clusters · {sum(map(len, sites.values()))} across {len(sites)} {site_label}",
+             "Leading clusters from up to three sites."]
+    interpretation = [
+        "The app shows the selected compound’s saved cluster leaders and their numerical values separately.",
+        "Summaries cover leading clusters at up to three sites.",
+    ]
     for index, (site, entries) in enumerate(sorted(sites.items())[:3], 1):
         title = site if site == "primary site" or re.fullmatch(r"site_[0-9]{1,6}", site) else f"Site {index}"
         lines.append(f"{title}: {len(entries)} clusters.")
-        energy = [item for item, _ in entries if item["energy rank"] is not None]
-        scored = [(item[rank], item) for item, rank in entries if item[rank] is not None]
-        leaders = sorted(energy, key=lambda item: item["energy rank"])[:3]
-        leaders += [item for _, item in sorted(scored, key=lambda pair: pair[0])[:3]]
+        by_energy = sorted(
+            (item for item, _ in entries if item["lowest cluster energy (kcal/mol)"] is not None),
+            key=lambda item: item["lowest cluster energy (kcal/mol)"],
+        )
+        by_model = sorted(
+            ((item, rank) for item, rank in entries if item[rank] is not None),
+            key=lambda pair: pair[0][pair[1]],
+        )
+        if by_energy:
+            lowest = by_energy[0]
+            value = lowest["lowest cluster energy (kcal/mol)"]
+            lines.append(f'Lowest docking energy · Cluster {lowest["cluster"]} ({value:.6g} kcal/mol)')
+        if by_model:
+            best, rank = by_model[0]
+            value = best["GNINA CNNscore"]
+            score = f" (CNNscore {value:.6g})" if value is not None else ""
+            label = "Consensus" if rank == "consensus rank" else "GNINA"
+            lines.append(f'{label} leader · Cluster {best["cluster"]}{score}')
+        if by_energy and by_model:
+            observation = "the same cluster" if lowest["cluster"] == best["cluster"] else "different clusters"
+            interpretation.append(f"At {title}, docking energy and {label} favor {observation}.")
+        leaders = by_energy[:3] + [item for item, _ in by_model[:3]]
         if not leaders:
             leaders = [item for item, _ in entries[:3]]
         seen = set()
@@ -221,4 +250,4 @@ def saved_cluster_summary(rows):
                 for key, value in item.items() if value is not None
             )
             lines.append(", ".join(labels))
-    return "\n".join(lines)
+    return SavedClusterSummary("\n".join(lines), "\n".join(interpretation))

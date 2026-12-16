@@ -140,11 +140,13 @@ class MacAssistantDialog(QtWidgets.QDialog):
         context = (screen, selection, results)
         previous = self._previous if context == self._previous_context else None
         request = {"question": question, "screen": screen, "previous": previous, "reference": METHODS,
-                   "results": results}
+                   "results": results.interpretation if results else None}
         payload = json.dumps(request, ensure_ascii=False).encode("utf-8")
         if len(payload) > 16_384:
             self.status.setText("The question and screen context are too long. Try a shorter question.")
             return
+        if results:
+            self.transcript.appendPlainText(f'You · {question}\n\n{results.display}\n')
         self.status.setText(f'Answering for {screen["name"]}…')
         self._start([], (question, context, payload), self.ANSWER_TIMEOUT_MS)
 
@@ -198,9 +200,9 @@ class MacAssistantDialog(QtWidgets.QDialog):
         elif request and status == "answer" and isinstance(reply.get("answer"), str) and reply["answer"].strip():
             question, context, _ = request
             screen, _, results = context
-            header = screen["name"] + (" · saved cluster summary" if results else "")
             answer = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", reply["answer"]).strip()
-            self.transcript.appendPlainText(f'{header}\nYou · {question}\n\n{answer}\n')
+            header = "Interpretation" if results else f'{screen["name"]}\nYou · {question}'
+            self.transcript.appendPlainText(f'{header}\n\n{answer}\n')
             self._previous_context = context
             self._previous = {"question": question, "answer": answer[:1800]}
             self.question.clear()
