@@ -1,6 +1,6 @@
 # Complete interactive GUI workflow plan
 
-2026-12-16 user-requested prototype adds [optional on-device study help](installation.md#optional-on-device-assistant)
+2026-12-16 user-requested prototype adds [optional on-device study help](guided-workflow.md#optional-on-device-assistant)
 for Apple Silicon, with built-in screen and methodology help available on every platform.
 
 2026-11-08 viewer/site continuation: labeled PLIP switches and native Retina

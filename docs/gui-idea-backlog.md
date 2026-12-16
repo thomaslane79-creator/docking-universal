@@ -2129,7 +2129,7 @@ The user requested a read-only assistant for Docking Universal settings,
 methodology, scoring, limitations, and output navigation. The optional Apple
 Foundation Models helper uses an explicit question and a bounded screen
 snapshot. Its answers appear as text. The built-in help remains available
-without Apple Intelligence. See [installation and use](installation.md#optional-on-device-assistant).
+without Apple Intelligence. See [installation and use](guided-workflow.md#optional-on-device-assistant).
 
 For an ad hoc question about a selected result, the experimental assistant can
 discuss follow-up analyses and offer an explicit review for a supported local

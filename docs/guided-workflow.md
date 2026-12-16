@@ -460,6 +460,40 @@ unambiguous.
 
 Docking energy is a model score used for ranking under one protocol; it is not a measured binding free energy. A cluster supported by several seeds indicates repeatability of the search, not necessarily pose correctness. Review steric fit, chemical plausibility, protonation, interactions, alternative clusters, and relevant experimental evidence before drawing conclusions.
 
+## Optional on-device assistant
+
+With a macOS 26 or newer SDK, setup builds the assistant on Apple Silicon.
+On macOS 26 or later, enable Apple Intelligence and let the system model finish
+downloading, then use **Help → Ask Docking Universal…** in a study to try the
+experimental assistant. It can explain
+the current screen, general docking methodology, and where to find study
+outputs. For example, ask about Vina’s limitations or what GNINA rescoring
+means from any workflow screen. The assistant uses Apple’s on-device model
+and requires no separate account. General help conversations are cleared when
+the assistant window closes.
+
+In **Results review**, select a compound and use **Ask with results** to add
+its saved cluster summary to a question. The app displays the energy and
+GNINA or consensus leaders and other leading clusters for up to three sites.
+The assistant explains the displayed comparison. Each completed results-based
+answer is saved as a separate text file under `assistant-analyses` in the
+study’s app data directory. Use **Help → Saved assistant analyses…** to open
+that folder. Each file records the selected results folder, question, saved
+cluster summary, and interpretation. Raw docking files and coordinates stay
+outside the assistant.
+
+You can ask open-ended follow-up questions about a selected result. For example,
+ask whether a known ligand from the same pocket would help interpret its score.
+If the assistant proposes the experimental reference comparison, select
+**Review proposed analysis…** and choose a retained ligand to start the run.
+The app repeats the original settings for that pocket and saves both scores,
+reference pose RMSD, and PLIP contact agreement in **Saved assistant analyses…**.
+You can discuss the comparison in the same conversation. Other follow-up
+questions can be discussed in the assistant with the information available.
+
+**Help → Current screen help…** and the in-line **Explain…** links work on every
+platform, including when the optional helper or system model is unavailable.
+
 ## Understanding Finalize protocol
 
 Across the GUI, short summaries keep the controls readable. **Explain…** opens
