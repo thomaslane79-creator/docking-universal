@@ -51,6 +51,13 @@ METHODS = {
         "A good score is not experimental affinity, and a high-ranked pose can miss the deposited pose. "
         "Pose recovery, contact patterns, and ranking provide different checks."
     ),
+    "Follow-up analyses": (
+        "Discuss how to investigate a docking result, for example why energy and GNINA favor different poses, "
+        "what to check in PLIP contacts, or whether a retained experimental ligand gives a useful comparison. "
+        "The experimental reference comparison uses an already observed ligand in the selected pocket and "
+        "repeats the saved docking protocol. It compares the two docking scores and checks recovery of the "
+        "experimental reference pose and contacts. A proposed calculation always needs user review."
+    ),
     "Water in the pocket": (
         "A resolved water can bridge a ligand and receptor or be displaced by a ligand. "
         "Standard Docking Universal receptor preparation removes waters from the scored model. "

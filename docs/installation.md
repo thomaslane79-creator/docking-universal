@@ -19,7 +19,8 @@ Choose [Mac](#macos-apple-silicon), [Windows](#windows-64-bit-intel-or-amd), or 
 
 With a macOS 26 or newer SDK, setup builds the assistant on Apple Silicon.
 On macOS 26 or later, enable Apple Intelligence and let the system model finish
-downloading, then use **Help → Ask Docking Universal…** in a study. It can explain
+downloading, then use **Help → Ask Docking Universal…** in a study to try the
+experimental assistant. It can explain
 the current screen, general docking methodology, and where to find study
 outputs. For example, ask about Vina’s limitations or what GNINA rescoring
 means from any workflow screen. The assistant uses Apple’s on-device model
@@ -36,13 +37,14 @@ that folder. Each file records the selected results folder, question, saved
 cluster summary, and interpretation. Raw docking files and coordinates stay
 outside the assistant.
 
-**Dock reference ligand…** in Results review starts a separate local docking run.
-Select a scored result and choose a retained experimental ligand from the same
-docking region. The run uses the original receptor, search box, and protocol
-settings. The saved comparison includes both docking scores and checks whether
-the lowest-energy reference pose recovers the experimental position and PLIP
-contacts. Output goes into its own folder under **Saved assistant analyses…**.
-This action is available without the optional assistant.
+You can ask open-ended follow-up questions about a selected result. For example,
+ask whether a known ligand from the same pocket would help interpret its score.
+If the assistant proposes the experimental reference comparison, select
+**Review proposed analysis…** and choose a retained ligand to start the run.
+The app repeats the original settings for that pocket and saves both scores,
+reference pose RMSD, and PLIP contact agreement in **Saved assistant analyses…**.
+You can discuss the comparison in the same conversation. Other follow-up
+questions can be discussed in the assistant with the information available.
 
 **Help → Current screen help…** and the in-line **Explain…** links work on every
 platform, including when the optional helper or system model is unavailable.

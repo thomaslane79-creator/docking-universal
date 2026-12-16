@@ -356,7 +356,7 @@ def run_comparison(request, output, scripts):
         contact_error = str(exc)
 
     result = {
-        **request, "schema_version": 1, "reference_score": reference_pose.to_dict(),
+        **request, "schema_version": 1, "experimental": True, "reference_score": reference_pose.to_dict(),
         "reference_rmsd_angstrom": rmsd, "reference_rmsd_method": rmsd_method,
         "reference_rmsd_error": rmsd_error,
         "contact_agreement": contacts, "contact_error": contact_error,
@@ -377,7 +377,7 @@ def run_comparison(request, output, scripts):
             contact_text += f" ({contacts['reference_fraction']:.0%} reference contact recall)"
     rmsd_text = f"{rmsd:.2f} Å" if rmsd is not None else "Unavailable"
     (output / "comparison.md").write_text("\n".join([
-        "# Reference ligand docking", "",
+        "# Reference ligand docking (experimental)", "",
         f"Pocket **{request['site_label']}**, using the retained receptor and settings from the screening run.",
         "", *score_lines, "",
         f"- Experimental reference heavy-atom RMSD in the receptor frame — **{rmsd_text}**",

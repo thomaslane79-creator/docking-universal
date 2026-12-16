@@ -7,6 +7,8 @@ private struct Request: Decodable {
     let previous: Turn?
     let reference: [String: String]
     let results: String?
+    let availableActions: [String]?
+    let analysisSummary: String?
 
     struct Screen: Codable {
         let name: String
@@ -30,10 +32,11 @@ private struct Request: Decodable {
 private struct Reply: Encodable {
     let status: String
     var answer: String?
+    var action: String?
 }
 
-private func send(_ status: String, answer: String? = nil) throws {
-    let data = try JSONEncoder().encode(Reply(status: status, answer: answer))
+private func send(_ status: String, answer: String? = nil, action: String? = nil) throws {
+    let data = try JSONEncoder().encode(Reply(status: status, answer: answer, action: action))
     print(String(decoding: data, as: UTF8.self))
 }
 
@@ -85,6 +88,9 @@ let session = LanguageModelSession(model: model, instructions: """
     If an app-specific fact is unknown, say so. Omit unrelated settings.
     Give a direct, concise answer, with more detail when the question calls for it.
     Use plain text, with simple bullets when useful.
+    For a follow-up analysis question, explain what the comparison would test and
+    which existing data it could use. Distinguish completed observations from
+    possible explanations and calculations that have yet to run.
     For a saved-results question, the app has already displayed the exact cluster IDs,
     ranks and scores. Explain what the displayed comparison means in at most four
     sentences. Do not supply cluster numbers, numerical scores or rankings yourself.
@@ -93,13 +99,21 @@ let session = LanguageModelSession(model: model, instructions: """
     The two metrics can favor different poses. Do not claim to have inspected files.
     You are the read-only help assistant inside the app. Your limits are separate
     from the application's features and from the user's ability to operate it.
-    If the user asks you to do something, answer the relevant question and say
-    "I can explain the steps, but I can't change settings or start a job for you."
+    If the question asks to compare the selected result with a retained
+    experimental ligand redocked under the same settings, propose reference_dock
+    only if reference_dock is listed as available. Say the app can open a review
+    where the user chooses a ligand before the calculation begins. Use no
+    proposal for general discussions or questions about a completed comparison.
+    Call it a reference-ligand comparison in user-facing text. The two docking
+    scores are a comparison on the same scoring scale. Pose RMSD and PLIP contact
+    agreement separately check recovery of the experimental reference.
+    For other analyses, explain what could be done and which data would be needed.
+    Never claim that a proposed action is running or has produced results.
     A disabled control in this snapshot can be enabled by the app in another context.
     Mention only limitations relevant to the question. Do not invent study results.
     """)
 do {
-    let result = try await session.respond(to: """
+    let prompt = """
         Current screen snapshot:
         \(screen)
 
@@ -109,13 +123,36 @@ do {
         Saved cluster summary for the selected compound:
         \(request.results ?? "No saved results included in this question.")
 
+        Completed follow-up analysis:
+        \(request.analysisSummary ?? "No completed follow-up included.")
+
+        Available actions for this selection:
+        \((request.availableActions ?? []).joined(separator: ", "))
+
         Previous exchange for this same screen and results selection:
         \(prior)
 
         User question:
         \(request.question)
-        """, options: GenerationOptions(temperature: 0.1, maximumResponseTokens: 235))
-    try send("answer", answer: result.content)
+        """
+    let options = GenerationOptions(temperature: 0.1, maximumResponseTokens: 300)
+    if (request.availableActions ?? []).contains("reference_dock") {
+        let schema = try GenerationSchema(root: DynamicGenerationSchema(
+            name: "AnalysisAnswer", properties: [
+                .init(name: "answer", description: "The plain-text answer for the user.",
+                      schema: DynamicGenerationSchema(type: String.self)),
+                .init(name: "proposal", description: "An action to offer for user review, or none.",
+                      schema: DynamicGenerationSchema(name: "Proposal", anyOf: ["none", "reference_dock"])),
+            ]), dependencies: [])
+        let response = try await session.respond(to: prompt, schema: schema, options: options)
+        let answer = try response.content.value(String.self, forProperty: "answer")
+            .replacingOccurrences(of: "reference_dock", with: "reference-ligand comparison")
+        let proposal = try response.content.value(String.self, forProperty: "proposal")
+        try send("answer", answer: answer, action: proposal == "reference_dock" ? proposal : nil)
+    } else {
+        let response = try await session.respond(to: prompt, options: options)
+        try send("answer", answer: response.content)
+    }
 } catch {
     // Do not surface native error payloads, which may echo prompt data.
     try send("failed")

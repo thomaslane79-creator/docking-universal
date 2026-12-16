@@ -26,9 +26,61 @@ class DesktopWorkspaceTests(unittest.TestCase):
         with patch.object(self.window, "_selected_screening_compound", return_value=compound), \
                 patch("docking_universal.services.reference_dock.make_plan", return_value=({}, [])), \
                 patch.object(QtWidgets.QMessageBox, "information") as notice:
-            self.window.results_review_panel.dock_reference_button.click()
+            self.window._dock_reference_ligand()
         self.assertIn("scientific Python host is unavailable", notice.call_args.args[2])
         self.assertFalse(self.window._assistant_analysis_directory.exists())
+
+    @unittest.skipIf(sys.platform == "win32", "uses an executable test script")
+    def test_assistant_proposes_analysis_without_running_and_discusses_completed_summary(self):
+        from unittest.mock import Mock
+        from docking_universal.gui.mac_assistant import MacAssistantDialog
+
+        helper = self.root / "proposing-helper"
+        helper.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "if '--check' in sys.argv:\n"
+            "    print(json.dumps({'status': 'available'}))\n"
+            "else:\n"
+            "    request = json.load(sys.stdin)\n"
+            "    action = request['availableActions'][0] if request['availableActions'] else None\n"
+            "    print(json.dumps({'status': 'answer', 'action': action, "
+            "'answer': request['analysisSummary'] or 'A comparison could help.'}))\n"
+        )
+        helper.chmod(0o755)
+        selection = ["pose 1"]
+        review = Mock(side_effect=[False, True])
+        dialog = MacAssistantDialog(
+            helper, self.window._assistant_snapshot, self.window._open_screen_help, self.window,
+            analysis_selection=lambda: selection[0],
+            analysis_actions={"reference_dock": ("Dock a retained reference ligand", review)},
+        )
+        self.addCleanup(dialog.close)
+        dialog.open_assistant()
+        self._wait_for_assistant(dialog)
+        dialog.question.setText("Can I compare to an experimental ligand?")
+        dialog.ask()
+        self._wait_for_assistant(dialog)
+        self.assertTrue(dialog.review_analysis_button.isVisible())
+        review.assert_not_called()
+        selection[0] = "pose 2"
+        dialog.review_analysis_button.click()
+        review.assert_not_called()
+        dialog.question.setText("Can I do that with this pose?")
+        dialog.ask()
+        self._wait_for_assistant(dialog)
+        dialog.review_analysis_button.click()
+        review.assert_called_once_with(dialog)
+        self.assertTrue(dialog.review_analysis_button.isVisible())
+        dialog.review_analysis_button.click()
+        self.assertEqual(review.call_count, 2)
+        self.assertFalse(dialog.review_analysis_button.isVisible())
+        self.assertTrue(dialog.show_analysis_result("pose 2", "reference_dock", "Recovered 4 of 6 contacts."))
+        dialog.question.setText("How do I interpret this?")
+        dialog.ask()
+        self._wait_for_assistant(dialog)
+        self.assertEqual(dialog._previous["answer"], "Recovered 4 of 6 contacts.")
+        self.assertFalse(dialog.review_analysis_button.isVisible())
 
     def test_current_screen_help_excludes_private_study_fields(self):
         from docking_universal.gui.qt import QtGui

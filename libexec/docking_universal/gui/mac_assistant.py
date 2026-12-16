@@ -1,4 +1,4 @@
-"""Optional, on-device text help. The model process has no workflow interface."""
+"""On-device discussion and user-reviewed proposals for local analyses."""
 
 import json
 import os
@@ -48,7 +48,7 @@ class MacAssistantDialog(QtWidgets.QDialog):
     }
 
     def __init__(self, helper, snapshot, open_help, parent, *, selected_results=None,
-                 results_summary=None, analysis_directory=None):
+                 results_summary=None, analysis_directory=None, analysis_selection=None, analysis_actions=None):
         super().__init__(parent, QtCore.Qt.WindowType.Window)
         self.setWindowTitle("Ask Docking Universal")
         self.setObjectName("local_docking_assistant")
@@ -57,6 +57,10 @@ class MacAssistantDialog(QtWidgets.QDialog):
         self._selected_results = selected_results
         self._results_summary = results_summary
         self._analysis_directory = analysis_directory
+        self._analysis_selection = analysis_selection or (lambda: None)
+        self._analysis_actions = analysis_actions or {}
+        self._proposal = None
+        self._completed_analysis = None
         self._previous = None
         self._previous_context = None
         self._available = False
@@ -74,7 +78,8 @@ class MacAssistantDialog(QtWidgets.QDialog):
 
         layout = QtWidgets.QVBoxLayout(self)
         privacy = QtWidgets.QLabel(
-            "On-device help for docking methods, this screen, and your settings. Answers can’t change your study."
+            "Experimental on-device assistant for docking questions and follow-up analyses. "
+            "You review any proposed calculation before it starts."
         )
         privacy.setWordWrap(True)
         layout.addWidget(privacy)
@@ -85,7 +90,9 @@ class MacAssistantDialog(QtWidgets.QDialog):
         self.transcript.setAccessibleName("Conversation")
         self.transcript.setReadOnly(True)
         self.transcript.setMaximumBlockCount(120)
-        self.transcript.setPlaceholderText("Try asking about Vina’s limitations or what GNINA rescoring means.")
+        self.transcript.setPlaceholderText(
+            "Try asking why two scores disagree or what follow-up could help interpret a pose."
+        )
         layout.addWidget(self.transcript, 1)
         row = QtWidgets.QHBoxLayout()
         self.question = QtWidgets.QLineEdit()
@@ -106,6 +113,11 @@ class MacAssistantDialog(QtWidgets.QDialog):
         layout.addLayout(row)
         buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self.close)
+        self.review_analysis_button = buttons.addButton(
+            "Review proposed analysis…", QtWidgets.QDialogButtonBox.ButtonRole.ActionRole
+        )
+        self.review_analysis_button.clicked.connect(self._review_analysis)
+        self.review_analysis_button.hide()
         help_button = buttons.addButton("Built-in help", QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
         help_button.clicked.connect(open_help)
         layout.addWidget(buttons)
@@ -130,6 +142,29 @@ class MacAssistantDialog(QtWidgets.QDialog):
 
     def update_results_available(self, *_):
         self.results_button.setVisible(bool(self._selected_results and self._selected_results()))
+        if self._proposal and self._proposal[1] != self._analysis_selection():
+            self._clear_proposal()
+
+    def _clear_proposal(self):
+        self._proposal = None
+        self.review_analysis_button.hide()
+
+    def _review_analysis(self):
+        proposal = self._proposal
+        if not proposal or proposal[1] != self._analysis_selection():
+            self._clear_proposal()
+            return
+        _, review = self._analysis_actions[proposal[0]]
+        if review(self):
+            self._clear_proposal()
+
+    def show_analysis_result(self, selection, action, summary):
+        if self.isVisible() and self._analysis_selection() == selection:
+            self._completed_analysis = (selection, action, summary)
+            self.transcript.appendPlainText(f"Completed follow-up analysis\n\n{summary}\n")
+            self.status.setText("Analysis saved. You can ask about the comparison here.")
+            return True
+        return False
 
     def ask(self, *, include_results=False):
         question = self.question.text().strip()
@@ -141,16 +176,25 @@ class MacAssistantDialog(QtWidgets.QDialog):
         if include_results and not results:
             self.status.setText("Select a compound with saved clusters in Results review.")
             return
-        context = (screen, selection, results)
+        analysis_selection = self._analysis_selection()
+        completed = self._completed_analysis
+        completed_action, analysis_summary = (
+            completed[1:] if completed and completed[0] == analysis_selection else (None, None)
+        )
+        context = (screen, selection, results, analysis_selection, completed_action, analysis_summary)
         previous = self._previous if context == self._previous_context else None
         request = {"question": question, "screen": screen, "previous": previous, "reference": METHODS,
-                   "results": results.interpretation if results else None}
+                   "results": results.interpretation if results else None,
+                   "availableActions": [action for action in self._analysis_actions
+                                        if analysis_selection and action != completed_action],
+                   "analysisSummary": analysis_summary}
         payload = json.dumps(request, ensure_ascii=False).encode("utf-8")
         if len(payload) > 16_384:
             self.status.setText("The question and screen context are too long. Try a shorter question.")
             return
         if results:
             self.transcript.appendPlainText(f'You · {question}\n\n{results.display}\n')
+        self._clear_proposal()
         self.status.setText(f'Answering for {screen["name"]}…')
         self._start([], (question, context, payload), self.ANSWER_TIMEOUT_MS)
 
@@ -228,7 +272,7 @@ class MacAssistantDialog(QtWidgets.QDialog):
             self.question.setFocus()
         elif request and status == "answer" and isinstance(reply.get("answer"), str) and reply["answer"].strip():
             question, context, _ = request
-            screen, selection, results = context
+            screen, selection, results, analysis_selection, completed_action, _ = context
             answer = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", reply["answer"]).strip()
             header = "Interpretation" if results else f'{screen["name"]}\nYou · {question}'
             self.transcript.appendPlainText(f'{header}\n\n{answer}\n')
@@ -236,6 +280,14 @@ class MacAssistantDialog(QtWidgets.QDialog):
             self._previous = {"question": question, "answer": answer[:1800]}
             self.question.clear()
             self.status.setText("Apple Intelligence")
+            action = reply.get("action")
+            if (isinstance(action, str) and action in self._analysis_actions and action != completed_action
+                    and analysis_selection
+                    and self._analysis_selection() == analysis_selection):
+                self._proposal = (action, analysis_selection)
+                label, _ = self._analysis_actions[action]
+                self.transcript.appendPlainText(f"Proposed analysis · {label}\n")
+                self.review_analysis_button.show()
             if results and self._analysis_directory is not None:
                 try:
                     self._save_analysis(question, selection, results, answer)
@@ -256,6 +308,8 @@ class MacAssistantDialog(QtWidgets.QDialog):
         self._timer.stop()
         self._pending = None
         self._previous = self._previous_context = None
+        self._completed_analysis = None
+        self._clear_proposal()
         self.question.clear()
         self.transcript.clear()
         if self._process.state() != QtCore.QProcess.ProcessState.NotRunning:

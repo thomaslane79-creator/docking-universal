@@ -1090,7 +1090,6 @@ if QtWidgets is not None:
             self._add_study_report_choices(self.open_screen_report_button.menu())
             self.dock_more_button.clicked.connect(self._dock_more_compounds)
             self.choose_run_reports_button.clicked.connect(self.choose_run_reports)
-            panel.dock_reference_button.clicked.connect(self._dock_reference_ligand)
             self.open_pose_session_button.clicked.connect(self.open_selected_pose_session)
             self.sync_pose_button.clicked.connect(self.sync_selected_pose_to_pymol)
             self.open_interaction_diagram_button.clicked.connect(
@@ -1215,13 +1214,26 @@ if QtWidgets is not None:
                     selected_results=self._assistant_result_selection,
                     results_summary=self._assistant_result_summary,
                     analysis_directory=self._assistant_analysis_directory,
+                    analysis_selection=self._assistant_analysis_selection,
+                    analysis_actions={
+                        "reference_dock": ("Dock a retained reference ligand", self._dock_reference_ligand),
+                    },
                 )
+                self.session.selectionChanged.connect(self._mac_assistant.update_results_available)
             self._mac_assistant.open_assistant()
 
         def _assistant_result_selection(self):
             if (getattr(self, "_workflow_target", None) == "screening_results_dock"
                     and self.cluster_comparison.rowCount()):
                 return self._selected_screening_compound()
+            return None
+
+        def _assistant_analysis_selection(self):
+            compound = self._assistant_result_selection()
+            selection = self.session.selection
+            if (compound and selection.compound == str(compound.resolve()) and selection.analysis_root
+                    and getattr(self.host_client, "python_executable", None)):
+                return selection
             return None
 
         def _assistant_result_summary(self):
@@ -1233,10 +1245,11 @@ if QtWidgets is not None:
                 for row in range(table.rowCount()) if (item := table.item(row, 0)) is not None
             )
 
-        def _dock_reference_ligand(self) -> None:
+        def _dock_reference_ligand(self, parent=None) -> bool:
             from ..services.reference_dock import make_plan
 
-            title = "Dock reference ligand"
+            parent = self if parent is None else parent
+            title = "Dock reference ligand (experimental)"
             try:
                 if getattr(self.session, "reference_dock_process", None) is not None:
                     raise ValueError("A reference-ligand comparison is already running for this study.")
@@ -1266,18 +1279,18 @@ if QtWidgets is not None:
                 if not python:
                     raise ValueError("The scientific Python host is unavailable.")
             except (OSError, ValueError, KeyError, TypeError) as exc:
-                QtWidgets.QMessageBox.information(self, title, str(exc))
-                return
+                QtWidgets.QMessageBox.information(parent, title, str(exc))
+                return False
 
             label, accepted = QtWidgets.QInputDialog.getItem(
-                self, title,
-                f"Choose an experimental ligand in {plan['site_label']}. "
+                parent, title,
+                f"Choose an experimental ligand in {plan['site_label']} to start docking. "
                 f"The comparison uses screened pose {plan['pose_id']} "
                 f"({plan['score']['energy_kcal_per_mol']:.2f} kcal/mol) and the same docking settings.",
                 [option["label"] for option in options], editable=False,
             )
             if not accepted:
-                return
+                return False
             try:
                 self._assistant_analysis_directory.mkdir(parents=True, exist_ok=True)
                 directory = Path(tempfile.mkdtemp(prefix="reference-dock-", dir=self._assistant_analysis_directory))
@@ -1285,8 +1298,8 @@ if QtWidgets is not None:
                 plan["reference"] = next(option for option in options if option["label"] == label)
                 request.write_text(json.dumps(plan, indent=2) + "\n")
             except OSError as exc:
-                QtWidgets.QMessageBox.warning(self, title, str(exc))
-                return
+                QtWidgets.QMessageBox.warning(parent, title, str(exc))
+                return False
             process = QtCore.QProcess(self)
             environment = QtCore.QProcessEnvironment()
             for name, value in self.host_client._environment().items():
@@ -1295,19 +1308,34 @@ if QtWidgets is not None:
             process.setProcessChannelMode(QtCore.QProcess.ProcessChannelMode.MergedChannels)
             process.setStandardOutputFile(str(directory / "worker.log"))
             self.session.reference_dock_process = process
-            button = self.results_review_panel.dock_reference_button
-            button.setEnabled(False)
             self.statusBar().showMessage(f"Docking reference ligand {label}…")
+            if parent is self._mac_assistant:
+                parent.status.setText(f"Docking reference ligand {label}…")
 
             def finished(code):
                 if self.session.reference_dock_process is not process:
                     return
                 self.session.reference_dock_process = None
-                button.setEnabled(True)
                 process.deleteLater()
                 report = directory / "comparison.md"
                 if code == 0 and report.is_file():
                     self.statusBar().showMessage("Reference ligand comparison saved", 15000)
+                    if parent is self._mac_assistant:
+                        result = json.loads((directory / "comparison.json").read_text(encoding="utf-8"))
+                        selected_energy = result["score"]["energy_kcal_per_mol"]
+                        reference_energy = result["reference_score"]["energy_kcal_per_mol"]
+                        rmsd, contacts = result["reference_rmsd_angstrom"], result["contact_agreement"]
+                        rmsd_text = f"{rmsd:.2f} Å" if rmsd is not None else "Unavailable"
+                        contact_text = (f"{contacts['matched_count']} of {contacts['reference_count']} experimental contacts"
+                                        if contacts is not None else "Unavailable")
+                        summary_text = (
+                            f"Selected pose score · {selected_energy:.2f} kcal/mol\n"
+                            f"Docked reference score · {reference_energy:.2f} kcal/mol\n"
+                            f"Experimental reference RMSD · {rmsd_text}\n"
+                            f"PLIP contact recovery · {contact_text}"
+                        )
+                        if parent.show_analysis_result(selection, "reference_dock", summary_text):
+                            return
                     dialog = QtWidgets.QDialog(self)
                     dialog.setWindowTitle(title)
                     dialog.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
@@ -1324,7 +1352,8 @@ if QtWidgets is not None:
                     self.statusBar().showMessage("Reference ligand comparison could not complete", 15000)
                     error = directory / "error.txt"
                     detail = error.read_text(encoding="utf-8").strip() if error.is_file() else "The reference calculation did not finish."
-                    QtWidgets.QMessageBox.warning(self, title, f"{detail}\n\nDetails in {directory / 'worker.log'}")
+                    QtWidgets.QMessageBox.warning(parent if parent.isVisible() else self, title,
+                                                  f"{detail}\n\nDetails in {directory / 'worker.log'}")
 
             process.finished.connect(lambda code, _status: finished(code))
             process.errorOccurred.connect(
@@ -1332,6 +1361,7 @@ if QtWidgets is not None:
             )
             worker = Path(__file__).resolve().parents[2] / "docking-universal-reference-dock.py"
             process.start(str(python), [str(worker), "--request", str(request)])
+            return True
 
         def _open_screen_help(self) -> None:
             from .explanations import ExplanationWindow

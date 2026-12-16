@@ -2131,10 +2131,11 @@ Foundation Models helper uses an explicit question and a bounded screen
 snapshot. Its answers appear as text. The built-in help remains available
 without Apple Intelligence. See [installation and use](installation.md#optional-on-device-assistant).
 
-Results review also offers **Dock reference ligand…**. The user chooses a
-retained experimental ligand for the selected result's locked site. The local
-worker repeats the locked docking settings and saves the scores, experimental
-pose RMSD, and PLIP contact agreement under the study's assistant analyses.
+For an ad hoc question about a selected result, the experimental assistant can
+discuss follow-up analyses and offer an explicit review for a supported local
+calculation. The first supported proposal redocks a retained experimental ligand
+under the selected result's locked protocol. The user chooses the ligand before
+the run, and the resulting comparison is saved under the study's assistant analyses.
 
 ### Stable pocket-navigation camera and compact full-PyMOL console
 
