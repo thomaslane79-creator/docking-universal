@@ -927,6 +927,7 @@ def main():
                 # survives the same-protein check; prepared coordinate files
                 # intentionally contain atoms only.
                 local_structure, boxes, prep_root / "cavity" / "pdb_site_evidence",
+                contact_receptor_pdb=receptor_pdb,
             )
             summary = summarize_pocket_evidence(pocket_evidence)
             if summary:

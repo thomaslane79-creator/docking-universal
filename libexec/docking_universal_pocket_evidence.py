@@ -23,6 +23,7 @@ from pathlib import Path
 
 import numpy as np
 
+from docking_universal.services.ligand_receptor_contacts import CONTACT_DISTANCE_ANGSTROM, ReceptorContacts
 from docking_universal.structural_evidence import (
     retain_accepted_alignment,
     retain_reference_observations,
@@ -537,7 +538,7 @@ def group_ligand_sites(record, evidence_root, atom_contact_cutoff=4.0,
     evidence_root = Path(evidence_root)
     usable = []
     for row in record.get("evidence", []):
-        if row.get("chain_assignment_ambiguous"):
+        if row.get("chain_assignment_ambiguous") or row.get("contacts_input_receptor") is False:
             continue
         ligand_path = evidence_root / str(row.get("aligned_ligand_pdb", ""))
         if not ligand_path.is_file():
@@ -810,6 +811,7 @@ def collect_pocket_evidence(
     boxes,
     output_dir,
     *,
+    contact_receptor_pdb=None,
     query_identity_cutoff=0.90,
     minimum_alignment_identity=0.90,
     minimum_query_coverage=0.70,
@@ -834,6 +836,10 @@ def collect_pocket_evidence(
     provenance = json.loads(provenance_path.read_text()) if provenance_path and provenance_path.is_file() else {}
     pocket_engine = str(provenance.get("engine", "fpocket") or "fpocket").lower()
     reference_text = receptor_pdb.read_text(errors="replace")
+    contact_receptor = Path(contact_receptor_pdb) if contact_receptor_pdb else receptor_pdb
+    contacts = ReceptorContacts(
+        reference_text if contact_receptor == receptor_pdb else contact_receptor.read_text(errors="replace")
+    )
     # The deposited input defines the reference; rediscovering that same entry
     # must not inflate the independent related-structure evidence counts.
     reference_entries = {line[62:66].strip().upper() for line in reference_text.splitlines()
@@ -1017,16 +1023,17 @@ def collect_pocket_evidence(
                 / f"{entry}_{ligand.name}_{ligand.chain}_{safe_residue}.pdb"
             )
             write_aligned_ligand(ligand, transformed, ligand_file)
+            contacts_receptor = contacts.touches(transformed.round(3))
             ccd_file = output_dir / "ccd" / f"{ligand.name}_ideal.sdf"
             ccd_error = None
-            if ligand.name not in downloaded_components:
+            if contacts_receptor and ligand.name not in downloaded_components:
                 try:
                     download_ccd_sdf(ligand.name, ccd_file, opener)
                     downloaded_components[ligand.name] = ccd_file
                 except (OSError, urllib.error.URLError, ValueError) as exc:
                     downloaded_components[ligand.name] = None
                     ccd_error = str(exc)
-            retained_ccd = downloaded_components[ligand.name]
+            retained_ccd = downloaded_components.get(ligand.name) if contacts_receptor else None
             relationships = []
             cavity_scores, matched_pocket, cavity_match_reason = classify_cavity_match(
                 transformed, pocket_atoms_by_number,
@@ -1071,6 +1078,7 @@ def collect_pocket_evidence(
                 "ca_rmsd_angstrom": round(rmsd, 3), "ligand": ligand.name,
                 "ligand_heavy_atom_count": int(len(ligand.atoms)),
                 "aligned_ligand_pdb": str(ligand_file.relative_to(output_dir)),
+                "contacts_input_receptor": contacts_receptor,
                 "ccd_ideal_sdf": str(retained_ccd.relative_to(output_dir)) if retained_ccd else None,
                 "ccd_ideal_sdf_error": ccd_error,
                 "protein_identity_basis": protein_identity_basis,
@@ -1096,6 +1104,8 @@ def collect_pocket_evidence(
             })
     if progress_callback:
         progress_callback('finalizing', processed_entries, len(entries), None)
+    retained = [row for row in evidence if row["contacts_input_receptor"]]
+    off_receptor = [row for row in evidence if not row["contacts_input_receptor"]]
     record = {
         "schema_name": "docking-universal-pocket-evidence", "schema_version": 1,
         "status": "partial" if stopped_early or max_entries is not None else "completed",
@@ -1124,10 +1134,12 @@ def collect_pocket_evidence(
                 "ligand-chain identifier preference with contact verification",
                 "ambiguous chain-assignment detection",
                 "ligand transformation into the reference frame",
+                "heavy-atom contact with the input receptor",
                 "unique fpocket contact and full-box-containment agreement",
             ],
         },
-        "candidate_entries": entries[:processed_entries], "evidence": evidence, "skipped": skipped,
+        "candidate_entries": entries[:processed_entries], "evidence": retained, "skipped": skipped,
+        "off_receptor_observations": off_receptor,
     }
     record["ligand_site_groups"] = group_ligand_sites(record, output_dir)
     ambiguous_rows = [row for row in evidence if row.get("chain_assignment_ambiguous")]
@@ -1136,6 +1148,8 @@ def collect_pocket_evidence(
         "box_overlap_used_for_grouping": False,
         "maximum_combined_box_volume_angstrom3": DEFAULT_MAXIMUM_COMBINED_BOX_VOLUME,
         "maximum_box_dimension_angstrom": DEFAULT_MAXIMUM_BOX_DIMENSION,
+        "input_receptor_contact_cutoff_angstrom": CONTACT_DISTANCE_ANGSTROM,
+        "off_receptor_observation_count": len(off_receptor),
         "box_basis": "accepted aligned ligand heavy atoms, with corresponding fpocket geometry included only within the recorded size limits",
         "ambiguous_chain_assignments_excluded": [
             source_ligand_id(row) for row in ambiguous_rows if source_ligand_id(row)
@@ -1163,7 +1177,7 @@ def collect_pocket_evidence(
     )
     from docking_universal.conformational_evidence import derive_conformational_evidence
     conformational_record = derive_conformational_evidence(
-        ensemble_manifest, ligand_evidence=evidence, ligand_evidence_root=output_dir,
+        ensemble_manifest, ligand_evidence=retained, ligand_evidence_root=output_dir,
     )
     record["structural_ensemble"] = {
         "manifest": str(ensemble_manifest.relative_to(output_dir)),
@@ -1187,7 +1201,7 @@ def collect_pocket_evidence(
                 "minimum_distance_to_box_angstrom", "matched_cavity", "cavity_match_reason")
     with tsv_path.open("w") as handle:
         handle.write("\t".join(headings) + "\n")
-        for row in evidence:
+        for row in retained:
             values = [
                 ";".join(str(item) for item in row[key])
                 if isinstance(row[key], list) else str(row[key])

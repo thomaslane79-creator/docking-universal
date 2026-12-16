@@ -797,6 +797,8 @@ PROTEIN_MATCH_NOTE = (
 
 def retained_pdb_evidence(summary, protocol, study, protocol_path):
     """Resolve the evidence attached to this run or to its approved protocol."""
+    from docking_universal.services.ligand_receptor_contacts import filter_retained_evidence, receptor_contacts
+
     run = summary.get("pdb_pocket_evidence") or {}
     inherited = protocol.get("pdb_pocket_evidence") or {}
     if ((run.get("status") not in PDB_EVIDENCE_AVAILABLE
@@ -808,6 +810,10 @@ def retained_pdb_evidence(summary, protocol, study, protocol_path):
         return run
     path = Path(record).expanduser()
     bases = [protocol_path.parent, study] if protocol_path else [study]
+    receptor = (protocol.get("locked_inputs") or {}).get("receptor_pdb") or (
+        summary.get("configured_locked_inputs") or {}).get("receptor_pdb")
+    contacts = next((check for base in bases if receptor and
+                     (check := receptor_contacts(base / receptor)) is not None), None)
     for base in bases:
         candidate = base / path
         try:
@@ -820,10 +826,11 @@ def retained_pdb_evidence(summary, protocol, study, protocol_path):
             continue
         if not isinstance(retained, dict) or retained.get("schema_name") != "docking-universal-pocket-evidence":
             continue
-        return {**retained, **run,
+        merged = {**retained, **run,
                 "status": "partial" if retained.get("status") == "partial" else run.get("status"),
                 "evidence": retained.get("evidence") or run.get("evidence") or [],
                 "ligand_site_groups": run.get("ligand_site_groups") or retained.get("ligand_site_groups") or []}
+        return filter_retained_evidence(merged, candidate.parent, contacts)
     return run
 
 

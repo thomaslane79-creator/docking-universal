@@ -364,11 +364,83 @@ def site_display_label(candidate):
     return candidate_display_label(candidate)
 
 
+def _project_contact_evidence(state):
+    """Recheck retained ligand placements for reopened reviews without editing their files."""
+    from .services.ligand_receptor_contacts import filter_candidate_evidence, study_receptor_contacts
+
+    candidates = state.workflow_data.get('pocket_candidates') or []
+    if not candidates:
+        return state
+    contacts = study_receptor_contacts(state)
+    if contacts is None:
+        return state
+    selected = set(state.selected_pocket_ids)
+    grouping = state.workflow_data.get('pocket_site_grouping') or {}
+
+    def project(candidate):
+        projected = filter_candidate_evidence(candidate, contacts)
+        evidence = projected.get('evidence') or {}
+        related = evidence.get('experimental_ligand_evidence') or {}
+        if (candidate['id'] not in selected and evidence.get('kind') == 'ligand_defined'
+                and evidence.get('off_receptor_observations_excluded')
+                and not (related.get('observations') or
+                         (related.get('supporting_components') or {}).get('observations'))):
+            return None
+        return projected
+
+    originals = {c['id']: project(c) for c in grouping.get('original_candidates') or []}
+    removed = {identity for identity, candidate in originals.items() if candidate is None}
+    restored = set()
+    accepted = []
+    for candidate in candidates:
+        group = (candidate.get('evidence') or {}).get('site_group') or {}
+        members = group.get('member_ids') or []
+        if not selected and removed.intersection(members):
+            # Keep the original independently supported boxes from a legacy
+            # group whose ligand-only member no longer qualifies.
+            restored.add(candidate['id'])
+            accepted.extend(originals[identity] for identity in members if originals.get(identity) is not None)
+        else:
+            projected = project(candidate)
+            if projected is not None:
+                accepted.append(projected)
+    if accepted == candidates and not removed:
+        return state
+
+    from .decisions import DecisionOption
+    result = copy.copy(state)
+    result.workflow_data = dict(state.workflow_data)
+    result.workflow_data['pocket_candidates'] = accepted
+    if grouping and not selected:
+        result.workflow_data['pocket_site_grouping'] = {
+            **grouping, 'original_candidates': [c for c in originals.values() if c is not None],
+            'groups': [g for g in grouping.get('groups', []) if g.get('representative_id') not in restored],
+        }
+    if source := result.workflow_data.get('pocket_review_source'):
+        result.workflow_data['pocket_review_source'] = {**source, 'candidate_count': len(accepted)}
+    result.decisions = copy.deepcopy(state.decisions)
+    for decision in result.pending_decisions:
+        if decision.kind != 'select_pockets':
+            continue
+        old = {option.value: option for option in decision.options}
+        decision.options = tuple(old[c['id']] if c['id'] in old else DecisionOption(
+            value=c['id'], label=c.get('label') or c['id'], consequence=c.get('summary', ''),
+            automation_eligible=(c.get('evidence') or {}).get('automation_eligible', True),
+        ) for c in accepted)
+        if decision.maximum_selections is not None:
+            decision.maximum_selections = min(decision.maximum_selections, len(accepted))
+        decision.detected = f'{len(accepted)} candidate docking regions are available'
+        decision.payload['candidate_ids'] = [c['id'] for c in accepted]
+    return result
+
+
 def project_pending_site_review(state):
     """Read-only projection, also reused inside the explicit approval write."""
     decisions = [d for d in state.pending_decisions if d.kind == 'select_pockets']
     if not decisions or state.selected_pocket_ids:
         return state
+    state = _project_contact_evidence(state)
+    decisions = [d for d in state.pending_decisions if d.kind == 'select_pockets']
     # Older pending reviews may already contain a persisted grouping made
     # before pocket-space grids were checked. Restore the exact original
     # candidates for any group that those grids disprove. Approved studies
@@ -485,6 +557,7 @@ def site_review_presentation(state):
     """
     if any(d.kind == 'select_pockets' for d in state.pending_decisions):
         return project_pending_site_review(state)
+    state = _project_contact_evidence(state)
     if not state.selected_pocket_ids:
         return state
     candidates, receipt = consolidate_site_candidates(state, approved_ids=state.selected_pocket_ids)

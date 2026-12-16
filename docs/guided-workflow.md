@@ -89,7 +89,10 @@ are not guessed from filenames. Online failure/partial coverage is disclosed,
 not interpreted as proof that no ligand evidence exists.
 
 Without running P2Rank, qualified related-structure ligand locations can still
-provide independent selectable boxes. Select these L# regions in **Review &
+provide independent selectable boxes. A transferred ligand must place a heavy
+atom within 4 Å of a heavy atom in the input receptor. Overlays outside this
+range remain in the evidence audit and cannot create a selectable site.
+Select these L# regions in **Review &
 decide**, alone or alongside the input ligand site; a prediction score is not
 required. Corresponding sites share evidence rather than becoming duplicate
 boxes. Only regions you explicitly approve proceed to the next step.

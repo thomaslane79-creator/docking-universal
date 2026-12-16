@@ -1369,7 +1369,10 @@ class ProtocolWorkflowRunner:
             with self._guard:
                 self._evidence_stops[study_id] = stop_event
             try:
-                setup = self.controller.get_study(study_id).workflow_data.get('study_setup') or {}
+                evidence_state = self.controller.get_study(study_id)
+                setup = evidence_state.workflow_data.get('study_setup') or {}
+                coordinate_receptor = next((Path(item.path) for item in reversed(evidence_state.artifacts)
+                                            if item.kind == 'site_review_receptor_structure'), None)
                 max_entries = 50 if setup.get('pdb_pocket_evidence') == 'limited-structures' else None
                 def progress(phase, completed, total, entry):
                     def retain(state):
@@ -1379,6 +1382,7 @@ class ProtocolWorkflowRunner:
                     self.controller.store.update(study_id, retain)
                 collected = collect_pocket_evidence(
                     Path(plan.request.command[1]), tuple(ordered_pocket_boxes(cavity)), evidence_root,
+                    contact_receptor_pdb=plan.receptor_pdb if plan.receptor_pdb.is_file() else coordinate_receptor,
                     progress_callback=progress, stop_requested=stop_event.is_set,
                     max_entries=max_entries,
                     maximum_ca_rmsd_angstrom=setup.get("maximum_ca_rmsd_angstrom", 2.0),

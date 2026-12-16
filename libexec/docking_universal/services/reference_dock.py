@@ -59,7 +59,7 @@ def _asset(root, name, artifacts):
     return {"path": str(path.resolve()), "sha256": _verified(path, digest)}
 
 
-def _related_references(protocol_path, protocol, region, box, artifacts):
+def _related_references(protocol_path, protocol, region, box, artifacts, contacts):
     from .molecule_inspection import is_supporting_component_observation
 
     evidence = protocol.get("pdb_pocket_evidence") or {}
@@ -83,7 +83,7 @@ def _related_references(protocol_path, protocol, region, box, artifacts):
         try:
             aligned = _asset(path.parent, row["aligned_ligand_pdb"], artifacts)
             chemistry = _asset(path.parent, row["ccd_ideal_sdf"], artifacts)
-            if _inside(_pdb_points(Path(aligned["path"])), box):
+            if (contacts is None or contacts.touches_file(aligned["path"])) and _inside(_pdb_points(Path(aligned["path"])), box):
                 candidates.append({
                     "label": f"{identity[0]} · {identity[1]} {identity[2]}:{identity[3]}",
                     "identity": identity, "aligned": aligned, "chemistry": chemistry,
@@ -185,8 +185,9 @@ def make_plan(compound, analysis, pose_id, state=None):
         for file in (protocol.get(key) or {}).get("artifacts", [])
     }
     choices = _live_choices(state, region["box_sha256"], box) if state is not None else []
+    from .ligand_receptor_contacts import receptor_contacts
     try:
-        choices.extend(_related_references(protocol_path, protocol, region, box, artifacts))
+        choices.extend(_related_references(protocol_path, protocol, region, box, artifacts, receptor_contacts(receptor)))
     except FileNotFoundError:
         pass  # A reopened older study may only retain evidence in its original workspace.
     if not any("input" in option for option in choices):

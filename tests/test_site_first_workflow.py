@@ -123,9 +123,12 @@ class SiteFirstWorkflowTests(unittest.TestCase):
             directory = plan.output_root / 'cavity' / 'pdb_site_evidence'
             directory.mkdir()
             box = {f'center_{axis}': 0 for axis in 'xyz'} | {f'size_{axis}': 22 for axis in 'xyz'}
-            observation = {'entry': '1ABC', 'ligand': 'BEN', 'evidence_class': 'same_protein'}
+            (directory / 'aligned.pdb').write_text(
+                'HETATM    1  C1  BEN A 100       3.000   0.000   0.000  1.00 10.00           C\n')
+            observation = {'entry': '1ABC', 'ligand': 'BEN', 'evidence_class': 'same_protein',
+                           'source_ligand_id': '1ABC/BEN/A/100', 'aligned_ligand_pdb': 'aligned.pdb'}
             (directory / 'pdb_ligand_site_evidence.json').write_text(json.dumps({
-                'status': 'partial', 'ligand_site_groups': [
+                'status': 'partial', 'evidence': [observation], 'ligand_site_groups': [
                     {'site_number': 1, 'members': [observation], 'box': box,
                      'site_identity': {'canonical_label': 'P2'},
                      'pocket_recovery': {'best_matching_pocket': 2}},

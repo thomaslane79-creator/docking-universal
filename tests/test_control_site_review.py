@@ -102,6 +102,7 @@ class ControlSiteReviewTests(unittest.TestCase):
         self.addCleanup(self.fixture.tearDown)
         self.root, self.store, self.controller = self.fixture.root, self.fixture.store, self.fixture.controller
         self.fixture.input.write_text(self.fixture.input.read_text() +
+            "ATOM      3  CA  ALA A   2      44.000   0.000   3.000  1.00 10.00           C\n" +
             "HETATM    2  C1  LIG A 101       1.000   2.000   3.000  1.00 10.00           C\n")
         self.executable = self.fixture.executable()
         self.executable.write_text("\n".join(line for line in self.executable.read_text().splitlines()

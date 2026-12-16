@@ -332,6 +332,7 @@ class GuiFullJourneyTests(unittest.TestCase):
             f'cp {shlex.quote(str(template / "pdb_ligand_site_evidence.json"))} "$root/cavity/pdb_site_evidence/pdb_ligand_site_evidence.json"\n')
         source = self.root / 'BoundMulti.pdb'
         source.write_text(self.input.read_text() +
+            'ATOM      3  CA  ALA A   2      44.000   0.000   3.000  1.00 10.00           C\n' +
             'HETATM    2  C1  LIG A 101       1.000   2.000   3.000  1.00 10.00           C\n')
         self.window.study_setup_panel.redock_ligand.setChecked(True)
         self.window.study_setup_panel.predict_with_ligand.setChecked(False)

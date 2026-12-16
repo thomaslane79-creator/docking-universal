@@ -1123,7 +1123,7 @@ def build_ligand_site_group_figure(diagnostics, group, output, pymol):
     return True
 
 
-def overview_evidence(diagnostics, retained, groups, selected_regions):
+def overview_evidence(diagnostics, retained, groups, selected_regions, *, receptor=None, evidence_root=None):
     """Map retained ligand observations to a site, without inventing matches.
 
     The stored ligand-defined identifier is kept in the source record.  When a
@@ -1131,10 +1131,13 @@ def overview_evidence(diagnostics, retained, groups, selected_regions):
     are reserved for ligand-only groups.
     """
     import re
+    from docking_universal.services.ligand_receptor_contacts import receptor_contacts
+
+    contacts = receptor_contacts(receptor)
     by_file = {Path(str(row.get('pocket_file', ''))).name: i
                for i, row in enumerate(retained, 1)}
     sites = []
-    evidence_root = diagnostics.parent / 'pdb_site_evidence'
+    evidence_root = evidence_root or (diagnostics.parent / 'pdb_site_evidence')
 
     def add(label, path, description, member_numbers=()):
         path = Path(path) if path else None
@@ -1163,9 +1166,11 @@ def overview_evidence(diagnostics, retained, groups, selected_regions):
         ligands = group.get('ligands') or []
         for ligand in ligands:
             obs = ligand.get('observation') or {}
+            path = obs.get('aligned_ligand_pdb') or ligand.get('path')
+            if contacts is not None and obs.get('source') != 'input_structure' and not contacts.touches_file(path):
+                continue
             name = str(obs.get('ligand') or 'Input ligand')
-            add(label, obs.get('aligned_ligand_pdb') or ligand.get('path'),
-                name, numbers)
+            add(label, path, name, numbers)
         if not ligands:
             add(label, None, 'Input ligand coordinates unavailable', numbers)
 
@@ -1187,6 +1192,8 @@ def overview_evidence(diagnostics, retained, groups, selected_regions):
             representative = next(iter(group.get('members') or []), {})
         relative = representative.get('aligned_ligand_pdb')
         path = evidence_root / relative if relative else None
+        if path and not path.is_file() and not Path(relative).is_absolute():
+            path = evidence_root / Path(relative).name
         source = str(representative.get('entry') or 'Related structure')
         ligand = str(representative.get('ligand') or 'ligand')
         add(label, path, f'{ligand} ({source})', [index] if index else [])
@@ -1539,6 +1546,13 @@ def render_distinct_control_regions(summary, control, report, pymol):
 
 def build_cavity_figures(study, pymol, *, output=None):
     """Build cavity figures solely from retained preparation evidence."""
+    from docking_universal.services.ligand_receptor_contacts import filter_retained_evidence, receptor_contacts
+
+    def evidence_directory(evidence, diagnostic_path):
+        record = evidence.get('record')
+        path = study / record if record else None
+        return path.parent if path and path.is_file() else diagnostic_path.parent / 'pdb_site_evidence'
+
     diagnostics, selected_config, scene = cavity_artifacts(study)
     if not diagnostics:
         # A ligand-defined site can exist without a detector run or any
@@ -1553,9 +1567,11 @@ def build_cavity_figures(study, pymol, *, output=None):
         if not receptor or not receptor.is_file() or not box_name:
             return []
         from docking_universal.services.molecule_inspection import split_ligand_site_groups
-        groups, _ = split_ligand_site_groups(evidence.get('ligand_site_groups') or [])
         diagnostic_location = Path(box_name).parent / 'pocket_selection_diagnostics.tsv'
-        sites = overview_evidence(diagnostic_location, [], groups, regions)
+        evidence_root = evidence_directory(evidence, diagnostic_location)
+        evidence = filter_retained_evidence(evidence, evidence_root, receptor_contacts(receptor))
+        groups, _ = split_ligand_site_groups(evidence.get('ligand_site_groups') or [])
+        sites = overview_evidence(diagnostic_location, [], groups, regions, receptor=receptor, evidence_root=evidence_root)
         report.mkdir(parents=True, exist_ok=True)
         a = report / 'cavity_panel_A_selection.png'
         b = report / 'cavity_panel_B_structure.png'
@@ -1587,6 +1603,10 @@ def build_cavity_figures(study, pymol, *, output=None):
         selected_configs = [selected_config]
     pocket_evidence = summary.get("pdb_pocket_evidence") or {}
     evidence_summary = pocket_evidence.get("summary") or {}
+    receptor = cavity_receptor(diagnostics, recorded_receptor)
+    contacts = receptor_contacts(receptor)
+    evidence_root = evidence_directory(pocket_evidence, diagnostics)
+    pocket_evidence = filter_retained_evidence(pocket_evidence, evidence_root, contacts)
     from docking_universal.services.molecule_inspection import split_ligand_site_groups
     ligand_site_groups, _ = split_ligand_site_groups(pocket_evidence.get("ligand_site_groups") or [])
     supported_numbers = {str(number) for group in ligand_site_groups for number in [
@@ -1659,7 +1679,8 @@ def build_cavity_figures(study, pymol, *, output=None):
         if str(region.get('box') or region.get('box_name') or '') not in selected_paths
         and region.get('site_group')
     ]
-    overview_sites = overview_evidence(diagnostics, retained_for_display, ligand_site_groups, candidate_evidence)
+    overview_sites = overview_evidence(diagnostics, retained_for_display, ligand_site_groups, candidate_evidence,
+                                       receptor=receptor, evidence_root=evidence_root)
     visible_indices = overview_visible_indices(retained_for_display, overview_sites, selected_regions)
     panel_a_rendered = plot_evidence_overview(diagnostics, retained_for_display, overview_sites, panel_a, visible_indices)
     if panel_a_rendered:
@@ -1668,6 +1689,10 @@ def build_cavity_figures(study, pymol, *, output=None):
     selected_ligand_site_group = (
         (pocket_evidence.get("user_evidence_decision") or {}).get("selected_ligand_site_group")
     )
+    if selected_ligand_site_group:
+        selected_ligand_site_group = next(iter(filter_retained_evidence(
+            {'ligand_site_groups': [selected_ligand_site_group]}, evidence_root, contacts
+        )['ligand_site_groups']), None)
     if selected_ligand_site_group:
         selected_groups, _ = split_ligand_site_groups([selected_ligand_site_group])
         selected_ligand_site_group = selected_groups[0] if selected_groups else None

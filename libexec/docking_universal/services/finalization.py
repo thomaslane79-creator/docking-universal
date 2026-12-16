@@ -187,7 +187,10 @@ def build_site_guided_protocol(
     evidence_path = Path(evidence_artifact.path) if evidence_artifact else None
     evidence = _read_json(evidence_path)
     evidence_status = evidence.get("status") if evidence else None
+    from .ligand_receptor_contacts import filter_retained_evidence, receptor_contacts
     from .molecule_inspection import split_ligand_site_groups
+    if evidence_path:
+        evidence = filter_retained_evidence(evidence, evidence_path.parent, receptor_contacts(request.receptor_pdb))
     ligand_groups, supporting_groups = split_ligand_site_groups(evidence.get('ligand_site_groups', []))
     evidence_record = {
         "mode": "related-structures" if evidence_artifact else "off",

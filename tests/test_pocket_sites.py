@@ -16,6 +16,30 @@ from docking_universal.state import JsonStudyStore
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 class PocketSiteTests(unittest.TestCase):
+    def test_reopened_review_hides_an_off_receptor_ligand_site_and_rejects_old_choice(self):
+        state = self.pending([('P1', (0., 0., 0.), 26), ('L1', (40., 0., 0.), 26),
+                              ('L2', (80., 0., 0.), 26)])
+        receptor = self.root / 'receptor.pdb'
+        receptor.write_text(
+            'ATOM      1  CA  ALA A   1       0.000   0.000   0.000  1.00 20.00           C\n'
+            'ATOM      2  CA  ALA B   1      84.000   0.000   0.000  1.00 20.00           C\n'
+        )
+        state.artifacts.append(ArtifactRecord('prepared-receptor', 'prepared_receptor_structure',
+                                              str(receptor), hashlib.sha256(receptor.read_bytes()).hexdigest()))
+        self.related_ligand(state, 'L1', (40.,))
+        self.related_ligand(state, 'L2', (80.,))
+        for row in state.workflow_data['pocket_candidates'][1:]:
+            row['evidence']['kind'] = 'ligand_defined'
+        self.store.save(state)
+        before = self.store.load('sites').to_dict()
+
+        projected = site_review_presentation(self.store.load('sites'))
+        self.assertEqual([c['id'] for c in projected.workflow_data['pocket_candidates']], ['P1', 'L2'])
+        self.assertEqual([o.value for o in projected.pending_decisions[0].options], ['P1', 'L2'])
+        with self.assertRaises(ValueError):
+            self.controller.resolve_decision('sites', 'choose', ('L1',), actor='reviewer')
+        self.assertEqual(self.store.load('sites').to_dict(), before)
+
     def test_pending_group_separates_a_pocket_wholly_outside_its_box(self):
         from unittest.mock import patch
         state = self.pending([('P1', (0., 0., 0.), 26), ('P2', (8., 0., 0.), 26),

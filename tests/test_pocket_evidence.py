@@ -44,6 +44,38 @@ class FakeResponse(io.BytesIO):
 
 
 class PocketEvidenceTests(unittest.TestCase):
+    def test_off_receptor_transfer_stays_in_audit_but_cannot_define_a_site(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            receptor = root / "target.pdb"
+            receptor.write_text(protein() + atom("HETATM", 90, "O", "HOH", "A", 600, (30, 0, 0), "O"))
+            source = protein() + atom("ATOM", 91, "CB", "ALA", "A", 1, (30, 0, 0))
+            for number, x in ((601, 6.0), (602, 30.0)):
+                source += "".join(atom("HETATM", 100 * number % 100000 + index,
+                                       f"C{index}", "DRG", "A", number, (x, 2.0 + index / 10, 0.0))
+                                  for index in range(1, 7))
+            def opener(request, timeout=30):
+                if "search.rcsb.org" in request.full_url:
+                    return FakeResponse(b'{"result_set":[{"identifier":"9XYZ_1"}]}')
+                return FakeResponse(source.encode())
+
+            output = root / "evidence"
+            result = EVIDENCE.collect_pocket_evidence(receptor, [], output, opener=opener)
+            self.assertEqual([row['ligand_residue'] for row in result['evidence']], ['601'])
+            self.assertEqual([row['ligand_residue'] for row in result['off_receptor_observations']], ['602'])
+            self.assertEqual([group['member_count'] for group in result['ligand_site_groups']], [1])
+            self.assertTrue((output / result['off_receptor_observations'][0]['aligned_ligand_pdb']).is_file())
+            # Older runs retained both placements as evidence. A regenerated
+            # report must not resurrect the off-receptor group's label.
+            from docking_universal.services.ligand_receptor_contacts import filter_retained_evidence, receptor_contacts
+            legacy = {'evidence': [{k: v for k, v in row.items() if k != 'contacts_input_receptor'}
+                                   for row in result['evidence'] + result['off_receptor_observations']]}
+            legacy['ligand_site_groups'] = EVIDENCE.group_ligand_sites(legacy, output)
+            self.assertEqual(len(legacy['ligand_site_groups']), 2)
+            corrected = filter_retained_evidence(legacy, output, receptor_contacts(receptor))
+            self.assertEqual([row['ligand_residue'] for row in corrected['evidence']], ['601'])
+            self.assertEqual(len(corrected['ligand_site_groups']), 1)
+
     def test_fast_alignment_preserves_original_tie_breaks(self):
         from types import SimpleNamespace
         import random

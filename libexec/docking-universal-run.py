@@ -1994,7 +1994,8 @@ def main():
                 # The prepared receptor is atom-only.  Retain the imported PDB
                 # as the evidence reference so authoritative DBREF/UniProt
                 # protein identity can be checked before structural alignment.
-                pocket_evidence = collect_pocket_evidence(raw_complex, prepared_boxes, evidence_dir)
+                pocket_evidence = collect_pocket_evidence(
+                    raw_complex, prepared_boxes, evidence_dir, contact_receptor_pdb=receptor_pdb)
                 summary = summarize_pocket_evidence(pocket_evidence)
                 if summary:
                     print("PDB ligand-site evidence near retained pockets:")

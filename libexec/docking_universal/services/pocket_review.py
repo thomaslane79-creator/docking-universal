@@ -20,6 +20,7 @@ from ..application import StudyController
 from ..automation import AutomationPolicy
 from ..decisions import DecisionRequired
 from ..models import ArtifactRecord, PocketCandidate
+from .ligand_receptor_contacts import filter_candidate_evidence, filter_retained_evidence, study_receptor_contacts
 
 
 def _sha256(path: Path) -> str:
@@ -78,6 +79,7 @@ def _shared_group_ligands_in_representative_box(state, candidate):
     except (OSError, ValueError, KeyError):
         return []
     found = {}
+    contacts = study_receptor_contacts(state)
     for source in originals:
         observations = ((source.get('evidence') or {}).get('experimental_ligand_evidence') or {}).get('observations') or []
         for observation in observations:
@@ -87,6 +89,8 @@ def _shared_group_ligands_in_representative_box(state, candidate):
                 path = Path(observation['aligned_ligand_pdb']).resolve()
                 artifact = artifacts[str(path)]
                 if artifact.sha256 not in hashes or _sha256(path) != artifact.sha256:
+                    continue
+                if contacts is not None and not contacts.touches_file(path):
                     continue
                 inside = ligand_fits(ligand_coordinates(path), geometry)
             except (OSError, KeyError, ValueError, TypeError):
@@ -123,6 +127,7 @@ def _related_ligands_in_box(state, candidate):
     index = getattr(state, '_related_ligand_box_index', None)
     if index is None:
         assets = {str(Path(a.path).resolve()): a for a in artifacts if a.kind == 'aligned_ligand'}
+        contacts = study_receptor_contacts(state)
         index, seen = [], set()
         for source in originals:
             observations = ((source.get('evidence') or {}).get('experimental_ligand_evidence') or {}).get('observations') or []
@@ -134,6 +139,8 @@ def _related_ligands_in_box(state, candidate):
                     asset = assets[str(path)]
                     key = (str(observation.get('source_ligand_id') or path), asset.sha256)
                     if key in seen or not asset.sha256 or _sha256(path) != asset.sha256:
+                        continue
+                    if contacts is not None and not contacts.touches_file(path):
                         continue
                     points = ligand_coordinates(path)
                     bounds = tuple((min(p[i] for p in points), max(p[i] for p in points)) for i in range(3))
@@ -240,6 +247,7 @@ def candidate_with_input_ligand_evidence(state, candidate, *, boundary_tolerance
     """
     if candidate is None:
         return None
+    candidate = filter_candidate_evidence(candidate, study_receptor_contacts(state))
     group = (candidate.get('evidence') or {}).get('site_group') or (candidate.get('evidence') or {}).get('site_group_presentation')
     if group and not (candidate.get('evidence') or {}).get('conformational_site_evidence'):
         from ..pocket_sites import merged_site_conformation
@@ -684,6 +692,8 @@ class PocketReviewService:
             if not evidence_path.is_file():
                 raise FileNotFoundError(f"Pocket evidence record does not exist: {evidence_path}")
             evidence = json.loads(evidence_path.read_text())
+            evidence = filter_retained_evidence(
+                evidence, evidence_path.parent, study_receptor_contacts(self.controller.get_study(study_id)))
             conformational_value = (
                 evidence.get("structural_ensemble") or {}
             ).get("conformational_evidence")
@@ -706,6 +716,8 @@ class PocketReviewService:
             # exact geometry and preserves the others as inspectable sources.
             mappings.append(bound)
         if not mappings:
+            if evidence.get("off_receptor_observations"):
+                raise ValueError("No selectable docking region was found. The transferred ligands did not contact the input receptor.")
             raise ValueError("No selectable pocket candidates could be built from the retained artifacts")
 
         artifacts: list[ArtifactRecord] = []

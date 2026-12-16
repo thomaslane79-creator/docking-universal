@@ -201,6 +201,7 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
         self.evidence_header.setFixedHeight(max(20, self.evidence_title.fontMetrics().lineSpacing()))
         self.evidence_header.setToolTip(
             "The green ring marks a selected input ligand or a possible ligand from a related structure; "
+            "Transferred ligands qualify only if a heavy atom is within 4 Å of the input receptor. "
             "unknown roles remain visible. A gray dashed ring marks only known supporting components. "
             "These are display groups, not a determination of biological activity. "
             "The table distinguishes the input-structure ligand from observations in related protein structures, "
