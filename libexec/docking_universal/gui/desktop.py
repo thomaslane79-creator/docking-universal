@@ -1188,6 +1188,16 @@ if QtWidgets is not None:
             help_action = menu.addAction("Current screen help…")
             help_action.setObjectName("current_screen_help_action")
             help_action.triggered.connect(self._open_screen_help)
+            self._assistant_analysis_directory = self.store.path_for(self.study_id).parent / "assistant-analyses"
+            saved_action = menu.addAction("Saved assistant analyses…")
+            saved_action.setObjectName("saved_assistant_analyses_action")
+            saved_action.setEnabled(self._assistant_analysis_directory.is_dir())
+            menu.aboutToShow.connect(
+                lambda: saved_action.setEnabled(self._assistant_analysis_directory.is_dir())
+            )
+            saved_action.triggered.connect(
+                lambda: self._open_path(self._assistant_analysis_directory)
+            )
 
         def _assistant_snapshot(self):
             from .assistant_context import screen_snapshot
@@ -1202,6 +1212,7 @@ if QtWidgets is not None:
                     self._mac_assistant_helper, self._assistant_snapshot, self._open_screen_help, self,
                     selected_results=self._assistant_result_selection,
                     results_summary=self._assistant_result_summary,
+                    analysis_directory=self._assistant_analysis_directory,
                 )
             self._mac_assistant.open_assistant()
 

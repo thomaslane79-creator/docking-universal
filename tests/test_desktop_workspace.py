@@ -71,6 +71,7 @@ class DesktopWorkspaceTests(unittest.TestCase):
             helper, self.window._assistant_snapshot, self.window._open_screen_help, self.window,
             selected_results=self.window._assistant_result_selection,
             results_summary=self.window._assistant_result_summary,
+            analysis_directory=self.window._assistant_analysis_directory,
         )
         self.window._mac_assistant = dialog
         self.addCleanup(dialog.close)
@@ -118,12 +119,22 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertIn("Lowest docking energy · Cluster 1 (-8.5 kcal/mol)", transcript)
         self.assertIn("GNINA leader · Cluster 2 (CNNscore 0.82)", transcript)
         self.assertIn("Results reviewFalse with numerical summary", transcript)
+        saved_directory = self.store.path_for("desktop").parent / "assistant-analyses"
+        files = list(saved_directory.iterdir())
+        self.assertEqual(len(files), 1)
+        self.assertEqual(files[0].suffix, ".txt")
+        record = files[0].read_text(encoding="utf-8")
+        self.assertIn("Which cluster ranks first?", record)
+        self.assertIn("Cluster 1 (-8.5 kcal/mol)", record)
+        self.assertIn("Cluster 2 (CNNscore 0.82)", record)
+        self.assertIn("Results reviewFalse with numerical summary", record)
         dialog.question.setText("What does absolute pose RMSD measure?")
         dialog.ask_button.click()
         self._wait_for_assistant(dialog)
         self.assertEqual(dialog._previous["answer"], "<b>Example</b> Results reviewFalse")
         dialog.close()
         self.assertEqual(dialog.transcript.toPlainText(), "")
+        self.assertEqual(list(saved_directory.iterdir()), files)
 
     def test_assistant_failure_keeps_built_in_help_available(self):
         from docking_universal.gui.mac_assistant import MacAssistantDialog

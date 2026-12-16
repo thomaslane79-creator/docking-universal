@@ -5,6 +5,8 @@ import os
 import platform
 import re
 import sys
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .assistant_context import METHODS
@@ -45,7 +47,8 @@ class MacAssistantDialog(QtWidgets.QDialog):
         "failed": "The model couldn’t answer. Try rephrasing or open the built-in help.",
     }
 
-    def __init__(self, helper, snapshot, open_help, parent, *, selected_results=None, results_summary=None):
+    def __init__(self, helper, snapshot, open_help, parent, *, selected_results=None,
+                 results_summary=None, analysis_directory=None):
         super().__init__(parent, QtCore.Qt.WindowType.Window)
         self.setWindowTitle("Ask Docking Universal")
         self.setObjectName("local_docking_assistant")
@@ -53,6 +56,7 @@ class MacAssistantDialog(QtWidgets.QDialog):
         self._snapshot = snapshot
         self._selected_results = selected_results
         self._results_summary = results_summary
+        self._analysis_directory = analysis_directory
         self._previous = None
         self._previous_context = None
         self._available = False
@@ -185,6 +189,31 @@ class MacAssistantDialog(QtWidgets.QDialog):
             reply = {}
         self._complete(reply if isinstance(reply, dict) else {})
 
+    def _save_analysis(self, question, selection, results, answer):
+        directory = self._analysis_directory
+        directory.mkdir(parents=True, exist_ok=True)
+        now = datetime.now(timezone.utc)
+        report = (
+            f"Docking Universal assistant analysis\n"
+            f"{now.isoformat(timespec='seconds')}\n"
+            f"Selected compound results folder · {selection}\n\n"
+            f"Question\n{question}\n\n"
+            f"{results.display}\n\n"
+            f"Apple Intelligence interpretation\n{answer}\n"
+        )
+        temporary = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w", encoding="utf-8", dir=directory, delete=False,
+                prefix=now.strftime("analysis-%Y%m%dT%H%M%SZ-"), suffix=".partial",
+            ) as stream:
+                temporary = Path(stream.name)
+                stream.write(report)
+            temporary.replace(temporary.with_suffix(".txt"))
+        finally:
+            if temporary is not None:
+                temporary.unlink(missing_ok=True)
+
     def _complete(self, reply):
         self._timer.stop()
         request, self._pending = self._pending, None
@@ -199,7 +228,7 @@ class MacAssistantDialog(QtWidgets.QDialog):
             self.question.setFocus()
         elif request and status == "answer" and isinstance(reply.get("answer"), str) and reply["answer"].strip():
             question, context, _ = request
-            screen, _, results = context
+            screen, selection, results = context
             answer = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", reply["answer"]).strip()
             header = "Interpretation" if results else f'{screen["name"]}\nYou · {question}'
             self.transcript.appendPlainText(f'{header}\n\n{answer}\n')
@@ -207,6 +236,13 @@ class MacAssistantDialog(QtWidgets.QDialog):
             self._previous = {"question": question, "answer": answer[:1800]}
             self.question.clear()
             self.status.setText("Apple Intelligence")
+            if results and self._analysis_directory is not None:
+                try:
+                    self._save_analysis(question, selection, results, answer)
+                except OSError:
+                    self.status.setText("Couldn’t save the analysis. You can copy it from this window.")
+                else:
+                    self.status.setText("Analysis saved. Open it from Help → Saved assistant analyses…")
         else:
             if request == () or status in ("disabled", "not_ready", "unavailable"):
                 self._available = False

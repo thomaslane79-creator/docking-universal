@@ -8,7 +8,7 @@ Docking Universal is a desktop application for rigid-receptor molecular docking.
 
 | Your computer | What to do |
 | --- | --- |
-| **Apple Silicon Mac** | Follow the [Mac installation steps](docs/installation.md#macos-apple-silicon). The guide shows how to install Miniforge, paste the setup commands, and launch from the desktop. |
+| **Apple Silicon Mac** | Follow the [Mac installation steps](docs/installation.md#macos-apple-silicon). Run the included setup command and open the desktop shortcut. Setup supplies Miniforge when needed. |
 | **64-bit Windows PC with an Intel or AMD processor** | Follow the [Windows installation steps](docs/installation.md#windows-64-bit-intel-or-amd). Download and extract the ZIP, then double-click the installer. Setup opens its own window. |
 | **Ubuntu** | Follow the [Ubuntu installation steps](docs/installation.md#ubuntu). The CLI and integration workflow are tested in GitHub Actions. Native desktop and PyMOL verification is still open. |
 

@@ -10,9 +10,9 @@ Choose [Mac](#macos-apple-silicon), [Windows](#windows-64-bit-intel-or-amd), or 
 
 ## macOS (Apple Silicon)
 
-1. Open **Apple menu → About This Mac**. A **Chip** named Apple M1, M2, or another M-series chip is Apple Silicon. This is the desktop configuration used for the beta walkthrough. For other Mac configurations, check the [platform requirements](cross-platform-compatibility.md).
+1. Open **Apple menu → About This Mac** and check for Apple Silicon and macOS 15 or later. This route installs the embedded PyMOL viewer. For other Mac configurations, see the [platform requirements](cross-platform-compatibility.md).
 2. Open **Terminal**. Press **Command–Space**, type **Terminal**, then press **Return**. In Finder, find `install.sh` inside the extracted Docking Universal folder.
-3. In Terminal, type **bash** followed by **one space**. Before pressing Return, drag `install.sh` from Finder into Terminal. Terminal fills in the file path. Press **Return**. This runs the same command as `bash install.sh` from the extracted folder. Setup installs a private Miniforge if Conda is missing. If macOS opens an **Apple Command Line Tools** dialog, click **Install** and leave Terminal open while setup waits.
+3. In Terminal, type **bash** followed by **one space**. Before pressing Return, drag `install.sh` from Finder into Terminal. Terminal fills in the file path. Press **Return**. This runs the same command as `bash install.sh` from the extracted folder. Setup supplies private Miniforge if Conda is missing. The embedded viewer setup also builds a private Qt component with Apple’s Command Line Tools. If macOS asks to install the tools, click **Install**. If setup stops because the compiler is missing, run `xcode-select --install`, wait for it to finish, then repeat the same Docking Universal command.
 4. Wait for **Docking Universal installation completed successfully.** Double-click **Docking Universal** on your desktop. If a shortcut already exists for another copy, setup keeps it and prints **Open this installation from** with the new app’s location. To open that copy, use Finder’s **Go → Go to Folder**, paste the printed path without the final `Docking Universal.app`, and then double-click the app in that folder.
 
 ### Optional on-device assistant
@@ -22,15 +22,19 @@ On macOS 26 or later, enable Apple Intelligence and let the system model finish
 downloading, then use **Help → Ask Docking Universal…** in a study. It can explain
 the current screen, general docking methodology, and where to find study
 outputs. For example, ask about Vina’s limitations or what GNINA rescoring
-means from any workflow screen. Answers use Apple’s model on this Mac, require no separate account,
-and are cleared when the window closes. The app shares selected setting values
-and built-in help with the model. It can only answer in text.
+means from any workflow screen. The assistant uses Apple’s on-device model
+and requires no separate account. General help conversations are cleared when
+the assistant window closes.
 
 In **Results review**, select a compound and use **Ask with results** to add
 its saved cluster summary to a question. The app displays the energy and
 GNINA or consensus leaders and other leading clusters for up to three sites.
-The assistant explains the displayed comparison. Raw docking files and
-coordinates stay outside the assistant.
+The assistant explains the displayed comparison. Each completed results-based
+answer is saved as a separate text file under `assistant-analyses` in the
+study’s app data directory. Use **Help → Saved assistant analyses…** to open
+that folder. Each file records the selected results folder, question, saved
+cluster summary, and interpretation. Raw docking files and coordinates stay
+outside the assistant.
 
 **Help → Current screen help…** and the in-line **Explain…** links work on every
 platform, including when the optional helper or system model is unavailable.
@@ -48,7 +52,17 @@ If you use `git clone`, install [Git for Windows](https://gitforwindows.org/) be
    "%LOCALAPPDATA%\DockingUniversalPreview\bin\docking-universal.cmd" desktop
    ```
 
-The Windows build is a research preview. An existing or partial installation is kept when setup refuses to overwrite its folder. If that happens, save the error and ask the person who sent the beta for help with a separate destination. The same applies if setup asks for a manager folder without spaces or non-ASCII characters. [Windows platform details](cross-platform-compatibility.md)
+For a retry or a second installation, use a new destination. Open PowerShell
+in the extracted folder and run:
+
+```powershell
+.\install-windows.cmd -Destination "$env:LOCALAPPDATA\DockingUniversalPreview-2"
+```
+
+Use a different suffix for another attempt. Setup keeps existing installations.
+If the desktop shortcut already points to another copy, open
+`bin\docking-universal.cmd` with the `desktop` argument from the new installation.
+[Windows platform details](cross-platform-compatibility.md)
 
 ### Windows Git route
 
@@ -114,46 +128,21 @@ with Tk as a fallback; macOS opens Finder initially at the front Finder folder.
 Headless Linux falls back to a path prompt. Supplying `--out` bypasses all
 automatic folder selection.
 
-For manual installation, create all five environments and install the public
-command into the active main environment:
+#### Update an installation
 
-```bash
-conda env create -f environment.yml
-conda env create -f environments/vina.yml
-conda env create -f environments/qvinaw.yml
-conda env create -f environments/gui-next.yml
-conda env create -f environments/pymol-next.yml
-conda activate docking-universal
-make install-conda
-docking-universal check-install --full
-```
+For a ZIP install, download and extract the new build and run its `install.sh`.
+For a Git checkout, update the checkout and run `bash install.sh` again. The Mac
+and Ubuntu installer updates the declared environments, refreshes the launcher,
+and reruns its installation checks. Close and reopen the desktop after setup.
+For Windows updates, use the new-destination steps above.
 
-`make install-conda` uses the active `CONDA_PREFIX`; it fails rather than guessing when no Conda environment is active. It also refreshes the outer Conda launcher so `docking-universal desktop` continues to route through the dedicated PyQt6 environment after an update. The installed command and its private helpers remain relocatable within that environment.
+Developers with an already provisioned runtime can refresh application files
+with `make install-conda` from the active `docking-universal` environment. Use
+`install.sh` for a first install or to refresh scientific and viewer dependencies.
 
-Application-file corrections do not require rebuilding scientific environments.
-The [2026-10-22 Mac GUI/report synchronization](mac-gui-documentation-sync.md)
-updated only four backed-up application files and preserved dependencies,
-registered desktop Python, settings and studies. Restart the desktop after an
-application-code update. Completed reports are not silently regenerated.
-
-The [2026-10-23 cohort repair deployment](software-defect-repairs-20261023.md)
-similarly updates only 20 backed-up application files, including the qualitative
-clustering controls. Dependencies, engine registrations, saved scientific
-choices and existing reports remain unchanged. This bounded local Mac update
-is not fresh Windows/Linux acceptance of the changed code.
-
-`make install-conda` installs the Docking Universal files; it does not independently install or change scientific packages. A new environment created from `environment.yml` receives PDBFixer 1.11 and its OpenMM dependency automatically. It also receives CCTBX for the Vina/Meeko Reduce2 receptor-hydrogen route. Docking Universal now includes a roughly 650 KB, history-free GeoStd core for ordinary protein residues; a multi-gigabyte Git clone is not required for that route. A deposited modified polymer residue absent from that core requires either an explicitly approved, pinned per-component download or a complete offline library. Retained non-polymers such as cofactors and metals are preserved but do not trigger a GeoStd download merely because they are present; their downstream compatibility remains subject to the explicit receptor-preparation review. The per-component request shares the listed public component identifier and ordinary connection metadata with GitHub, never coordinates or docking results; see [Data privacy](data-privacy.md). Developers may still override the library with `DOCKING_UNIVERSAL_GEOSTD=/path/to/geostd`. To update an existing Docking Universal environment after pulling this release, run:
-
-```bash
-conda activate docking-universal
-conda env update -f environment.yml --prune
-make install-conda
-docking-universal check-install
-```
-
-The final check reports whether PDBFixer is available. The strict Meeko path remains first, but PDBFixer must be installed so the documented automatic repair path is available when a receptor needs it.
-
-No manual activation is required for normal package use. If an engine is not already on `PATH`, Docking Universal automatically looks for `vina` in `docking-universal-vina` or `qvinaw` in `docking-universal-qvinaw`.
+GNINA and Boltz-2 are optional external runtimes. The standard installer sets up
+Vina and QuickVina-W. See the [pose ranking setup](../README.md#what-you-can-do)
+for GNINA and Boltz-2 requirements.
 
 An installed copy can run validation from any writable directory without manual Conda activation:
 
