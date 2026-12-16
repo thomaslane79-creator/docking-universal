@@ -152,7 +152,11 @@ def _related_ligands_in_box(state, candidate):
                     continue
         state._related_ligand_box_index = index
     result = []
+    obstruction_ids = {row.get('source_ligand_id') for row in
+                       (candidate.get('evidence') or {}).get('obstruction_only_observations') or []}
     for bounds, path, digest, mtime, observation in index:
+        if observation.get('source_ligand_id') in obstruction_ids:
+            continue
         if not all(low >= geometry['center_' + axis] - geometry['size_' + axis] / 2 and
                    high <= geometry['center_' + axis] + geometry['size_' + axis] / 2
                    for (low, high), axis in zip(bounds, 'xyz')):

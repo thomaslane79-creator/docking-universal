@@ -434,8 +434,8 @@ def _project_contact_evidence(state):
     return result
 
 
-def project_pending_site_review(state):
-    """Read-only projection, also reused inside the explicit approval write."""
+def _group_pending_site_review(state):
+    """Project related candidates onto their existing selectable boxes."""
     decisions = [d for d in state.pending_decisions if d.kind == 'select_pockets']
     if not decisions or state.selected_pocket_ids:
         return state
@@ -546,6 +546,131 @@ def project_pending_site_review(state):
         decision.detected = f'{len(candidates)} candidate docking regions are available'
         decision.payload['candidate_ids'] = [c['id'] for c in candidates]
     return result
+
+
+def _project_obstructing_overlay_sites(state):
+    """Keep an obstructing overlay with the predicted site it overlaps."""
+    from .services.molecule_inspection import possible_ligand_conformation
+    from .services.pocket_review import candidate_with_input_ligand_evidence
+
+    candidates = state.workflow_data.get('pocket_candidates') or []
+    ligand_sites = [
+        row for row in candidates
+        if (evidence := row.get('evidence') or {}).get('kind') == 'ligand_defined'
+        and not any(evidence.get(key) for key in ('source', 'site_group', 'reviewed_incomplete_reference'))
+        and (evidence.get('conformational_site_evidence') or {}).get('status') == 'conformationally_incompatible'
+    ]
+    if not ligand_sites:
+        return state
+    artifacts = {a.id: a for a in state.artifacts}
+
+    def verified_box(candidate):
+        try:
+            return _verified_geometry(artifacts[candidate['box_artifact_id']])
+        except (OSError, KeyError, ValueError):
+            return None
+
+    def input_ligand_sha(candidate):
+        projected = candidate_with_input_ligand_evidence(
+            state, candidate, boundary_tolerance=0., include_box_related=False)
+        local = (projected['evidence'].get('input_ligand_evidence') or {})
+        return local.get('ligand_sha256') if local.get('all_heavy_atoms_inside') else None
+
+    predictions = []
+    for candidate in candidates:
+        group = (candidate.get('evidence') or {}).get('site_group') or {}
+        for member in group.get('members') or [candidate]:
+            if not re.fullmatch(r'P\d+', member['id']):
+                continue
+            box = verified_box(member)
+            bound_sha = input_ligand_sha(member) if box else None
+            if bound_sha and (member is candidate or input_ligand_sha(candidate) == bound_sha):
+                predictions.append((candidate['id'], member['id'], _frame(member), box, bound_sha))
+    if not predictions:
+        return state
+
+    removed = set()
+    overlays = {}
+    comparisons = {}
+    for candidate in ligand_sites:
+        evidence = candidate['evidence']
+        related = evidence.get('experimental_ligand_evidence') or {}
+        observations = related.get('observations') or []
+        if not observations or (related.get('supporting_components') or {}).get('observations'):
+            continue
+        source_ids = {row.get('source_ligand_id') for row in observations}
+        conformation = evidence['conformational_site_evidence']
+        clashes = []
+        for row in conformation.get('observations') or []:
+            ligands = [ligand for ligand in row.get('ligands') or []
+                       if ligand.get('consistent_with_side_chain_occlusion')
+                       and ligand.get('source_ligand_id') in source_ids]
+            if ligands:
+                clashes.append({**row, 'ligands': ligands})
+        if None in source_ids or source_ids != {ligand['source_ligand_id']
+                                               for row in clashes for ligand in row['ligands']}:
+            continue
+        geometry = verified_box(candidate)
+        bound_sha = input_ligand_sha(candidate) if geometry else None
+        if not bound_sha:
+            continue
+        verified = [ligand for ligand in candidate_ligands(state, candidate, geometry).values()
+                    if ligand['observation'].get('source_ligand_id') in source_ids]
+        if len(verified) != len(observations):
+            continue
+        centers = [tuple(sum(axis) / len(axis) for axis in zip(*ligand['points'])) for ligand in verified]
+        matching = [(target, pocket) for target, pocket, frame, box, digest in predictions
+                    if target != candidate['id'] and frame == _frame(candidate) and digest == bound_sha
+                    and ligand_fits(centers, box)]
+        # A shared bound ligand and a unique predicted region are both required.
+        if len(matching) != 1:
+            continue
+        target, pocket = matching[0]
+        removed.add(candidate['id'])
+        overlays.setdefault(target, []).extend(
+            {**row, 'evidence_role': 'obstructing_overlay', 'original_evidence_site': candidate['id'],
+             'source_box_artifact_id': candidate['box_artifact_id'], 'predicted_pocket': pocket}
+            for row in observations)
+        comparisons.setdefault(target, []).extend(clashes)
+    if not removed:
+        return state
+
+    result = copy.copy(state)
+    result.workflow_data = dict(state.workflow_data)
+    result.workflow_data['pocket_candidates'] = retained = []
+    for candidate in candidates:
+        identity = candidate['id']
+        if identity in removed:
+            continue
+        if identity in overlays:
+            evidence = {**candidate['evidence'], 'obstruction_only_observations': overlays[identity]}
+            existing = evidence.get('conformational_site_evidence') or {}
+            evidence['conformational_site_evidence'] = possible_ligand_conformation({
+                **existing, 'status': 'conformationally_incompatible',
+                'observations': list(existing.get('observations') or []) + comparisons[identity],
+                'box_decision_warning': 'A transferred ligand clashes with the current receptor near this pocket.',
+            })
+            candidate = {**candidate, 'evidence': evidence}
+        retained.append(candidate)
+    if source := result.workflow_data.get('pocket_review_source'):
+        result.workflow_data['pocket_review_source'] = {**source, 'candidate_count': len(retained)}
+    result.decisions = copy.deepcopy(state.decisions)
+    for decision in result.pending_decisions:
+        if decision.kind == 'select_pockets':
+            decision.options = tuple(option for option in decision.options if option.value not in removed)
+            if decision.maximum_selections is not None:
+                decision.maximum_selections = min(decision.maximum_selections, len(decision.options))
+            decision.detected = f'{len(decision.options)} candidate docking regions are available'
+            decision.payload['candidate_ids'] = [option.value for option in decision.options]
+    return result
+
+
+def project_pending_site_review(state):
+    """Show authoritative pending choices for both presentation and approval."""
+    projected = _group_pending_site_review(state)
+    if not projected.selected_pocket_ids and any(d.kind == 'select_pockets' for d in projected.pending_decisions):
+        return _project_obstructing_overlay_sites(projected)
+    return projected
 
 
 def site_review_presentation(state):

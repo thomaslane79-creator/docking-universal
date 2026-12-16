@@ -63,7 +63,7 @@ class EvidenceText(QtWidgets.QPlainTextEdit):
         warning = has_obstruction_warning(conformation)
         heading = f"!  {summary}" if warning else summary
         brief = (
-            "Side-chain overlap only; not proof of flexibility."
+            conformation.get('obstruction_overlay_summary') or "Side-chain overlap only; not proof of flexibility."
             if conformation.get("status") == "conformationally_incompatible" else
             "This does not validate the docking site."
             if conformation.get("status") == "reviewed_no_geometric_incompatibility" else
@@ -575,7 +575,9 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
         self.supporting_toggle.setVisible(bool(supporting))
         # Source-group observations outside this exact docking box are not
         # evidence for the box. Their provenance remains in site details.
-        observations = local_possible + related_possible + (supporting if self.supporting_toggle.isChecked() else [])
+        obstructing_overlays = evidence.get('obstruction_only_observations') or []
+        observations = (local_possible + related_possible + obstructing_overlays
+                        + (supporting if self.supporting_toggle.isChecked() else []))
         local_count = len(local_possible) + max(0, int(local.get('observation_count') or 0) - len(local_all))
         related_count = len(related_possible) + max(0, int(experimental.get('observation_count') or 0) - len(related_primary))
         from ..pocket_metadata import candidate_display_label
@@ -633,6 +635,13 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
                                   self.note.details_text + '\n\n' + site_group_summary(group))
         from ..services.molecule_inspection import possible_ligand_conformation
         conformation = possible_ligand_conformation(evidence.get("conformational_site_evidence") or {})
+        if obstructing_overlays:
+            names = list(dict.fromkeys(f"{row.get('entry', '')} / {row.get('ligand', '')}"
+                                       for row in obstructing_overlays))
+            label = ', '.join(names[:2])
+            if len(names) > 2:
+                label += f' and {len(names) - 2} more'
+            conformation = {**conformation, 'obstruction_overlay_summary': f'Transferred overlay clashes: {label}.'}
         self._conformation = conformation
         self.obstruction_details_button.setEnabled(bool(conformation))
         if self._obstruction_details_window is not None:
@@ -657,6 +666,11 @@ class PocketEvidencePanel(QtWidgets.QScrollArea):
                 cell = (numeric_cell(item.get(numeric_fields[column - 3]), str(value)) if column >= 3
                         else QtWidgets.QTableWidgetItem(str(value)))
                 role = item.get('evidence_role')
+                if role == 'obstructing_overlay':
+                    cell.setToolTip(f"Overlay from {item['original_evidence_site']} flagged under "
+                                    f"{item['predicted_pocket']} because it overlaps receptor side chains.")
+                    if column == 0:
+                        cell.setText('Obstructing overlay')
                 if role == 'input ligand inside docking box; not proof of a predicted pocket':
                     cell.setToolTip('This ligand is present in the input structure and fits in this docking box. '
                                     'Box containment alone does not establish that it occupies a predicted pocket.')

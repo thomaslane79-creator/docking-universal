@@ -16,6 +16,49 @@ from docking_universal.state import JsonStudyStore
 os.environ.setdefault('QT_QPA_PLATFORM', 'offscreen')
 
 class PocketSiteTests(unittest.TestCase):
+    def test_clashing_ligand_box_is_flagged_under_the_existing_predicted_site(self):
+        from docking_universal.pocket_metadata import candidate_display_label
+
+        state = self.pending([('P1', (0., 0., 0.), 26), ('B1', (-1., 0., 0.), 26),
+                              ('L3', (6., 0., 0.), 26), ('L4', (-6., 0., 0.), 26),
+                              ('L5', (10., 0., 0.), 26)], ligand=(-1., 1.))
+        residue = {'name': 'ALA', 'number': '1', 'chain': 'A'}
+        for identity, coordinates, clashing in (
+                ('L3', (9., 14.), True), ('L4', (-15., -10.), False), ('L5', (16., 23.), True)):
+            self.related_ligand(state, identity, coordinates)
+            source = next(c for c in state.workflow_data['pocket_candidates'] if c['id'] == identity)
+            evidence = source['evidence']
+            evidence.pop('detector')
+            evidence.pop('score')
+            evidence['kind'] = 'ligand_defined'
+            if clashing:
+                ligand = evidence['experimental_ligand_evidence']['observations'][0]
+                evidence['conformational_site_evidence'] = {
+                    'status': 'conformationally_incompatible',
+                    'observations': [{'residue': residue, 'ligands': [
+                        {**ligand, 'consistent_with_side_chain_occlusion': True}]}],
+                }
+        self.store.save(state)
+        saved = self.store.load('sites')
+        projected = site_review_presentation(saved)
+        candidates = projected.workflow_data['pocket_candidates']
+        self.assertEqual([candidate_display_label(c) for c in candidates], ['P1', 'L4', 'L5'])
+        self.assertEqual([o.value for o in projected.pending_decisions[0].options], ['B1', 'L4', 'L5'])
+        pocket = candidates[0]
+        self.assertEqual(pocket['box_artifact_id'], 'B1')
+        overlays = pocket['evidence']['obstruction_only_observations']
+        self.assertEqual([(row['original_evidence_site'], row['predicted_pocket']) for row in overlays],
+                         [('L3', 'P1')])
+        self.assertEqual(pocket['evidence']['conformational_site_evidence']['occluding_residues'], [residue])
+        with self.assertRaises(ValueError):
+            self.controller.resolve_decision('sites', 'choose', ('L3',), actor='reviewer')
+        self.assertEqual(self.store.load('sites').to_dict(), saved.to_dict())
+        self.controller.resolve_decision('sites', 'choose', ('B1',), actor='reviewer')
+        approved = self.store.load('sites')
+        regions, _ = approved_regions_from_study(approved)
+        self.assertEqual(regions[0]['box_sha256'], next(a.sha256 for a in saved.artifacts if a.id == 'B1'))
+        self.assertEqual(approved.selected_pocket_ids, ['B1'])
+
     def test_reopened_review_hides_an_off_receptor_ligand_site_and_rejects_old_choice(self):
         state = self.pending([('P1', (0., 0., 0.), 26), ('L1', (40., 0., 0.), 26),
                               ('L2', (80., 0., 0.), 26)])

@@ -1855,13 +1855,20 @@ class DesktopWorkspaceTests(unittest.TestCase):
         from docking_universal.gui.qt import QtWidgets
         from docking_universal.gui.pocket_evidence import PocketEvidencePanel
         panel = PocketEvidencePanel()
-        panel.set_candidate({'id': 'P1', 'evidence': {'conformational_site_evidence': {
+        panel.set_candidate({'id': 'P1', 'evidence': {'obstruction_only_observations': [{
+            'entry': '2R5P', 'ligand': 'MK1', 'aligned_ligand_pdb': 'overlay.pdb',
+            'evidence_role': 'obstructing_overlay', 'original_evidence_site': 'L3', 'predicted_pocket': 'P1',
+        }], 'conformational_site_evidence': {
             'status': 'conformationally_incompatible',
             'occluding_residues': [{'name': 'ASP', 'chain': 'A', 'number': '30'}],
             'observations': [{'residue': {'name': 'ASP', 'chain': 'A', 'number': '30'}, 'ligands': [{
                 'source_ligand_id': '2R5P/MK1/B/902', 'consistent_with_side_chain_occlusion': True,
                 'current_side_chain_minimum_distance_angstrom': 1.75,
                 'bound_side_chain_minimum_distance_angstrom': 2.5}]}]}}})
+        self.assertIn('Transferred overlay clashes: 2R5P / MK1.', panel.warning.toPlainText())
+        self.assertEqual(panel.table.item(0, 0).text(), 'Obstructing overlay')
+        self.assertIn('0 observations', panel.heading.text())
+        self.assertIn('flagged under P1', panel.table.item(0, 0).toolTip())
         self.assertIsNone(panel._obstruction_details_window)
         panel.obstruction_details_button.click()
         dialog = panel._obstruction_details_window

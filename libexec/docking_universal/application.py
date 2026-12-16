@@ -292,6 +292,7 @@ class StudyController:
         self.store.save(state)
 
         if automation:
+            decision = self.get_decision(study_id, decision.id)
             selections = automation.selection_for(decision)
             if selections is not None:
                 self.resolve_decision(
