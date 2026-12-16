@@ -185,7 +185,7 @@ The installer handles the compiled dependencies for these runtimes.
 | Receptor preparation | Meeko, PDBFixer, optional ADFRsuite | Meeko assigns docking atom types and writes PDBQT. PDBFixer can repair eligible side chains before another Meeko attempt. ADFRsuite is a separately installed compatibility backend. |
 | Ligand preparation | RDKit, MolScrub, Meeko, Open Babel | RDKit handles molecular graphs and starting conformers. MolScrub enumerates pH-dependent chemical states. Meeko generates ligand PDBQT, and Open Babel supports format conversion. |
 | Pocket discovery | P2Rank, fpocket | Automatic selection prefers P2Rank when available. P2Rank runs on Java. fpocket is an alternative on supported platforms. |
-| Docking search | AutoDock Vina, QuickVina-W, optional AutoDock-GPU | Vina is the default search engine. QuickVina-W is a separate engine. The optional Mac AutoDock-GPU build uses AD4 scoring. |
+| Docking search | AutoDock Vina, QuickVina-W, optional AutoDock-GPU | Vina is the default search engine. QuickVina-W is a separate engine. AutoDock-GPU is an experimental Mac option for AD4 scoring. |
 | Pose ranking | Optional GNINA, optional Boltz-2 | GNINA can rerank saved Vina poses. The combined mode adds proposals from Boltz-2 and scores them with GNINA. These runtimes are installed separately. |
 | Pose and interaction analysis | RDKit, NumPy, SciPy, PLIP | Docking Universal groups poses by symmetry-aware heavy-atom RMSD. PLIP identifies contacts for the 2D and 3D views. |
 | Interactive review and images | PyQt6, PyMOL, RDKit, local browser renderer | Qt supplies the desktop. PyMOL displays and renders structures. RDKit draws standalone ligands. The local PoseEdit-style renderer uses Node and a local browser for interaction diagrams. |
@@ -196,7 +196,7 @@ The installer uses the [scientific environment](../environment.yml),
 [PyMOL companion environment](../environments/pymol-next.yml).
 [Vina](../environments/vina.yml) and [QuickVina-W](../environments/qvinaw.yml)
 have separate environments. Windows setup omits fpocket.
-[Preparation details](#preparation-backends) · [Optional ranking setup](../README.md#what-you-can-do)
+[Preparation details](#preparation-backends) · [Optional ranking setup](../README.md#what-you-can-do) · [Advanced AutoDock-GPU setup](ad4-gpu-guide.md)
 
 ## Why the docking engines have small separate environments
 
@@ -319,27 +319,6 @@ An earlier installed-copy problem prevented the PDBFixer helper from being found
 Meeko 0.7.1 is the primary preparation backend in the declared environment. Backend changes can affect atom typing, protonation, charge assignment, and therefore scientific results; Docking Universal records the backend and version used. The ADFRsuite route is a narrow compatibility fallback and must not be assumed scientifically equivalent to Meeko without target-specific review and control evidence.
 
 ## Verification performed
-
-### Optional experimental AD4 GPU engine
-
-Vina remains the default and the normal installer does not require a GPU.
-The optional AutoDock-GPU adapter shares the regular GUI, protocol and report
-pipeline, but needs a separately accepted native runtime. The current local
-acceptance covers only the pinned, patched Apple-Silicon OpenCL build; this does
-not install or certify a Windows/Linux GPU binary. Do not register an arbitrary
-upstream build as if it had passed the Mac checks.
-
-On Apple-Silicon macOS 26.2+, `bash install.sh --with-gpu` now installs that
-exact accepted build together with AutoGrid and a prefix-local descriptor.
-See [packaging and fresh-install validation](mac-runtime-packaging.md).
-
-After an accepted runtime is configured, restart the desktop and choose
-**Finalize protocol → Docking program → AutoDock-GPU (AD4, experimental)**.
-Use its **?** button or **Settings guide…** for the offline learning explanation.
-An existing Vina protocol cannot switch engines; make an explicitly exploratory
-AD4 protocol. Supported inputs, runtime configuration and cross-platform plans
-are explained in the [AD4 guide](ad4-gpu-guide.md); the actual local deployment
-and recoverable backups are recorded in [integration acceptance](ad4-gpu-integration.md).
 
 ### Existing representative-data checks
 

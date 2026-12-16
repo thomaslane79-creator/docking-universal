@@ -52,7 +52,6 @@ installation. The run uses local single-sequence inference without an online
 alignment service. Choose the method in **Pose ranking** after previewing the
 screening workload, or use `--pose-ranking consensus` from the command line.
 [GNINA documentation](https://github.com/gnina/gnina) · [Boltz prediction documentation](https://github.com/jwohlwend/boltz/blob/main/docs/prediction.md)
-- **Choose an engine.** AutoDock Vina is the default. QuickVina-W is available as a separate engine. The optional Apple Silicon AutoDock-GPU route is experimental and uses AD4 scoring. [Engine and GPU guide](docs/ad4-gpu-guide.md)
 
 ## Validation and scope
 
