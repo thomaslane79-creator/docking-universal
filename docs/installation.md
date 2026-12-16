@@ -36,6 +36,14 @@ that folder. Each file records the selected results folder, question, saved
 cluster summary, and interpretation. Raw docking files and coordinates stay
 outside the assistant.
 
+**Dock reference ligand…** in Results review starts a separate local docking run.
+Select a scored result and choose a retained experimental ligand from the same
+docking region. The run uses the original receptor, search box, and protocol
+settings. The saved comparison includes both docking scores and checks whether
+the lowest-energy reference pose recovers the experimental position and PLIP
+contacts. Output goes into its own folder under **Saved assistant analyses…**.
+This action is available without the optional assistant.
+
 **Help → Current screen help…** and the in-line **Explain…** links work on every
 platform, including when the optional helper or system model is unavailable.
 

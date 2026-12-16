@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 import subprocess
+import tempfile
 import threading
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
@@ -1089,6 +1090,7 @@ if QtWidgets is not None:
             self._add_study_report_choices(self.open_screen_report_button.menu())
             self.dock_more_button.clicked.connect(self._dock_more_compounds)
             self.choose_run_reports_button.clicked.connect(self.choose_run_reports)
+            panel.dock_reference_button.clicked.connect(self._dock_reference_ligand)
             self.open_pose_session_button.clicked.connect(self.open_selected_pose_session)
             self.sync_pose_button.clicked.connect(self.sync_selected_pose_to_pymol)
             self.open_interaction_diagram_button.clicked.connect(
@@ -1230,6 +1232,106 @@ if QtWidgets is not None:
                 item.data(QtCore.Qt.ItemDataRole.UserRole) or {}
                 for row in range(table.rowCount()) if (item := table.item(row, 0)) is not None
             )
+
+        def _dock_reference_ligand(self) -> None:
+            from ..services.reference_dock import make_plan
+
+            title = "Dock reference ligand"
+            try:
+                if getattr(self.session, "reference_dock_process", None) is not None:
+                    raise ValueError("A reference-ligand comparison is already running for this study.")
+                active = self.store.load(self.study_id).active_job
+                if (active and active.status.value == "running") or getattr(self, "_stage_submission_in_progress", False):
+                    raise ValueError("Wait for the active scientific job to finish before docking the reference.")
+                compound = self._selected_screening_compound()
+                selection = self.session.selection
+                if not compound or selection.compound != str(compound.resolve()) or not selection.analysis_root:
+                    raise ValueError("Select a screened pose or a cluster in Results review.")
+                pose_id = selection.pose_id
+                if pose_id is None:
+                    rows = self.cluster_comparison.selectionModel().selectedRows()
+                    if len(rows) != 1:
+                        raise ValueError("Select one cluster or one pose for the comparison.")
+                    row = self.cluster_comparison.item(rows[0].row(), 0).data(QtCore.Qt.ItemDataRole.UserRole)
+                    pose_id = row.get("review_pose_id") or row.get("vina_pose_id")
+                    if not pose_id:
+                        from ..services.pose_interactions import read_pose_inventory
+                        poses = read_pose_inventory(Path(selection.analysis_root))
+                        pose = min((item for item in poses if item.cluster_id == selection.cluster_id
+                                    and item.energy_kcal_per_mol is not None),
+                                   key=lambda item: (item.energy_kcal_per_mol, item.pose_id), default=None)
+                        pose_id = pose.pose_id if pose else None
+                plan, options = make_plan(compound, Path(selection.analysis_root), pose_id, self.state)
+                python = getattr(self.host_client, "python_executable", None)
+                if not python:
+                    raise ValueError("The scientific Python host is unavailable.")
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                QtWidgets.QMessageBox.information(self, title, str(exc))
+                return
+
+            label, accepted = QtWidgets.QInputDialog.getItem(
+                self, title,
+                f"Choose an experimental ligand in {plan['site_label']}. "
+                f"The comparison uses screened pose {plan['pose_id']} "
+                f"({plan['score']['energy_kcal_per_mol']:.2f} kcal/mol) and the same docking settings.",
+                [option["label"] for option in options], editable=False,
+            )
+            if not accepted:
+                return
+            try:
+                self._assistant_analysis_directory.mkdir(parents=True, exist_ok=True)
+                directory = Path(tempfile.mkdtemp(prefix="reference-dock-", dir=self._assistant_analysis_directory))
+                request = directory / "request.json"
+                plan["reference"] = next(option for option in options if option["label"] == label)
+                request.write_text(json.dumps(plan, indent=2) + "\n")
+            except OSError as exc:
+                QtWidgets.QMessageBox.warning(self, title, str(exc))
+                return
+            process = QtCore.QProcess(self)
+            environment = QtCore.QProcessEnvironment()
+            for name, value in self.host_client._environment().items():
+                environment.insert(name, value)
+            process.setProcessEnvironment(environment)
+            process.setProcessChannelMode(QtCore.QProcess.ProcessChannelMode.MergedChannels)
+            process.setStandardOutputFile(str(directory / "worker.log"))
+            self.session.reference_dock_process = process
+            button = self.results_review_panel.dock_reference_button
+            button.setEnabled(False)
+            self.statusBar().showMessage(f"Docking reference ligand {label}…")
+
+            def finished(code):
+                if self.session.reference_dock_process is not process:
+                    return
+                self.session.reference_dock_process = None
+                button.setEnabled(True)
+                process.deleteLater()
+                report = directory / "comparison.md"
+                if code == 0 and report.is_file():
+                    self.statusBar().showMessage("Reference ligand comparison saved", 15000)
+                    dialog = QtWidgets.QDialog(self)
+                    dialog.setWindowTitle(title)
+                    dialog.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
+                    layout = QtWidgets.QVBoxLayout(dialog)
+                    summary = QtWidgets.QTextBrowser(dialog)
+                    summary.setMarkdown(report.read_text(encoding="utf-8"))
+                    layout.addWidget(summary)
+                    folder = QtWidgets.QPushButton("Open analysis folder", dialog)
+                    folder.clicked.connect(lambda: self._open_path(directory))
+                    layout.addWidget(folder)
+                    dialog.resize(560, 440)
+                    dialog.show()
+                else:
+                    self.statusBar().showMessage("Reference ligand comparison could not complete", 15000)
+                    error = directory / "error.txt"
+                    detail = error.read_text(encoding="utf-8").strip() if error.is_file() else "The reference calculation did not finish."
+                    QtWidgets.QMessageBox.warning(self, title, f"{detail}\n\nDetails in {directory / 'worker.log'}")
+
+            process.finished.connect(lambda code, _status: finished(code))
+            process.errorOccurred.connect(
+                lambda error: finished(-1) if error == QtCore.QProcess.ProcessError.FailedToStart else None
+            )
+            worker = Path(__file__).resolve().parents[2] / "docking-universal-reference-dock.py"
+            process.start(str(python), [str(worker), "--request", str(request)])
 
         def _open_screen_help(self) -> None:
             from .explanations import ExplanationWindow
@@ -4748,6 +4850,9 @@ if QtWidgets is not None:
             self._update_screening_controls()
 
         def start_screening(self) -> None:
+            if getattr(self.session, "reference_dock_process", None) is not None:
+                self.statusBar().showMessage("Wait for the reference ligand comparison before starting another docking run.")
+                return
             if not self.host_controller.available or not self._screening_plan or getattr(self, '_starting_screening', False):
                 return
             payload = {
@@ -4797,6 +4902,9 @@ if QtWidgets is not None:
             task.start(lambda: self.host_controller.start_screening(payload, revision))
 
         def _start_screening_retry_async(self):
+            if getattr(self.session, "reference_dock_process", None) is not None:
+                self.statusBar().showMessage("Wait for the reference ligand comparison before restarting docking.")
+                return
             if not self.host_controller.available or getattr(self, '_starting_screening', False):
                 return
             from .ligand_library_panel import LibraryReadTask
@@ -7434,6 +7542,10 @@ if QtWidgets is not None:
                 self.workspace_controller.closed()
 
         def closeEvent(self, event) -> None:
+            if getattr(self, "session", None) and getattr(self.session, "reference_dock_process", None) is not None:
+                self.statusBar().showMessage("Wait for the reference ligand comparison to finish before closing.")
+                event.ignore()
+                return
             if getattr(self, '_pocket_approval_pending', False):
                 self.statusBar().showMessage('Docking regions are still saving. Wait for the save before closing.')
                 event.ignore()

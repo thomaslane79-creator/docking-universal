@@ -18,6 +18,18 @@ from docking_universal.state import JsonStudyStore
 
 @unittest.skipIf(QT_IMPORT_ERROR is not None, "selected Qt 6 binding is unavailable")
 class DesktopWorkspaceTests(unittest.TestCase):
+    def test_reference_dock_reports_missing_scientific_host_without_starting_a_worker(self):
+        from docking_universal.gui.qt import QtWidgets
+
+        compound = self.root / "screened"
+        self.window.session.select_pose(compound, compound / "pose_analysis", 1, 1)
+        with patch.object(self.window, "_selected_screening_compound", return_value=compound), \
+                patch("docking_universal.services.reference_dock.make_plan", return_value=({}, [])), \
+                patch.object(QtWidgets.QMessageBox, "information") as notice:
+            self.window.results_review_panel.dock_reference_button.click()
+        self.assertIn("scientific Python host is unavailable", notice.call_args.args[2])
+        self.assertFalse(self.window._assistant_analysis_directory.exists())
+
     def test_current_screen_help_excludes_private_study_fields(self):
         from docking_universal.gui.qt import QtGui
 

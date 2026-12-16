@@ -63,6 +63,7 @@ def main():
     parser.add_argument("--receptor-pdb", type=Path, help="coordinate receptor used for clustering, PLIP, and PyMOL")
     parser.add_argument("--box", type=Path, help="override stored box path; hash must still match")
     parser.add_argument("--boxes", type=Path, nargs="+", help="one or more explicit exploratory docking boxes")
+    parser.add_argument("--site-number", type=int, help="run only this numbered site from the locked protocol")
     parser.add_argument("--engine-command")
     parser.add_argument("--engine-env")
     parser.add_argument("--protocol-source-name", help=argparse.SUPPRESS)
@@ -91,6 +92,8 @@ def main():
     parser.add_argument("--skip-tautomers", action="store_true")
     parser.add_argument("--charge-model", default="gasteiger")
     args = parser.parse_args()
+    if args.site_number is not None and (not args.protocol or args.box or args.boxes):
+        parser.error("--site-number requires a locked protocol with no box override")
 
     ligand = args.ligand.expanduser().resolve()
     if not ligand.is_file():
@@ -170,6 +173,11 @@ def main():
                 })
         else:
             boxes = [{"site_number": 1, "box": box, "box_sha256": protocol["locked_inputs"]["box_sha256"]}]
+        if args.site_number is not None:
+            boxes = [region for region in boxes if int(region["site_number"]) == args.site_number]
+            if len(boxes) != 1:
+                raise SystemExit(f"Locked protocol does not contain exactly one site {args.site_number}")
+            box = Path(boxes[0]["box"])
         if not args.receptor_pdb and protocol.get("locked_inputs", {}).get("receptor_pdb"):
             args.receptor_pdb = resolve_locked_path(
                 protocol_path, protocol["locked_inputs"]["receptor_pdb"]
@@ -318,6 +326,7 @@ def main():
     site_roots = []
     for region in boxes:
         site_number = int(region["site_number"])
+        site_progress = f"{site_number} ({len(boxes)} selected)" if args.site_number is not None else f"{site_number}/{len(boxes)}"
         site_root = out if len(boxes) == 1 else out / f"site_{site_number}"
         site_roots.append((site_number, site_root, Path(region["box"])))
         for seed in seeds:
@@ -337,7 +346,7 @@ def main():
                 command += ["--engine-command", args.engine_command]
             if args.engine_env:
                 command += ["--engine-env", args.engine_env]
-            feedback('docking', f'Docking site {site_number}/{len(boxes)}, repeat {seeds.index(seed) + 1}/{len(seeds)} (seed {seed})…')
+            feedback('docking', f'Docking site {site_progress}, repeat {seeds.index(seed) + 1}/{len(seeds)} (seed {seed})…')
             run(command)
             scores = docking.parent / "scores.csv"
             run([cli, "collect", docking, "--out", scores])
@@ -395,7 +404,8 @@ def main():
     if args.analysis != "none":
       for site_number, site_root, site_box in site_roots:
         analysis = site_root / "pose_analysis"
-        feedback('clustering', f'Grouping similar docked poses for site {site_number}/{len(boxes)}…')
+        site_progress = site_number if args.site_number is not None else f"{site_number}/{len(boxes)}"
+        feedback('clustering', f'Grouping similar docked poses for site {site_progress}…')
         run([
             cli, "cluster-poses", "--docking-root", site_root,
             "--ligand-work", prep / "ligand_work", "--engine", engine,
@@ -404,7 +414,7 @@ def main():
             "--representatives", args.representatives, "--mk-export", args.mk_export,
         ])
         if ranking_method != "engine":
-            feedback('gnina', f'Rescoring Vina poses with GNINA for site {site_number}/{len(boxes)}…')
+            feedback('gnina', f'Rescoring Vina poses with GNINA for site {site_progress}…')
             ranking = rescore(analysis, receptor, gnina)
             scored = {"site": site_number, "method": "gnina", "status": ranking["status"]}
             if ranking["status"] == "failed":

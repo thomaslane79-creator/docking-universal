@@ -1,0 +1,23 @@
+#!/usr/bin/env python3
+"""Run the explicitly selected reference-ligand comparison from Results review."""
+
+import argparse
+import json
+from pathlib import Path
+
+from docking_universal.services.reference_dock import run_comparison
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--request", required=True, type=Path)
+    request = parser.parse_args().request
+    try:
+        run_comparison(json.loads(request.read_text()), request.parent, Path(__file__).resolve().parent)
+    except Exception as exc:
+        (request.parent / "error.txt").write_text(str(exc) + "\n", encoding="utf-8")
+        raise
+
+
+if __name__ == "__main__":
+    main()
