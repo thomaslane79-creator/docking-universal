@@ -15,6 +15,19 @@ Choose [Mac](#macos-apple-silicon), [Windows](#windows-64-bit-intel-or-amd), or 
 3. In Terminal, type **bash** followed by **one space**. Before pressing Return, drag `install.sh` from Finder into Terminal. Terminal fills in the file path. Press **Return**. This runs the same command as `bash install.sh` from the extracted folder. Setup installs a private Miniforge if Conda is missing. If macOS opens an **Apple Command Line Tools** dialog, click **Install** and leave Terminal open while setup waits.
 4. Wait for **Docking Universal installation completed successfully.** Double-click **Docking Universal** on your desktop. If a shortcut already exists for another copy, setup keeps it and prints **Open this installation from** with the new app’s location. To open that copy, use Finder’s **Go → Go to Folder**, paste the printed path without the final `Docking Universal.app`, and then double-click the app in that folder.
 
+### Optional on-device assistant
+
+With a macOS 26 or newer SDK, setup builds the assistant on Apple Silicon.
+On macOS 26 or later, enable Apple Intelligence and let the system model finish
+downloading, then use **Help → Ask Docking Universal…** in a study. It can explain
+the current screen, docking methodology, scoring, and where to find study
+outputs. Answers use Apple’s model on this Mac, require no separate account,
+and are cleared when the window closes. The app shares selected setting values
+and built-in help with the model. It can only answer in text.
+
+**Help → Current screen help…** and the in-line **Explain…** links work on every
+platform, including when the optional helper or system model is unavailable.
+
 ## Windows (64-bit Intel or AMD)
 
 If you use `git clone`, install [Git for Windows](https://gitforwindows.org/) before you start. The [Windows Git route](#windows-git-route) shows how to check that the command works. A tester also encountered a missing-Git error during setup. If the ZIP installer reports the same error, install Git for Windows, close the installer window, and retry from the extracted folder.

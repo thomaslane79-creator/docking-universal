@@ -1,5 +1,7 @@
 import json
 import os
+import sys
+import time
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,6 +18,89 @@ from docking_universal.state import JsonStudyStore
 
 @unittest.skipIf(QT_IMPORT_ERROR is not None, "selected Qt 6 binding is unavailable")
 class DesktopWorkspaceTests(unittest.TestCase):
+    def test_current_screen_help_excludes_private_study_fields(self):
+        from docking_universal.gui.qt import QtGui
+
+        self.window.state.name = "Secret study name"
+        self.window.state.workflow_data["notes"] = "Secret free-text note"
+        self.window.input_pdb.setText(str(self.root / "private_input.pdb"))
+        self.window._workflow_target = "study_setup_dock"
+        self.window.study_setup_panel.pdb_backbone_rmsd.setValue(3.25)
+        before = self.store.load("desktop").to_dict()
+        snapshot = self.window._assistant_snapshot()
+        content = json.dumps(snapshot)
+        self.assertIn("3.25", content)
+        for private in ("Secret study name", "Secret free-text note", "private_input.pdb", str(self.root)):
+            self.assertNotIn(private, content)
+
+        action = self.window.findChild(QtGui.QAction, "current_screen_help_action")
+        action.trigger()
+        help_text = self.window._screen_help.content.toPlainText()
+        self.assertIn("Maximum Cα backbone RMSD", help_text)
+        self.assertIn("Water in the pocket", help_text)
+        self.assertIn("original resolution", help_text)
+        self.assertEqual(self.store.load("desktop").to_dict(), before)
+
+    @unittest.skipIf(sys.platform == "win32", "uses an executable test script")
+    def test_assistant_uses_live_context_and_plain_text(self):
+        from docking_universal.gui.mac_assistant import MacAssistantDialog
+
+        helper = self.root / "helper"
+        helper.write_text(
+            f"#!{sys.executable}\n"
+            "import json, sys\n"
+            "if '--check' in sys.argv:\n"
+            "    print(json.dumps({'status': 'available'}))\n"
+            "else:\n"
+            "    p = json.load(sys.stdin)\n"
+            "    assert 'Water in the pocket' in p['reference']\n"
+            "    answer = '<b>Example</b> ' + p['screen']['name'] + str(bool(p['previous']))\n"
+            "    print(json.dumps({'status': 'answer', 'answer': answer}))\n"
+        )
+        helper.chmod(0o755)
+        dialog = MacAssistantDialog(helper, self.window._assistant_snapshot, self.window._open_screen_help, self.window)
+        self.addCleanup(dialog.close)
+        self.window._workflow_target = "study_setup_dock"
+        dialog.open_assistant()
+        self._wait_for_assistant(dialog)
+        self.assertTrue(dialog.question.isEnabled())
+
+        for target, question, response in (
+            ("study_setup_dock", "Explain pH", "<b>Example</b> Study setupFalse"),
+            ("study_setup_dock", "And water?", "<b>Example</b> Study setupTrue"),
+            ("locked_protocol_screening_dock", "Where are pose results?", "<b>Example</b> Screen ligandsFalse"),
+        ):
+            self.window._workflow_target = target
+            dialog.question.setText(question)
+            dialog.ask()
+            self._wait_for_assistant(dialog)
+            self.assertIn(response, dialog.transcript.toPlainText())
+        dialog.close()
+        self.assertEqual(dialog.transcript.toPlainText(), "")
+
+    def test_assistant_failure_keeps_built_in_help_available(self):
+        from docking_universal.gui.mac_assistant import MacAssistantDialog
+        from docking_universal.gui.qt import QtWidgets
+
+        dialog = MacAssistantDialog(self.root / "missing-helper", self.window._assistant_snapshot,
+                                    self.window._open_screen_help, self.window)
+        self.addCleanup(dialog.close)
+        dialog.open_assistant()
+        self._wait_for_assistant(dialog)
+        self.assertFalse(dialog.question.isEnabled())
+        self.assertIn("unavailable", dialog.status.text())
+        help_button = next(button for button in dialog.findChildren(QtWidgets.QPushButton)
+                           if button.text() == "Built-in help")
+        help_button.click()
+        self.assertIn("Scoring and pose recovery", self.window._screen_help.content.toPlainText())
+
+    def _wait_for_assistant(self, dialog):
+        deadline = time.monotonic() + 4
+        while dialog._pending is not None and time.monotonic() < deadline:
+            self.application.processEvents()
+            time.sleep(0.01)
+        self.assertIsNone(dialog._pending)
+
     def test_cluster_plip_batch_reuses_saved_representatives(self):
         from types import SimpleNamespace
         from docking_universal.gui.qt import QtWidgets

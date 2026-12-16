@@ -164,6 +164,7 @@ if QtWidgets is not None:
             if self.viewer_widget is not None and self.viewer_coordinator is None:
                 raise ValueError("An embedded viewer widget requires a viewer coordinator")
             self._build_study_menu()
+            self._build_help_menu()
             self._exit_after_cancel = False
             self._current_interaction_diagram = None
             self._interaction_source_pixmap = None
@@ -1172,6 +1173,43 @@ if QtWidgets is not None:
             self.about_action.setMenuRole(QtGui.QAction.MenuRole.AboutRole)
             from .branding import show_about
             self.about_action.triggered.connect(lambda: show_about(self))
+
+        def _build_help_menu(self) -> None:
+            from .mac_assistant import installed_helper
+
+            menu = self.menuBar().addMenu("Help")
+            self._screen_help = None
+            self._mac_assistant = None
+            self._mac_assistant_helper = installed_helper()
+            if self._mac_assistant_helper is not None:
+                assistant = menu.addAction("Ask Docking Universal…")
+                assistant.setObjectName("ask_docking_universal_action")
+                assistant.triggered.connect(self._open_mac_assistant)
+            help_action = menu.addAction("Current screen help…")
+            help_action.setObjectName("current_screen_help_action")
+            help_action.triggered.connect(self._open_screen_help)
+
+        def _assistant_snapshot(self):
+            from .assistant_context import screen_snapshot
+
+            return screen_snapshot(self)
+
+        def _open_mac_assistant(self) -> None:
+            from .mac_assistant import MacAssistantDialog
+
+            if self._mac_assistant is None:
+                self._mac_assistant = MacAssistantDialog(
+                    self._mac_assistant_helper, self._assistant_snapshot, self._open_screen_help, self,
+                )
+            self._mac_assistant.open_assistant()
+
+        def _open_screen_help(self) -> None:
+            from .explanations import ExplanationWindow
+            from .mac_assistant import show_screen_help
+
+            if self._screen_help is None:
+                self._screen_help = ExplanationWindow("Docking Universal help", self)
+            show_screen_help(self._screen_help, self._assistant_snapshot())
 
         def _choose_another_study(self, mode: str) -> None:
             if not self.host_controller.available:
@@ -7372,6 +7410,10 @@ if QtWidgets is not None:
                 self.statusBar().showMessage('The workflow is still starting. Wait for its status before closing.')
                 event.ignore()
                 return
+            if self._mac_assistant is not None:
+                self._mac_assistant.close()
+            if self._screen_help is not None:
+                self._screen_help.close()
             if self._site_expansion_dialog is not None:
                 self._site_expansion_dialog.close()
             if self._input_preview_dialog is not None:

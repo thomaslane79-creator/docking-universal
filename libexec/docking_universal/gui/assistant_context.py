@@ -1,0 +1,164 @@
+"""Project the current workflow screen onto a small, read-only help snapshot."""
+
+from .protocol_help import SETTINGS_HELP
+
+
+SCREENS = {
+    "study_setup_dock": (
+        "Study setup",
+        "Choose the study source, how to find docking regions, and whether to check recovery of a deposited ligand.",
+    ),
+    "preparation_progress": (
+        "Prepare and detect",
+        "This screen shows preparation and site discovery progress. A failed stage can have diagnostic details "
+        "and reviewed recovery options. See the preparation controls and the Logs view for the exact diagnosis.",
+    ),
+    "central": (
+        "Review and decide",
+        "Compare selected regions in 3D with the pocket score and experimental ligand evidence. "
+        "P2Rank scores rank predicted sites. A score does not estimate ligand binding affinity. "
+        "Selecting a pocket or viewing ligand evidence does not approve the region.",
+    ),
+    "protocol_finalization_dock": (
+        "Finalize protocol",
+        "Save the reviewed receptor, approved regions, and settings as a reusable docking protocol. "
+        "Creating the protocol is separate from screening new ligands.",
+    ),
+    "locked_protocol_screening_dock": (
+        "Screen ligands",
+        "This screen runs the saved protocol on a compound library. Analysis and ranking options control how "
+        "generated poses are reviewed. The protocol determines the receptor and docking regions.",
+    ),
+    "screening_results_dock": (
+        "Results review",
+        "Select a compound and compare distinct pose clusters and their representative poses. Inspect "
+        "proposed contacts using the interaction review. Docking scores prioritize predicted placements "
+        "and do not establish experimental binding affinity.",
+    ),
+}
+
+
+# Brief app-specific reference for questions outside the current screen.
+METHODS = {
+    "Scoring and pose recovery": (
+        "Vina estimates poses and a docking score. GNINA can rerank saved poses using a learned model. "
+        "AD4 and Vina scores use different functions and should not be compared as the same energy scale. "
+        "A good score is not experimental affinity, and a high-ranked pose can miss the deposited pose. "
+        "Pose recovery, contact patterns, and ranking provide different checks."
+    ),
+    "Water in the pocket": (
+        "A resolved water can bridge a ligand and receptor or be displaced by a ligand. "
+        "Standard Docking Universal receptor preparation removes waters from the scored model. "
+        "This workflow cannot measure the effect of a specific water or run explicit hydrated docking. "
+        "Consider the deposited structural evidence and compare plausible water-mediated contacts when interpreting poses."
+    ),
+    "pH and protonation": (
+        "pH and the pocket environment can shift protonation equilibria, affecting charge and hydrogen-bond patterns. "
+        "The ligand preparation pH controls ligand state generation. It does not change a prepared receptor "
+        "or calculate the local pH or residue pKa in the pocket. A protonation-sensitive interpretation "
+        "requires separately justified receptor and ligand states."
+    ),
+    "Images and raw outputs": (
+        "Use Study files in the toolbar to find registered reports, score tables, and interaction records. "
+        "Use Save image… to export a PNG. For the original 2D diagram resolution, select the compound and cluster "
+        "in Results review, open the 2D/3D interaction review when available, and choose Selected 2D interaction "
+        "diagram — original resolution in Save image…. Open screening report displays published figure panels. "
+        "Retained screening figure PNGs are in the report folder of the screening output, when produced. "
+        "Use Open bundle location in Finalize protocol after a bundle exists. "
+        "For independent analysis, use the retained pose files and prepared receptor if present. "
+        "The assistant cannot read their contents, locate unregistered files, or generate new outputs."
+    ),
+}
+
+
+def screen_snapshot(window):
+    """Collect only named controls and counts. Do not ingest widget trees or study records."""
+    target = getattr(window, "_workflow_target", "study_setup_dock")
+    name, guidance = SCREENS.get(target, SCREENS["study_setup_dock"])
+    state = window.state
+    snapshot = {
+        "name": name,
+        "status": state.completion_status.value.replace("_", " "),
+        "guidance": guidance,
+        "settings": [],
+    }
+
+    def add(label, value, help_text=""):
+        snapshot["settings"].append({"name": label, "value": str(value), "help": help_text})
+
+    def toggle(label, widget, help_text=""):
+        add(label, "On" if widget.isChecked() else "Off", help_text)
+
+    def setup():
+        panel = window.study_setup_panel
+        add("Study source", panel.study_source.currentText())
+        if panel.study_source.currentData() == "reuse":
+            snapshot["guidance"] = panel.protocol_note.details_text
+            return
+        toggle("Redock experimental ligand", panel.redock_ligand, panel.redock_note.details_text)
+        if panel.redock_ligand.isChecked():
+            add("Control docking program", panel.control_engine.currentText(), panel.control_engine.toolTip())
+            add("Control sampling", panel.control_tier.currentText(), panel.control_tier.toolTip())
+        if not panel.site_mode.isHidden():
+            add("Docking regions", panel.site_mode.currentText(), panel.site_guidance_note.details_text)
+        if not panel.predict_with_ligand.isHidden():
+            toggle("Predict additional pockets", panel.predict_with_ligand, panel.predict_with_ligand.toolTip())
+        if not panel.pocket_engine.isHidden():
+            add("Pocket detector", panel.pocket_engine.currentText(),
+                "Automatic prefers P2Rank when available. fpocket is an alternative detector.")
+        toggle("Search related public PDB structures", panel.pdb_evidence, panel.pdb_evidence.toolTip())
+        if panel.pdb_evidence.isChecked():
+            add("PDB search scope", panel.pdb_search_scope.currentText(), panel.pdb_search_scope.toolTip())
+            add("Maximum Cα backbone RMSD", panel.pdb_backbone_rmsd.text(), panel.pdb_backbone_rmsd_help.details_text)
+
+    if target == "study_setup_dock":
+        setup()
+    elif target == "preparation_progress":
+        job = next((job for job in reversed(state.jobs) if job.stage in {
+            "preparation_and_pocket_detection", "control_validation",
+            "site_exploration", "receptor_parameterization",
+        }), None)
+        if job is not None:
+            add("Latest preparation stage", job.stage.replace("_", " "))
+            add("Preparation stage status", job.status.value.replace("_", " "))
+    elif target == "central":
+        add("Candidate regions", window.candidates.rowCount())
+        add("Highlighted regions", len(window._selected_candidate_ids()))
+        approved = () if any(item.kind == "select_pockets" for item in state.pending_decisions) else state.selected_pocket_ids
+        add("Approved regions", len(approved))
+        for label, widget in (("All pockets", window.all_pockets_toggle),
+                              ("Hide all pockets", window.hide_pockets_toggle),
+                              ("Search boxes", window.site_box_toggle)):
+            if not widget.isHidden():
+                toggle(label, widget, widget.toolTip())
+    elif target == "protocol_finalization_dock":
+        panel = window.protocol_finalization_panel
+        if panel._awaiting_preparation:
+            snapshot["guidance"] = (
+                "Prepare the receptor with the approved docking regions before protocol settings become available."
+            )
+        elif panel._control_mode:
+            snapshot["name"] = "Control and protocol"
+            snapshot["guidance"] = "Run the known-ligand control after selecting the docking regions."
+        else:
+            for key in ("engine", "ph", "conformers", "seeds", "base_seed", "exhaustiveness",
+                        "modes", "energy_range", "ad4_runs", "ad4_heuristic_cap"):
+                widget = getattr(panel, key)
+                if not widget.isHidden():
+                    title, _, detail = SETTINGS_HELP[key]
+                    value = widget.currentText() if key == "engine" else widget.value()
+                    add(title, value, detail)
+    elif target == "locked_protocol_screening_dock":
+        panel = window.screening_setup_panel
+        ranking_value = panel.pose_ranking.currentText() if panel.pose_ranking.isEnabled() else "The selector is disabled on this screen right now"
+        add("Pose ranking", ranking_value, panel.pose_ranking_note.details_text)
+        for key, getter in (("analysis", "currentText"), ("representatives", "value"),
+                            ("cluster_rmsd", "text")):
+            note = panel.inline_explanations[key]
+            add(note.explanation_title, getattr(getattr(panel, key), getter)(), note.details_text)
+    elif target == "screening_results_dock":
+        toggle("Animate movement between sites", window.smooth_site_pan)
+        add("Screening report recorded", "Yes" if any(
+            artifact.kind == "screening_report" for artifact in state.artifacts
+        ) else "No")
+    return snapshot

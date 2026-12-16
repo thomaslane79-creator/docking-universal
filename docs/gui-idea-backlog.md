@@ -2123,6 +2123,14 @@ Copy this block for each new idea:
 
 ## Accepted current work
 
+### Optional on-device study help
+
+The user requested a read-only assistant for Docking Universal settings,
+methodology, scoring, limitations, and output navigation. The optional Apple
+Foundation Models helper uses an explicit question and a bounded screen
+snapshot. Its answers appear as text. The built-in help remains available
+without Apple Intelligence. See [installation and use](installation.md#optional-on-device-assistant).
+
 ### Stable pocket-navigation camera and compact full-PyMOL console
 
 - Date accepted: 2026-10-04; user reports moved protein positioning on region

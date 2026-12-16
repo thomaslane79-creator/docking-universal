@@ -1,0 +1,202 @@
+"""Optional, on-device text help. The model process has no workflow interface."""
+
+import json
+import os
+import platform
+import sys
+from pathlib import Path
+
+from .assistant_context import METHODS
+from .explanations import ExplanationWindow
+from .qt import QtCore, QtWidgets
+
+
+def installed_helper():
+    if sys.platform != "darwin" or platform.machine() != "arm64":
+        return None
+    major = platform.mac_ver()[0].partition(".")[0]
+    if not major.isdecimal() or int(major) < 26:
+        return None
+    path = Path(__file__).resolve().parents[2] / "docking-universal-mac-assistant"
+    return path if path.is_file() and os.access(path, os.X_OK) else None
+
+
+def show_screen_help(dialog, snapshot):
+    text = [snapshot["name"], snapshot["guidance"]]
+    for setting in snapshot["settings"]:
+        text.append(f'{setting["name"]} · {setting["value"]}\n{setting["help"]}'.rstrip())
+    text.extend(f"{name}\n{detail}" for name, detail in METHODS.items())
+    dialog.set_content("\n\n".join(text))
+    dialog.show()
+    dialog.raise_()
+    dialog.activateWindow()
+
+
+class MacAssistantDialog(QtWidgets.QDialog):
+    """Run each question asynchronously and keep one follow-up exchange in memory."""
+
+    CHECK_TIMEOUT_MS = 8_000
+    ANSWER_TIMEOUT_MS = 30_000
+    MODEL_STATUS = {
+        "disabled": "Enable Apple Intelligence in System Settings to use this assistant.",
+        "not_ready": "The Apple Intelligence model is not ready yet. Try again after it downloads.",
+        "unavailable": "Apple Intelligence is unavailable on this Mac.",
+        "failed": "The model couldn’t answer. Try rephrasing or open the built-in help.",
+    }
+
+    def __init__(self, helper, snapshot, open_help, parent):
+        super().__init__(parent, QtCore.Qt.WindowType.Window)
+        self.setWindowTitle("Ask Docking Universal")
+        self.setObjectName("local_docking_assistant")
+        self.resize(600, 370)
+        self._snapshot = snapshot
+        self._previous = None
+        self._previous_screen = None
+        self._available = False
+        self._pending = None
+        self._timed_out = False
+        self._process = QtCore.QProcess(self)
+        self._process.setProgram(str(helper))
+        self._process.setStandardErrorFile(QtCore.QProcess.nullDevice())
+        self._process.started.connect(self._write_request)
+        self._process.finished.connect(self._finished)
+        self._process.errorOccurred.connect(self._process_error)
+        self._timer = QtCore.QTimer(self)
+        self._timer.setSingleShot(True)
+        self._timer.timeout.connect(self._timeout)
+
+        layout = QtWidgets.QVBoxLayout(self)
+        privacy = QtWidgets.QLabel(
+            "On-device help for docking methods, this screen, and your settings. Answers can’t change your study."
+        )
+        privacy.setWordWrap(True)
+        layout.addWidget(privacy)
+        self.status = QtWidgets.QLabel()
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.transcript = QtWidgets.QPlainTextEdit()
+        self.transcript.setAccessibleName("Conversation")
+        self.transcript.setReadOnly(True)
+        self.transcript.setMaximumBlockCount(120)
+        self.transcript.setPlaceholderText("Try asking how pocket water affects docking or where to find pose files.")
+        layout.addWidget(self.transcript, 1)
+        row = QtWidgets.QHBoxLayout()
+        self.question = QtWidgets.QLineEdit()
+        self.question.setAccessibleName("Question")
+        self.question.setPlaceholderText("Ask a question")
+        self.question.setMaxLength(600)
+        self.question.textChanged.connect(self._update_controls)
+        self.question.returnPressed.connect(self.ask)
+        row.addWidget(self.question, 1)
+        self.ask_button = QtWidgets.QPushButton("Ask")
+        self.ask_button.clicked.connect(self.ask)
+        row.addWidget(self.ask_button)
+        layout.addLayout(row)
+        buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Close)
+        buttons.rejected.connect(self.close)
+        help_button = buttons.addButton("Built-in help", QtWidgets.QDialogButtonBox.ButtonRole.ActionRole)
+        help_button.clicked.connect(open_help)
+        layout.addWidget(buttons)
+        for button in buttons.buttons():
+            button.setAutoDefault(False)
+        self.ask_button.setAutoDefault(False)
+        self._update_controls()
+
+    def open_assistant(self):
+        if not self.isVisible():
+            self._available = False
+            self._previous = self._previous_screen = None
+            self.question.clear()
+            self.transcript.clear()
+            self.status.setText("Checking Apple Intelligence…")
+            self._start(["--check"], None, self.CHECK_TIMEOUT_MS)
+        self.show()
+        self.raise_()
+        self.activateWindow()
+
+    def ask(self):
+        question = self.question.text().strip()
+        if not (self._available and self._pending is None and question):
+            return
+        screen = self._snapshot()
+        previous = self._previous if screen == self._previous_screen else None
+        request = {"question": question, "screen": screen, "previous": previous, "reference": METHODS}
+        payload = json.dumps(request, ensure_ascii=False).encode("utf-8")
+        if len(payload) > 16_384:
+            self.status.setText("The question and screen context are too long. Try a shorter question.")
+            return
+        self.status.setText(f'Answering for {screen["name"]}…')
+        self._start([], (question, screen, payload), self.ANSWER_TIMEOUT_MS)
+
+    def _start(self, arguments, request, timeout):
+        self._pending = request if request is not None else ()
+        self._timed_out = False
+        self._update_controls()
+        self._timer.start(timeout)
+        self._process.start(self._process.program(), arguments)
+
+    def _write_request(self):
+        if self._pending:
+            self._process.write(self._pending[2])
+        self._process.closeWriteChannel()
+
+    def _update_controls(self):
+        enabled = self._available and self._pending is None
+        self.question.setEnabled(enabled)
+        self.ask_button.setEnabled(enabled and bool(self.question.text().strip()))
+
+    def _timeout(self):
+        self._timed_out = True
+        self._process.kill()
+
+    def _process_error(self, error):
+        if error == QtCore.QProcess.ProcessError.FailedToStart:
+            self._complete({"status": "unavailable"})
+
+    def _finished(self, code, exit_status):
+        raw = bytes(self._process.readAllStandardOutput())
+        try:
+            reply = json.loads(raw) if code == 0 and len(raw) <= 16_384 else {}
+        except (ValueError, UnicodeError):
+            reply = {}
+        self._complete(reply if isinstance(reply, dict) else {})
+
+    def _complete(self, reply):
+        self._timer.stop()
+        request, self._pending = self._pending, None
+        if request is None:
+            return
+        status = reply.get("status")
+        if self._timed_out:
+            self.status.setText("The model took too long. Built-in help is available.")
+        elif request == () and status == "available":
+            self._available = True
+            self.status.setText("Apple Intelligence is ready.")
+            self.question.setFocus()
+        elif request and status == "answer" and isinstance(reply.get("answer"), str) and reply["answer"].strip():
+            question, screen, _ = request
+            answer = reply["answer"].strip()
+            self.transcript.appendPlainText(f'{screen["name"]}\nYou · {question}\n\n{answer}\n')
+            self._previous_screen = screen
+            self._previous = {"question": question, "answer": answer[:1800]}
+            self.question.clear()
+            self.status.setText("Apple Intelligence")
+        else:
+            if request == () or status in ("disabled", "not_ready", "unavailable"):
+                self._available = False
+            self.status.setText(self.MODEL_STATUS.get(status, self.MODEL_STATUS["failed"])
+                                if isinstance(status, str) else self.MODEL_STATUS["failed"])
+        self._update_controls()
+        if self._available:
+            self.question.setFocus()
+
+    def done(self, result):
+        self._timer.stop()
+        self._pending = None
+        self._previous = self._previous_screen = None
+        self.question.clear()
+        self.transcript.clear()
+        if self._process.state() != QtCore.QProcess.ProcessState.NotRunning:
+            self._process.kill()
+            self._process.waitForFinished(250)
+        super().done(result)
