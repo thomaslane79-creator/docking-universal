@@ -3,6 +3,7 @@
 import json
 import os
 import platform
+import re
 import sys
 from pathlib import Path
 
@@ -198,7 +199,7 @@ class MacAssistantDialog(QtWidgets.QDialog):
             question, context, _ = request
             screen, _, results = context
             header = screen["name"] + (" · saved cluster summary" if results else "")
-            answer = reply["answer"].strip()
+            answer = re.sub(r"\*\*([^*\n]+)\*\*", r"\1", reply["answer"]).strip()
             self.transcript.appendPlainText(f'{header}\nYou · {question}\n\n{answer}\n')
             self._previous_context = context
             self._previous = {"question": question, "answer": answer[:1800]}

@@ -62,7 +62,7 @@ class DesktopWorkspaceTests(unittest.TestCase):
             "        assert 'lowest cluster energy (kcal/mol) -8.5' in p['results']\n"
             "        assert 'GNINA rank 1' in p['results']\n"
             "        assert '/private' not in p['results'] and 'private-compound' not in str(p)\n"
-            "    answer = '<b>Example</b> ' + p['screen']['name'] + str(bool(p['previous']))\n"
+            "    answer = '**<b>Example</b>** ' + p['screen']['name'] + str(bool(p['previous']))\n"
             "    if p['results']: answer += ' with numerical summary'\n"
             "    print(json.dumps({'status': 'answer', 'answer': answer}))\n"
         )
