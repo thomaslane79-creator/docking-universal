@@ -168,33 +168,35 @@ conda env remove -n docking-universal-qvinaw
 
 ## PyMOL and compiled dependencies
 
-The supported route is the conda-forge package `pymol-open-source`, not the official proprietary PyMOL bundle. The declared environment uses this compatible matrix:
-
-| Component | Version |
-| --- | ---: |
-| Python | 3.9.23 |
-| PyMOL Open Source | 3.0.0 |
-| PyCairo | 1.27.0 |
-| RDKit | 2023.09.6 |
-
-Conda installs Qt, Cairo, OpenGL support libraries, and other low-level PyMOL dependencies automatically. They should not be installed one by one. Headless PyMOL rendering is included in the real-tool validation checks.
+On Apple Silicon macOS 15 and later, setup installs the pinned PyMOL Open
+Source 3.2.0a0 build into the Qt 6 desktop runtime. The separate PyMOL
+companion environment declares PyMOL Open Source 3.1.0. The main scientific
+environment also includes PyMOL Open Source 3.0.0 for command-line rendering.
+The installer handles the compiled dependencies for these runtimes.
+[Embedded Mac build](../dependencies/runtime/macos-arm64/manifest.json) ·
+[Companion environment](../environments/pymol-next.yml)
 
 ## What each package does
 
-| Pipeline stage | Required package | Purpose |
+| Stage | Tool | Role in Docking Universal |
 | --- | --- | --- |
-| Receptor pre-cleaning | PDBFixer | Resolve alternate locations, repair missing side-chain atoms, and standardize recognized modified residues before PDBQT conversion |
-| Receptor preparation | Meeko, with conditional PDBFixer repair and a narrow ADFRsuite compatibility fallback | Validate chemistry and create docking-ready receptor PDBQT |
-| Compound preparation | Open Babel plus Meeko | Split, validate, convert, optimize, and create ligand PDBQT |
-| Chemical states + conformers | MolScrub 0.2.2 plus RDKit | pH-aware protomer/tautomer enumeration and independent seeded ETKDG/MMFF ensembles |
-| Pocket discovery | fpocket | Detect and rank candidate cavities |
-| Docking | AutoDock Vina 1.2.7 or QuickVina-W 1.1 (qvina package 2.1.0; isolated engine environments) | Perform docking search and scoring |
-| Interaction analysis | PLIP | Calculate interactions and write XML/text/fixed-coordinate output |
-| Interaction scene | Docking Universal | Convert PLIP output into one consolidated PyMOL `.pml` scene |
-| 3D image | PyMOL Open Source | Render `.pml` or coordinate files headlessly to PNG |
-| Generic 2D image | RDKit, with Open Babel fallback | Render molecule depictions to PNG or SVG |
+| Structure import and review | Gemmi, ProDy | Read PDB and mmCIF, preserve structure identities, and support preparation and structural comparison. |
+| Receptor hydrogens | Reduce2 via CCTBX, PDB2PQR/PROPKA | Place or assess hydrogens on supported preparation routes. PDB2PQR/PROPKA can assess protonation at a specified pH. |
+| Receptor preparation | Meeko, PDBFixer, optional ADFRsuite | Meeko assigns docking atom types and writes PDBQT. PDBFixer can repair eligible side chains before another Meeko attempt. ADFRsuite is a separately installed compatibility backend. |
+| Ligand preparation | RDKit, MolScrub, Meeko, Open Babel | RDKit handles molecular graphs and starting conformers. MolScrub enumerates pH-dependent chemical states. Meeko generates ligand PDBQT, and Open Babel supports format conversion. |
+| Pocket discovery | P2Rank, fpocket | Automatic selection prefers P2Rank when available. P2Rank runs on Java. fpocket is an alternative on supported platforms. |
+| Docking search | AutoDock Vina, QuickVina-W, optional AutoDock-GPU | Vina is the default search engine. QuickVina-W is a separate engine. The optional Mac AutoDock-GPU build uses AD4 scoring. |
+| Pose ranking | Optional GNINA, optional Boltz-2 | GNINA can rerank saved Vina poses. The combined mode adds proposals from Boltz-2 and scores them with GNINA. These runtimes are installed separately. |
+| Pose and interaction analysis | RDKit, NumPy, SciPy, PLIP | Docking Universal groups poses by symmetry-aware heavy-atom RMSD. PLIP identifies contacts for the 2D and 3D views. |
+| Interactive review and images | PyQt6, PyMOL, RDKit, local browser renderer | Qt supplies the desktop. PyMOL displays and renders structures. RDKit draws standalone ligands. The local PoseEdit-style renderer uses Node and a local browser for interaction diagrams. |
+| Reports | ReportLab, pypdf | Generate and assemble PDF reports from retained study results and figures. |
 
-Only the packages needed by the selected stage must be available. `environment.yml` installs preparation, analysis, and visualization tools. `environments/vina.yml` supplies AutoDock Vina and `environments/qvinaw.yml` supplies QuickVina-W without destabilizing the PyMOL and chemistry library set.
+The installer uses the [scientific environment](../environment.yml),
+[Qt desktop environment](../environments/gui-next.yml), and
+[PyMOL companion environment](../environments/pymol-next.yml).
+[Vina](../environments/vina.yml) and [QuickVina-W](../environments/qvinaw.yml)
+have separate environments. Windows setup omits fpocket.
+[Preparation details](#preparation-backends) · [Optional ranking setup](../README.md#what-you-can-do)
 
 ## Why the docking engines have small separate environments
 
