@@ -69,6 +69,12 @@ class InteractionReviewWindow(QtWidgets.QDialog):
             if view.coordinate_kind == 'input_structure' else
             "Both views use the same retained receptor and ligand coordinates. The source kind is not recorded; contacts do not establish affinity.")
         self.basis.setWordWrap(True)
+        if getattr(view, 'study_receptor', None):
+            self.basis.set_content(
+                'Boltz-2 predicted receptor · 2D and 3D use the same predicted complex.',
+                'PLIP contacts use the Boltz-2 pose and receptor. The side-chain overlay compares those '
+                'coordinates to the retained study receptor. A modeled label marks coordinates with '
+                'missing study atoms. Comparative geometry alone cannot establish ligand-induced motion.')
         layout.addWidget(self.basis)
         self.splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
         self.splitter.setChildrenCollapsible(False)
@@ -98,6 +104,15 @@ class InteractionReviewWindow(QtWidgets.QDialog):
             self.animate_center.toggled.connect(animation_control.setChecked)
             animation_control.toggled.connect(self.animate_center.setChecked)
         options.addWidget(self.animate_center)
+        self.rotamer_toggle = None
+        if getattr(view, 'study_receptor', None):
+            self.rotamer_toggle = QtWidgets.QCheckBox('Predicted rotamer changes')
+            self.rotamer_toggle.setObjectName('review_predicted_rotamer_changes')
+            self.rotamer_toggle.setToolTip(
+                'Show nearby side-chain rotamer differences and modeled residues. Select a residue '
+                'to overlay its study and Boltz-2 coordinates.')
+            self.rotamer_toggle.toggled.connect(self.toggle_rotamers)
+            options.addWidget(self.rotamer_toggle)
         options.addStretch()
         self._viewer_tooltip = viewer.toolTip()
         viewer.setToolTip("Click a 3D residue to center on it. Double-click it to show or hide its label.")
@@ -170,6 +185,20 @@ class InteractionReviewWindow(QtWidgets.QDialog):
             self.contacts.setEnabled(False)
             self.status.setText(f'3D contacts unavailable: {exc}')
         right_layout.addLayout(options)
+        if self.rotamer_toggle is not None:
+            self.rotamer_changes = None
+            self.rotamer_selector = QtWidgets.QComboBox()
+            self.rotamer_selector.setObjectName('review_rotamer_residue')
+            self.rotamer_selector.setAccessibleName('Compare residue side chains')
+            self.rotamer_selector.currentIndexChanged.connect(self.compare_rotamer)
+            self.rotamer_selector.hide()
+            right_layout.addWidget(self.rotamer_selector)
+            self.rotamer_key = QtWidgets.QLabel(
+                '<span style="color:#0d8cc7">■</span> Study &nbsp; '
+                '<span style="color:#e66914">■</span> Boltz-2 &nbsp; '
+                '<span style="color:#9445c7">■</span> Modeled')
+            self.rotamer_key.hide()
+            right_layout.addWidget(self.rotamer_key)
         right_layout.addWidget(scroll)
         adapter.enable_review_picking()
         if hasattr(viewer, 'residuePicked'):
@@ -199,6 +228,67 @@ class InteractionReviewWindow(QtWidgets.QDialog):
     def key(residue):
         return residue["chain"], residue["number"], residue["name"]
 
+    def toggle_rotamers(self, visible):
+        if not visible:
+            self.adapter.clear_rotamer_comparison()
+            self.rotamer_selector.hide()
+            self.rotamer_key.hide()
+            self.status.setText('Predicted rotamer highlights hidden.')
+            return
+        try:
+            if self.rotamer_changes is None:
+                from ..services.rotamer_comparison import compare_side_chains
+                changes = compare_side_chains(
+                    self.view.study_receptor, self.view.receptor, self.view.ligand,
+                    observed_sources=self.view.observed_receptor_sources)
+                self.rotamer_changes = {':'.join(change.key): change for change in changes}
+            blocker = QtCore.QSignalBlocker(self.rotamer_selector)
+            self.rotamer_selector.clear()
+            self.rotamer_selector.addItem('All flagged residues')
+            for key, change in self.rotamer_changes.items():
+                self.rotamer_selector.addItem(change.label, key)
+            del blocker
+            self.rotamer_selector.setVisible(bool(self.rotamer_changes))
+            self.rotamer_key.setVisible(bool(self.rotamer_changes))
+            self.compare_rotamer(0)
+        except (OSError, ValueError, RuntimeError) as exc:
+            self.adapter.clear_rotamer_comparison()
+            self.rotamer_toggle.setChecked(False)
+            self.status.setText(f'Rotamer comparison unavailable. {exc}')
+
+    def compare_rotamer(self, index):
+        if index < 0 or not self.rotamer_toggle.isChecked():
+            return
+        change = self.rotamer_changes.get(self.rotamer_selector.itemData(index))
+        if change is None:
+            self.adapter.show_rotamer_highlights(self.rotamer_changes.values())
+            self.status.setText(
+                'Click a highlighted residue to compare its side chains.'
+                if self.rotamer_changes else 'No rotamer differences or modeled residues within 5 Å of the pose.')
+            return
+        try:
+            self.adapter.show_rotamer_comparison(change, animate=self.animate_center.isChecked())
+            detail = ('Study coordinates are missing or incomplete.'
+                      if change.modeled else ', '.join(
+                          f'χ{index} {a}° → {b}°' for index, a, b in change.chi_changes))
+            self.status.setText(f'{change.label} · {detail}')
+        except (ValueError, RuntimeError) as exc:
+            self.status.setText(f'Side-chain overlay unavailable. {exc}')
+
+    def _compare_clicked_rotamer(self, residue):
+        if self.rotamer_toggle is None or not self.rotamer_toggle.isChecked() or not self.rotamer_changes:
+            return False
+        key = f"{residue['chain']}:{residue['number']}{residue.get('insertion_code') or ''}"
+        change = self.rotamer_changes.get(key)
+        if change is None or change.name != residue['name']:
+            return False
+        index = self.rotamer_selector.findData(key)
+        if index == self.rotamer_selector.currentIndex():
+            self.compare_rotamer(index)
+        else:
+            self.rotamer_selector.setCurrentIndex(index)
+        return index >= 0
+
     def _export_contact_legend(self):
         if not self.contacts.isChecked():
             return []
@@ -206,6 +296,8 @@ class InteractionReviewWindow(QtWidgets.QDialog):
                 for kind, action in self.contact_type_actions.items() if action.isChecked()]
 
     def clicked_residue(self, residue):
+        if self._compare_clicked_rotamer(residue):
+            return
         button = self.residue_buttons.get(self.key(residue))
         if button is not None and button.isEnabled():
             try:
@@ -228,6 +320,8 @@ class InteractionReviewWindow(QtWidgets.QDialog):
     def clicked_3d_residue(self, residue):
         if residue.get('object') == 'du_review_pose':
             self.clicked_ligand()
+            return
+        if self._compare_clicked_rotamer(residue):
             return
         try:
             self.adapter.center_contact_residue(residue, animate=self.animate_center.isChecked())

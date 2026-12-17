@@ -1,8 +1,10 @@
 import argparse
+import io
 import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
 from docking_universal.services.boltz_consensus import (
     CONSENSUS_FILE, gnina_ligand, promote_boltz, read_consensus,
@@ -15,6 +17,69 @@ from docking_universal.sdf_io import sdf_writer
 
 
 class ScreeningConsensusTests(unittest.TestCase):
+    def test_gnina_keeps_affinity_associated_with_the_scored_pose(self):
+        from subprocess import CompletedProcess
+        from docking_universal.services.gnina import _score_batch
+
+        scores = (0.22, 0.83, 0.83, 0.22)
+        output = ''.join(f'CNNscore: {score}\nCNNaffinity: {affinity}\n'
+                         for score, affinity in zip(scores, (5.2, 6.1, 6.1, 5.2)))
+        with patch('docking_universal.services.gnina.subprocess.run', return_value=CompletedProcess([], 0, output)):
+            self.assertEqual(_score_batch('gnina', 'receptor', ['a', 'b'], io.StringIO(),
+                                          include_affinity=True), ([.22, .83], [5.2, 6.1]))
+            self.assertEqual(_score_batch('gnina', 'receptor', ['a', 'b'], io.StringIO()), [.22, .83])
+        with patch('docking_universal.services.gnina.subprocess.run',
+                   return_value=CompletedProcess([], 0, output.replace('6.1\nCNNscore: 0.22', '7.1\nCNNscore: 0.22'))):
+            self.assertEqual(_score_batch('gnina', 'receptor', ['a', 'b'], io.StringIO(),
+                                          include_affinity=True), ([.22, .83], [None, None]))
+
+    def test_boltz_retains_raw_affinity_units_and_rejects_invalid_results(self):
+        from docking_universal.services.boltz_consensus import _affinity_result
+
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self.assertEqual(_affinity_result(folder)['status'], 'unavailable')
+            output = folder / 'boltz_results_query/predictions/query/affinity_query.json'
+            output.parent.mkdir(parents=True)
+            output.write_text('{"affinity_pred_value": -1.25, "affinity_probability_binary": 0.9}')
+            self.assertEqual(_affinity_result(folder), {
+                'status': 'completed', 'affinity_log10_ic50_um': -1.25,
+                'binding_probability': 0.9, 'source_sha256': sha256(output),
+            })
+            output.write_text('{"affinity_pred_value": -1.25, "affinity_probability_binary": 1.9}')
+            self.assertEqual(_affinity_result(folder)['status'], 'unavailable')
+
+    def test_rotamer_comparison_distinguishes_a_restored_side_chain_from_a_valid_change(self):
+        from docking_universal.services.rotamer_comparison import compare_side_chains
+
+        def write_protein(path, *, rotated=False, unresolved=False):
+            lines = []
+            for number in range(1, 8):
+                offset = 15. if number > 2 else 0.
+                atoms = {'N': (0., 1., 0.), 'CA': (0., 0., 0.), 'C': (-1., 0., 1.),
+                         'CB': (1., 0., 0.), 'OG': (1., -.5 if rotated else .5, .866 if rotated else -.866)}
+                if unresolved and number == 2:
+                    atoms.pop('OG')
+                for name, (x, y, z) in atoms.items():
+                    lines.append(f'ATOM  {len(lines)+1:5d} {name:^4} SER A{number:4d}    '
+                                 f'{x+offset:8.3f}{y:8.3f}{z:8.3f}  1.00 20.00          {name[0]:>2}')
+            path.write_text('\n'.join(lines + ['END', '']))
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            study, predicted, observed, ligand = (root / name for name in ('study.pdb', 'model.pdb', 'obs.pdb', 'lig.sdf'))
+            write_protein(study)
+            write_protein(predicted, rotated=True)
+            write_protein(observed, unresolved=True)
+            with sdf_writer(ligand) as writer:
+                writer.write(self.molecule())
+            changes = compare_side_chains(study, predicted, ligand, observed_sources=((observed, sha256(observed)),))
+            self.assertEqual([(r.key, r.modeled) for r in changes], [(('A', '1'), False), (('A', '2'), True)])
+            self.assertTrue(changes[0].chi_changes)
+            self.assertEqual(changes[1].chi_changes, ())
+            self.assertFalse(any(line[12:16].strip() == 'OG' for line in changes[1].study_atoms))
+            self.assertTrue(any(line[12:16].strip() == 'OG' for line in changes[1].boltz_atoms))
+
     def test_screening_default_and_explicit_modes(self):
         parser = argparse.ArgumentParser()
         add_pose_ranking_arguments(parser)

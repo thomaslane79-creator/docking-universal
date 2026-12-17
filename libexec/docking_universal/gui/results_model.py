@@ -125,7 +125,7 @@ class ResultsReviewModel:
                         rank = scored.get(row.get('cluster_id'))
                         if rank:
                             values.update(gnina_rank=rank["rank"], gnina_score=rank["cnnscore"],
-                                          gnina_pose_id=rank["pose_id"])
+                                          gnina_pose_id=rank["pose_id"], gnina_affinity_pk=rank.get("cnnaffinity_pk"))
                         if error:
                             values["gnina_error"] = error
                         if consensus_error:
@@ -140,7 +140,8 @@ class ResultsReviewModel:
                                                      "analysis": str(analysis), "pose_count": 1})
                         rows.append(dict(values, gnina_rank=selection["rank"], gnina_score=selection["cnnscore"],
                                          gnina_pose_id=selection["pose_id"], combined_ranking=True,
-                                         pose_source=selection["method"]))
+                                         pose_source=selection["method"],
+                                         gnina_affinity_pk=selection.get("cnnaffinity_pk")))
             except OSError:
                 continue
         def ordering(row):

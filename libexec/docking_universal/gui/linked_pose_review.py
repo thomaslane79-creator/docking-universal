@@ -1,6 +1,7 @@
 """Exact retained-file identities and the 2D companion to the live viewport."""
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 from collections import Counter
 import base64
 import html
@@ -27,6 +28,8 @@ class PoseView:
     ligand_name: str = ""
     ligand_color: str = "gray70"
     coordinate_kind: str = "unknown"
+    study_receptor: Optional[Path] = None
+    observed_receptor_sources: tuple = ()
 
     @property
     def experimental(self):
@@ -64,8 +67,17 @@ def pose_view(diagram: Path) -> PoseView | None:
         analysis = cache.parent.parent
         ligand = cache / "pose.sdf"
         xml = cache / "plip" / "report.xml"
-        label = f"Docked pose {cache.name.removeprefix('pose_').lstrip('0')}"
-        color = retained_pose_color(analysis, int(cache.name.removeprefix('pose_')))
+        pose_number = int(cache.name.removeprefix('pose_'))
+        label = f"Docked pose {pose_number}"
+        color = retained_pose_color(analysis, pose_number)
+        from ..services.boltz_consensus import CONSENSUS_FILE
+        if (analysis / CONSENSUS_FILE).is_file():
+            try:
+                count = int(json.loads((analysis / "clustering_manifest.json").read_text())["pose_count"])
+                if pose_number > count:
+                    return _boltz_pose_view(analysis, pose_number, ligand, diagram, xml)
+            except (OSError, KeyError, TypeError, ValueError):
+                return None
     elif cache.parent.name.startswith("cluster_"):
         cluster = cache.parent
         analysis = cluster.parent
@@ -79,6 +91,36 @@ def pose_view(diagram: Path) -> PoseView | None:
     if not ligand.is_file() or not receptor.is_file():
         return None
     return PoseView(ligand, receptor, diagram, xml, label, ligand_color=color, coordinate_kind="docked")
+
+
+def _boltz_pose_view(analysis, pose_number, ligand, diagram, xml):
+    from ..services.boltz_consensus import candidate_paths, read_consensus
+    from ..protocol_finalization import sha256
+    from ..pose_visuals import RANK_COLORS
+
+    receipt, _ = read_consensus(analysis)
+    if not receipt:
+        return None
+    row = next((item for item in receipt["candidates"] if item["pose_id"] == pose_number), None)
+    if row is None:
+        return None
+    ligand_source, receptor = candidate_paths(analysis, receipt, row)
+    inputs = json.loads((diagram.parent / "input_manifest.json").read_text())
+    output = json.loads((diagram.parent / "interaction_manifest.json").read_text())
+    if (Path(inputs["receptor"]).resolve() != receptor or inputs["receptor_sha256"] != sha256(receptor)
+            or Path(inputs["pose_source"]).resolve() != ligand_source
+            or inputs["pose_source_sha256"] != sha256(ligand_source)
+            or inputs["pose"]["pose_id"] != pose_number or output["pose_id"] != pose_number
+            or Path(output["receptor"]).resolve() != receptor or Path(output["ligand"]).resolve() != ligand
+            or Path(output["plip_xml"]).resolve() != xml or Path(output["diagram"]).resolve() != diagram
+            or not ligand.is_file() or not xml.is_file()):
+        return None
+    rank = next((index for index, candidate in enumerate(receipt["clusters"], 1)
+                 if candidate["pose_id"] == pose_number), None)
+    color = RANK_COLORS[rank - 1] if rank and rank <= len(RANK_COLORS) else "gray70"
+    label = f"Cluster {row['cluster_id']} · Boltz-2 predicted receptor"
+    return PoseView(ligand, receptor, diagram, xml, label, ligand_color=color,
+                    coordinate_kind="docked", study_receptor=analysis / "receptor.pdb")
 
 
 def control_view(state) -> PoseView | None:

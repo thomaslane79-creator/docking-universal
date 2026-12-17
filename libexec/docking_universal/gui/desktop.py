@@ -1781,6 +1781,11 @@ if QtWidgets is not None:
             started = time.perf_counter()
             if view is None or self.viewer_widget is None:
                 return False
+            if getattr(view, 'study_receptor', None):
+                from dataclasses import replace
+                view = replace(view, observed_receptor_sources=tuple(
+                    (artifact.path, artifact.sha256) for artifact in reversed(self.state.artifacts)
+                    if artifact.kind == 'normalized_receptor_input' and artifact.sha256))
             existing = getattr(self, "_paired_interaction_window", None)
             if existing is not None and existing.view == view:
                 existing.show()
@@ -4819,6 +4824,11 @@ if QtWidgets is not None:
                     index = ranking.findData("gnina" if can_rescore else "engine")
                 ranking.setCurrentIndex(index)
             ranking.setEnabled(can_rescore and not active)
+            affinity = self.screening_setup_panel.predict_boltz_affinity
+            affinity_available = plan.get("boltz_affinity_available", False)
+            affinity.setEnabled(can_combine and affinity_available and not active)
+            affinity.setToolTip("Runs an extra local model to estimate IC50 for the predicted complex."
+                                if affinity_available else "Requires the local Boltz-2 affinity checkpoint.")
             ranking.setItemData(ranking.findData("consensus"),
                                 "Scores poses from both engines on their respective receptors." if can_combine
                                 else "Requires local GNINA and a configured Boltz-2 runtime and cache.",
@@ -4900,6 +4910,9 @@ if QtWidgets is not None:
             ranking = self.screening_setup_panel.pose_ranking
             requested_ranking = ranking.currentData() if ranking.isEnabled() else "engine"
             payload["pose_ranking"] = requested_ranking
+            affinity = self.screening_setup_panel.predict_boltz_affinity
+            if requested_ranking == "consensus" and affinity.isEnabled() and affinity.isChecked():
+                payload["boltz_affinity"] = True
             selection = self.screening_setup_panel.library_panel.selection()
             if selection is not None:
                 payload["ligand_selection"] = selection
@@ -6510,6 +6523,8 @@ if QtWidgets is not None:
                                             'Lowest docking energy among this compound’s retained clusters.')
                         if column == 0:
                             item.setData(QtCore.Qt.ItemDataRole.UserRole, row)
+                        if column == 9 and row.get('gnina_affinity_pk') is not None:
+                            item.setToolTip(f"GNINA predicted affinity {row['gnina_affinity_pk']:.2f} pK")
                         if column == 8:
                             item.setToolTip('A saved PLIP diagram is available.' if has_plip else 'PLIP interactions have not yet been saved for this cluster.')
                             if has_plip:

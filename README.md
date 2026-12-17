@@ -39,8 +39,15 @@ ligand state. It uses the approved pocket to align each prediction and checks
 the ligand's identity, geometry and position. GNINA scores Vina poses on the
 prepared receptor and Boltz-2 poses on their own predicted receptors. A
 qualifying Boltz-2 pose can lead when it outscores the top Vina pose. Review
-opens each pose with its own receptor. The energy tables report docking
-energies in kcal/mol, and the separate GNINA rankings use unitless CNNscores.
+opens each pose with its own receptor. For a Boltz-2 pose, turn on **Predicted
+rotamer changes** and select a highlighted residue to compare its retained
+study side chain with the prediction. Missing study coordinates are labeled
+**Modeled** when the prediction supplies them.
+
+Screening and full-study reports include GNINA's predicted pK for the leading
+pose at each site when available. Results Review also shows the estimate in
+the CNNscore tooltip. The docking energy and CNNscore still describe how the
+poses were ranked.
 
 For combined mode, make a local `boltz` installation available on PATH or set
 `DOCKING_UNIVERSAL_BOLTZ_PYTHON` to its Python executable. Set
@@ -51,6 +58,9 @@ is `BOLTZ_CACHE` or `~/.boltz`. The default accelerator is CPU. Set
 installation. The run uses local single-sequence inference without an online
 alignment service. Choose the method in **Pose ranking** after previewing the
 screening workload, or use `--pose-ranking consensus` from the command line.
+Select **Also predict Boltz-2 affinity** or pass `--boltz-affinity` to run the
+separate local affinity model when `boltz2_aff.ckpt` is available in the cache.
+The report labels this estimate as Boltz-2 pIC50.
 [GNINA documentation](https://github.com/gnina/gnina) · [Boltz prediction documentation](https://github.com/jwohlwend/boltz/blob/main/docs/prediction.md)
 
 ## Validation and scope

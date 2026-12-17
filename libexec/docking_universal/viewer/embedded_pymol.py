@@ -32,6 +32,9 @@ from ..pose_visuals import REPORT_POSE_COLORS
 # grid coordinates/radii. This is not a molecular solvent/cavity measurement.
 POCKET_SURFACE_PROBE = 1.4
 POCKET_SURFACE_STYLE = 'rolling-probe-1.4-quality-2-v1'
+ROTAMER_OBJECTS = ('du_rotamer_changed', 'du_rotamer_modeled', 'du_rotamer_study', 'du_rotamer_boltz')
+ROTAMER_COLORS = {'study': (0.05, 0.55, 0.78), 'boltz': (0.90, 0.41, 0.08),
+                  'modeled': (0.58, 0.27, 0.78)}
 
 
 def _box_cgo(cgo, center, size, rgb, *, line_width=2.0, cylinder_radius=None):
@@ -1362,6 +1365,49 @@ class EmbeddedPymolAdapter:
         (self.cmd.show if visible else self.cmd.hide)('cartoon', 'du_linked_receptor')
         self.widget.update()
 
+    def clear_rotamer_comparison(self):
+        for name in ROTAMER_OBJECTS:
+            self.cmd.delete(name)
+        self.widget.update()
+
+    def _load_rotamer_side_chains(self, name, groups, color, *, modeled=False):
+        records = []
+        serial = 1
+        for atoms in groups:
+            if not atoms:
+                continue
+            for atom in atoms:
+                records.append(f'ATOM  {serial:5d}' + atom[11:])
+                serial += 1
+            records.append('TER')
+        if not records:
+            return
+        self.cmd.read_pdbstr('\n'.join(records + ['END', '']), name, zoom=0)
+        self.cmd.hide('everything', name)
+        color_name = 'du_rotamer_color_' + color
+        self.cmd.set_color(color_name, ROTAMER_COLORS[color])
+        self.cmd.color(color_name, name)
+        self.cmd.set('stick_radius', .19, name)
+        self.cmd.show('sticks', name)
+        if modeled:
+            self.cmd.label(f'{name} and name CA', '"Modeled"')
+            self.cmd.set('label_color', color_name, name)
+
+    def show_rotamer_highlights(self, changes):
+        self.clear_rotamer_comparison()
+        self._load_rotamer_side_chains(
+            ROTAMER_OBJECTS[0], (row.boltz_atoms for row in changes if not row.modeled), 'boltz')
+        self._load_rotamer_side_chains(
+            ROTAMER_OBJECTS[1], (row.boltz_atoms for row in changes if row.modeled), 'modeled', modeled=True)
+        self.widget.update()
+
+    def show_rotamer_comparison(self, change, *, animate=False):
+        self.clear_rotamer_comparison()
+        self._load_rotamer_side_chains(ROTAMER_OBJECTS[2], (change.study_atoms,), 'study')
+        color = 'modeled' if change.modeled else 'boltz'
+        self._load_rotamer_side_chains(ROTAMER_OBJECTS[3], (change.boltz_atoms,), color, modeled=change.modeled)
+        self._center_review_selection(ROTAMER_OBJECTS[3], animate=animate)
+
     def enable_review_picking(self):
         """Route native picks to the review's single and double click handlers."""
         if getattr(self, '_review_pick_stack', None) is not None:
@@ -1375,7 +1421,7 @@ class EmbeddedPymolAdapter:
                 try:
                     indices = self.cmd.index('pk1')
                     if (not bondFlag and len(indices) == 1
-                            and indices[0][0] in {'du_linked_receptor', 'du_review_pose'}):
+                            and indices[0][0] in ('du_linked_receptor', 'du_review_pose', *ROTAMER_OBJECTS)):
                         model = self.cmd.get_model('pk1').atom
                         if model:
                             atom = model[0]

@@ -31,6 +31,10 @@ class BoltzRuntime:
     cache: Path
     accelerator: str
 
+    @property
+    def affinity_available(self):
+        return (self.cache / "boltz2_aff.ckpt").is_file()
+
 
 def find_boltz() -> BoltzRuntime | None:
     configured = os.environ.get("DOCKING_UNIVERSAL_BOLTZ_PYTHON")
@@ -294,7 +298,23 @@ def promote_boltz(vina, boltz, molecules, cutoff):
     return representatives
 
 
-def rescore_consensus(analysis, box, executable, runtime, vina_ranking):
+def _affinity_result(folder):
+    output = folder / "boltz_results_query/predictions/query/affinity_query.json"
+    try:
+        document = json.loads(output.read_text())
+        estimate = document["affinity_pred_value"]
+        probability = document["affinity_probability_binary"]
+        if (type(estimate) not in (int, float) or not math.isfinite(estimate)
+                or type(probability) not in (int, float) or not 0 <= probability <= 1):
+            raise ValueError("Invalid affinity estimate or binding probability")
+        return {"status": "completed", "affinity_log10_ic50_um": estimate,
+                "binding_probability": probability, "source_sha256": sha256(output)}
+    except (OSError, KeyError, ValueError) as exc:
+        error = folder / "affinity-error.txt"
+        return {"status": "unavailable", "message": error.read_text().strip() if error.is_file() else str(exc)}
+
+
+def rescore_consensus(analysis, box, executable, runtime, vina_ranking, *, predict_affinity=False):
     """Score three Boltz-2 draws and keep the Vina ranking whenever none qualifies."""
     from rdkit import Chem
 
@@ -302,6 +322,8 @@ def rescore_consensus(analysis, box, executable, runtime, vina_ranking):
     analysis = Path(analysis).resolve()
     folder = Path(tempfile.mkdtemp(prefix="boltz-", dir=analysis))
     result = {"schema_version": 1, "status": "failed", "candidate_folder": folder.name}
+    if predict_affinity:
+        result["boltz_affinity"] = {"status": "unavailable"}
     try:
         if vina_ranking["status"] != "completed":
             raise ValueError("Combined ranking requires the verified GNINA scores for the Vina poses")
@@ -316,11 +338,20 @@ def rescore_consensus(analysis, box, executable, runtime, vina_ranking):
                 for row in vina_ranking["clusters"]]
         center, size = read_box(Path(box))
         recipe, anchors, residues = pocket_recipe(analysis / "receptor.pdb", center, size, vina[0]["smiles"])
+        chemistry = Chem.MolFromSmiles(vina[0]["smiles"])
+        can_predict_affinity = (predict_affinity and runtime.affinity_available
+                                and chemistry is not None and chemistry.GetNumAtoms() <= 128)
+        if can_predict_affinity:
+            recipe["properties"] = [{"affinity": {"binder": "Z"}}]
+        elif predict_affinity:
+            result["boltz_affinity"]["message"] = "Affinity requires the local checkpoint and a supported ligand of at most 128 atoms."
         request = folder / "query.yaml"
         request.write_text(json.dumps(recipe, indent=2) + "\n")
         worker = Path(__file__).resolve().parents[2] / "docking-universal-boltz.py"
         command = [str(runtime.python), str(worker), str(request), "--cache", str(runtime.cache),
                    "--output", str(folder), "--accelerator", runtime.accelerator]
+        if can_predict_affinity:
+            command.append("--affinity")
         prediction_log = folder / "prediction.log"
         environment = dict(os.environ)
         environment.setdefault("NUMBA_CACHE_DIR", str(folder / "numba-cache"))
@@ -329,6 +360,8 @@ def rescore_consensus(analysis, box, executable, runtime, vina_ranking):
                                         timeout=7200, check=False)
         if prediction.returncode:
             raise ValueError(f"Boltz-2 exited with code {prediction.returncode}. Details are in {prediction_log}")
+        if can_predict_affinity:
+            result["boltz_affinity"] = _affinity_result(folder)
         output = folder / "boltz_results_query"
         graph = json.loads((folder / "ligand_graphs.json").read_text())
         candidates, rejections = [], []
@@ -347,7 +380,8 @@ def rescore_consensus(analysis, box, executable, runtime, vina_ranking):
                 with (folder / f"{stem}.score.log").open("w") as log:
                     type_predicted_receptor(receptor, typed, log)
                     ligand = gnina_ligand(sdf, molecule, vina_ranking.get("ligand_format", "pdbqt"))
-                    score, = _score_batch(executable, typed, [ligand], log)
+                    (score,), (affinity,) = _score_batch(
+                        executable, typed, [ligand], log, include_affinity=True)
             except failed as exc:
                 rejections.append({"model": rank, "message": str(exc)})
                 continue
@@ -358,6 +392,7 @@ def rescore_consensus(analysis, box, executable, runtime, vina_ranking):
                 "model": rank, "cnnscore": score, "pocket_alignment_rmsd_A": alignment,
                 "smiles": vina[0]["smiles"], "ligand_sha256": sha256(sdf),
                 "receptor_sha256": sha256(receptor), "typed_receptor_sha256": sha256(typed),
+                **({"cnnaffinity_pk": affinity} if affinity is not None else {}),
             })
         cutoff = float(json.loads((analysis / "clustering_manifest.json").read_text())["cluster_rmsd_angstrom"])
         chosen = promote_boltz(vina, candidates, molecules, cutoff)
@@ -371,6 +406,8 @@ def rescore_consensus(analysis, box, executable, runtime, vina_ranking):
                       clusters=[dict(row, rank=rank) for rank, row in enumerate(chosen, 1)])
     except failed as exc:
         result["message"] = str(exc)
+        if predict_affinity and result["boltz_affinity"] == {"status": "unavailable"}:
+            result["boltz_affinity"]["message"] = str(exc)
     staged = folder / CONSENSUS_FILE
     staged.write_text(json.dumps(result, indent=2, allow_nan=False) + "\n")
     staged.replace(analysis / CONSENSUS_FILE)

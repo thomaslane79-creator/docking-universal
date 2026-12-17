@@ -1519,6 +1519,8 @@ def parse_args():
     parser.add_argument("--charge-model", default="gasteiger")
     parser.add_argument("--analysis", choices=("none", "summary", "representatives"), default="representatives")
     add_pose_ranking_arguments(parser)
+    parser.add_argument("--boltz-affinity", action="store_true",
+                        help="Run the local Boltz-2 affinity model with combined pose ranking")
     parser.add_argument("--representatives", type=int, default=3)
     parser.add_argument("--cluster-rmsd", type=float, default=1.5, help="pose-clustering RMSD cutoff in A (default: 1.5)")
     parser.add_argument("--non-interactive", action="store_true")
@@ -1630,15 +1632,20 @@ def main():
         print(f"  Charge model: {locked_parameters.get('charge_model', 'NA')}")
     elif args.engine is None:
         args.engine = "vina"
+    if args.boltz_affinity and mode == "control":
+        raise SystemExit("Boltz-2 affinity is available for screening with combined pose ranking")
     if mode != "control":
         requested_ranking = args.pose_ranking
+        boltz_runtime = find_boltz() if requested_ranking == "consensus" else None
         try:
             args.pose_ranking = resolve_pose_ranking(
                 requested_ranking, args.engine, args.analysis, gnina_available=find_gnina() is not None,
-                boltz_available=requested_ranking == "consensus" and find_boltz() is not None,
+                boltz_available=boltz_runtime is not None,
             )
         except ValueError as exc:
             raise SystemExit(str(exc)) from None
+        if args.boltz_affinity and (boltz_runtime is None or not boltz_runtime.affinity_available):
+            raise SystemExit("Boltz-2 affinity requires combined pose ranking and the local affinity checkpoint")
         if requested_ranking == "auto" and args.pose_ranking == "engine" and args.engine == "vina" and args.analysis != "none":
             print("Local GNINA is unavailable. Results will be ranked by Vina energy.")
     if args.engine == 'adgpu':
@@ -2153,6 +2160,8 @@ def main():
             "--analysis", args.analysis, "--representatives", args.representatives,
             "--cluster-rmsd", args.cluster_rmsd, "--non-interactive", "--pose-ranking", args.pose_ranking,
         ]
+        if args.boltz_affinity:
+            command.append("--boltz-affinity")
         if mode == "screen":
             command += [
                 "--protocol", args.protocol,

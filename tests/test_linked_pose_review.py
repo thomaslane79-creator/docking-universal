@@ -11,6 +11,71 @@ from docking_universal.gui.linked_pose_review import (
 
 
 class LinkedIdentityTests(unittest.TestCase):
+    def test_boltz_review_uses_the_predicted_receptor_and_compares_clicked_side_chains(self):
+        import json
+        from unittest.mock import Mock, patch
+        from docking_universal.gui.qt import QtWidgets
+        from docking_universal.gui.interaction_review_window import InteractionReviewWindow
+        from docking_universal.gui.linked_pose_review import LinkedPosePanel
+        from docking_universal.protocol_finalization import sha256
+        from docking_universal.services.reclustering import INPUT_NAMES, input_hashes
+        from docking_universal.services.rotamer_comparison import SideChainChange
+
+        app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
+        with TemporaryDirectory() as temporary:
+            analysis = Path(temporary).resolve()
+            for name in INPUT_NAMES:
+                (analysis / name).write_text('\n')
+            (analysis / 'clustering_manifest.json').write_text('{"pose_count": 1}')
+            ranking = analysis / 'gnina_ranking.json'
+            ranking.write_text('{}')
+            predicted = analysis / 'boltz-model'
+            predicted.mkdir()
+            receptor, source = predicted / 'model-1.pdb', predicted / 'model-1.sdf'
+            receptor.write_text('predicted coordinates')
+            source.write_text('predicted ligand')
+            row = dict(pose_id=2, cluster_id=2, model=1, cnnscore=.8,
+                       receptor_sha256=sha256(receptor), ligand_sha256=sha256(source))
+            (analysis / 'consensus_ranking.json').write_text(json.dumps(dict(
+                status='completed', schema_version=1, candidate_folder=predicted.name,
+                gnina_ranking_sha256=sha256(ranking), source_input_sha256=input_hashes(analysis),
+                candidates=[row], clusters=[row])))
+            cache = analysis / 'pose_interactions' / 'pose_0002'
+            (cache / 'plip').mkdir(parents=True)
+            diagram, ligand, xml = cache / 'interaction_diagram.png', cache / 'pose.sdf', cache / 'plip/report.xml'
+            diagram.write_text('retained diagram')
+            ligand.write_text('retained pose')
+            xml.write_text('<report><bindingsite><interactions/></bindingsite></report>')
+            diagram.with_suffix('.manifest.json').write_text(
+                '{"schema_name":"docking-universal-poseedit-render","renderer_policy":"approved-poseedit-local-v1"}')
+            (cache / 'input_manifest.json').write_text(json.dumps(dict(
+                receptor=str(receptor), receptor_sha256=sha256(receptor), pose_source=str(source),
+                pose_source_sha256=sha256(source), pose={'pose_id': 2})))
+            result = dict(receptor=str(receptor), pose_id=2, ligand=str(ligand), plip_xml=str(xml), diagram=str(diagram))
+            (cache / 'interaction_manifest.json').write_text(json.dumps(result))
+            view = pose_view(diagram)
+            self.assertEqual(view.receptor, receptor)
+            self.assertEqual(view.study_receptor, analysis / 'receptor.pdb')
+            adapter = Mock()
+            adapter.show_review_contacts.return_value = {}
+            changed = SideChainChange('A', '112B', 'SER', False, ((1, -60, 60),), ('study',), ('predicted',))
+            modeled = SideChainChange('A', '113', 'THR', True, (), (), ('predicted',))
+            window = InteractionReviewWindow(view, LinkedPosePanel(), QtWidgets.QWidget(), adapter)
+            with patch('docking_universal.services.rotamer_comparison.compare_side_chains',
+                       return_value=(changed, modeled)):
+                window.rotamer_toggle.click()
+            self.assertIn('Modeled', window.rotamer_selector.itemText(2))
+            window.clicked_3d_residue({'chain': 'A', 'number': '112B', 'name': 'SER', 'object': 'du_rotamer_changed'})
+            adapter.show_rotamer_comparison.assert_called_once_with(changed, animate=False)
+            self.assertIn('χ1', window.status.text())
+            window.rotamer_toggle.click()
+            adapter.clear_rotamer_comparison.assert_called_once()
+            window.dispose()
+            window.close()
+            result['receptor'] = str(view.study_receptor)
+            (cache / 'interaction_manifest.json').write_text(json.dumps(result))
+            self.assertIsNone(pose_view(diagram))
+
     def test_global_closest_control_diagram_links_exact_pose_and_rank_color(self):
         from docking_universal.pose_visuals import write_pose_view
         with TemporaryDirectory() as temporary:

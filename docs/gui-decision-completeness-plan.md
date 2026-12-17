@@ -393,6 +393,10 @@ Vina rank. The user approved GNINA ranking as the available default for Vina
 screening and a separate Vina and Boltz-2 option on December 13. Both modes
 use local GNINA scoring. The full PoseX comparison continues independently.
 The screening ranking control explains the quick and combined options in place.
+Consensus interaction review compares nearby side chains in the study frame
+and identifies coordinates modeled by Boltz-2. Screening and full-study
+reports show available GNINA affinity estimates and optional Boltz-2 affinity
+estimates alongside the pose-ranking results.
 Site selection and protocol help guide the choice of search region and additional sampling.
 
 ## Revised interaction rule (2026-09-23)

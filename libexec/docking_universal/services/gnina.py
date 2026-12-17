@@ -22,6 +22,7 @@ LOG_FILE = "gnina_rescoring.log"
 BATCH_SIZE = 128
 MODEL_BLOCK = re.compile(r"^MODEL[ \t]+(\d+)[ \t]*\n(.*?)^ENDMDL[ \t]*$", re.M | re.S)
 CNN_SCORE = re.compile(r"^CNNscore:[ \t]*(\S+)", re.M)
+CNN_AFFINITY = re.compile(r"^CNNaffinity:[ \t]*(\S+)", re.M)
 POSE_RANKINGS = ("auto", "gnina", "consensus", "engine")
 POSE_RANKING_LABELS = {
     "gnina": "Vina + GNINA",
@@ -97,7 +98,7 @@ def _pose_files(analysis, records, directory):
     return files, {source: digest for source, (digest, _models) in sources.items()}
 
 
-def _score_batch(executable, receptor, poses, log):
+def _score_batch(executable, receptor, poses, log, *, include_affinity=False):
     # GNINA processes score-only ligands with a single worker in input order.
     # Repeated poses at the end also check positional association within each batch.
     checks = sorted({0, len(poses) // 2, len(poses) - 1}, reverse=True)
@@ -116,17 +117,32 @@ def _score_batch(executable, receptor, poses, log):
     scores = values[:len(poses)]
     if any(abs(values[len(poses) + offset] - scores[index]) > 0.0001 for offset, index in enumerate(checks)):
         raise ValueError("GNINA's repeated scores did not match their input poses.")
-    return scores
+    if not include_affinity:
+        return scores
+    # Keep pose ranking usable when a build omits affinity or returns an
+    # invalid prediction. Require the same batch and repeat ordering.
+    try:
+        affinities = [float(value) for value in CNN_AFFINITY.findall(result.stdout)]
+    except ValueError:
+        affinities = []
+    if (len(affinities) != len(values) or not all(map(math.isfinite, affinities))
+            or any(abs(affinities[len(poses) + offset] - affinities[index]) > 0.0001
+                   for offset, index in enumerate(checks))):
+        affinities = [None] * len(poses)
+    return scores, affinities[:len(poses)]
 
 
 def _score_files(executable, receptor, files, log):
-    scores = []
+    scores, affinities = [], []
     for start in range(0, len(files), BATCH_SIZE):
-        scores.extend(_score_batch(executable, receptor, files[start:start + BATCH_SIZE], log))
-    return scores
+        batch_scores, batch_affinities = _score_batch(
+            executable, receptor, files[start:start + BATCH_SIZE], log, include_affinity=True)
+        scores.extend(batch_scores)
+        affinities.extend(batch_affinities)
+    return scores, affinities
 
 
-def _rank_clusters(analysis, scores):
+def _rank_clusters(analysis, scores, affinities=None):
     with (analysis / "pose_inventory.csv").open(newline="") as stream:
         members = {}
         for row in csv.DictReader(stream):
@@ -137,7 +153,10 @@ def _rank_clusters(analysis, scores):
     clusters = []
     for cluster_id, poses in members.items():
         pose, _energy = min(poses, key=lambda p: (-scores[p[0] - 1], p[1], p[0]))
-        clusters.append({"cluster_id": cluster_id, "pose_id": pose, "cnnscore": scores[pose - 1]})
+        row = {"cluster_id": cluster_id, "pose_id": pose, "cnnscore": scores[pose - 1]}
+        if affinities is not None and affinities[pose - 1] is not None:
+            row["cnnaffinity_pk"] = affinities[pose - 1]
+        clusters.append(row)
     clusters.sort(key=lambda row: (-row["cnnscore"], original_rank[row["cluster_id"]]))
     return [dict(row, rank=rank) for rank, row in enumerate(clusters, 1)]
 
@@ -157,7 +176,7 @@ def rescore(analysis: Path, receptor: Path, executable: Path) -> dict:
             with (analysis / LOG_FILE).open("w") as log:
                 log.write(version.stdout)
                 try:
-                    scores = _score_files(executable, receptor, files, log)
+                    scores, affinities = _score_files(executable, receptor, files, log)
                 except (RuntimeError, ValueError) as exc:
                     log.write(f"GNINA PDBQT attempt: {exc}\nRescoring the verified retained SDF coordinates.\n")
                     ligand_format = "sdf"
@@ -165,8 +184,8 @@ def rescore(analysis: Path, receptor: Path, executable: Path) -> dict:
                     for path, record in zip(files, records):
                         with sdf_writer(path) as writer:
                             writer.write(record["molecule"])
-                    scores = _score_files(executable, receptor, files, log)
-            rankings = _rank_clusters(analysis, scores)
+                    scores, affinities = _score_files(executable, receptor, files, log)
+            rankings = _rank_clusters(analysis, scores, affinities)
             if input_hashes(analysis) != source_hashes or any(
                 sha256(path) != digest for path, digest in {**hashes, **pose_hashes}.items()
             ):
@@ -179,7 +198,8 @@ def rescore(analysis: Path, receptor: Path, executable: Path) -> dict:
                 "source_input_sha256": source_hashes,
                 "source_pose_sha256": {str(path.relative_to(analysis.parent)): digest
                                        for path, digest in pose_hashes.items()},
-                "pose_scores": scores, "clusters": rankings, "ligand_format": ligand_format,
+                "pose_scores": scores, "pose_affinities_pk": affinities,
+                "clusters": rankings, "ligand_format": ligand_format,
             }
         except (OSError, ValueError, RuntimeError, KeyError, subprocess.SubprocessError) as exc:
             result = {"status": "failed", "message": str(exc)}
@@ -208,7 +228,12 @@ def read_ranking(analysis: Path) -> tuple[dict, str | None]:
                 or any(not isinstance(value, (int, float)) or not math.isfinite(value)
                        or not 0.0 <= value <= 1.0 for value in scores)):
             raise ValueError("Saved GNINA ranking differs from these retained poses.")
-        if clusters != _rank_clusters(analysis, scores):
+        affinities = result.get("pose_affinities_pk")
+        if affinities is not None and (len(affinities) != len(scores) or any(
+                value is not None and (type(value) not in (int, float) or not math.isfinite(value))
+                for value in affinities)):
+            raise ValueError("Saved GNINA affinity estimates differ from the retained pose inventory.")
+        if clusters != _rank_clusters(analysis, scores, affinities):
             raise ValueError("Saved GNINA ranking differs from its cluster scores.")
         return {str(row["cluster_id"]): row for row in clusters}, None
     except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:

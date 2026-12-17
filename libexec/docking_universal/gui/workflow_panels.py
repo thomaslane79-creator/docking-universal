@@ -997,6 +997,14 @@ class ScreeningSetupPanel(QtWidgets.QWidget):
         settings_grid.addWidget(ranking_label, ranking_row, 0, QtCore.Qt.AlignmentFlag.AlignTop)
         settings_grid.addWidget(self.pose_ranking, ranking_row, 1, QtCore.Qt.AlignmentFlag.AlignTop)
         settings_grid.addWidget(self.pose_ranking_note, ranking_row, 2)
+        self.predict_boltz_affinity = QtWidgets.QCheckBox("Also predict Boltz-2 affinity")
+        self.predict_boltz_affinity.setObjectName("screening_boltz_affinity")
+        self.predict_boltz_affinity.setToolTip("Runs an extra local model to estimate IC50 for the predicted complex.")
+        settings_grid.addWidget(self.predict_boltz_affinity, ranking_row + 1, 1, 1, 2)
+        self.predict_boltz_affinity.hide()
+        self.pose_ranking.currentIndexChanged.connect(
+            lambda: self.predict_boltz_affinity.setVisible(self.pose_ranking.currentData() == "consensus")
+        )
         form.addRow(settings_grid)
         for key, widget, explanation in (
                 ('stop_on_error', self.stop_on_error,

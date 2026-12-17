@@ -17,6 +17,11 @@ used to generate it. Keep the score type and exact pose and receptor pairing
 visible in review. Validate the default, the combined run, and reopening
 existing results. The full PoseX comparison continues in its original checkout.
 
+On December 16 the user approved comparing predicted side chains with the
+study coordinates in consensus review and adding affinity estimates to the
+reports. GNINA pK is retained during the usual scoring pass. The separate
+Boltz-2 affinity model is an optional local calculation.
+
 ### Guidance for choosing docking options (2026-12-13)
 
 The user requested in-app coaching based on the paired benchmarks. Use the

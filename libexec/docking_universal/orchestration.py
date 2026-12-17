@@ -1563,7 +1563,9 @@ class ProtocolWorkflowRunner:
         from .services.boltz_consensus import find_boltz
         from .services.gnina import find_gnina
         plan["gnina_available"] = plan["engine"] == "vina" and find_gnina() is not None
-        plan["boltz_available"] = plan["gnina_available"] and find_boltz() is not None
+        boltz = find_boltz() if plan["gnina_available"] else None
+        plan["boltz_available"] = boltz is not None
+        plan["boltz_affinity_available"] = boltz is not None and boltz.affinity_available
         return plan
 
     def start_screening(
@@ -1588,7 +1590,7 @@ class ProtocolWorkflowRunner:
         allowed = {
             "ligand_source", "output_directory", "analysis", "representatives",
             "cluster_rmsd", "exploratory_use_approved", "stop_on_error",
-            "ligand_selection", "cpu", "gnina_rescore", "pose_ranking",
+            "ligand_selection", "cpu", "gnina_rescore", "pose_ranking", "boltz_affinity",
         }
         unknown = set(payload) - allowed
         if unknown:
@@ -1618,6 +1620,11 @@ class ProtocolWorkflowRunner:
             gnina_available=plan.get("gnina_available", False),
             boltz_available=plan.get("boltz_available", False),
         )
+        predict_affinity = payload.get("boltz_affinity", False)
+        if type(predict_affinity) is not bool:
+            raise ValueError("Boltz-2 affinity must be selected explicitly")
+        if predict_affinity and (pose_ranking != "consensus" or not plan.get("boltz_affinity_available")):
+            raise ValueError("Boltz-2 affinity requires combined pose ranking and the local affinity checkpoint")
         representatives = int(payload.get("representatives", 3))
         cluster_rmsd = float(payload.get("cluster_rmsd", 1.5))
         if representatives < 1 or cluster_rmsd <= 0:
@@ -1634,6 +1641,8 @@ class ProtocolWorkflowRunner:
             "--analysis", analysis, "--representatives", str(representatives),
             "--cluster-rmsd", str(cluster_rmsd), "--non-interactive", "--pose-ranking", pose_ranking,
         ]
+        if predict_affinity:
+            command.append("--boltz-affinity")
         if plan["exploratory_authorization_required"]:
             command.append("--accept-exploratory-protocol")
         if payload.get("stop_on_error") is True:

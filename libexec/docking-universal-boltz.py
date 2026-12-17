@@ -41,15 +41,17 @@ def main():
     parser.add_argument("--output", required=True, type=Path)
     parser.add_argument("--cache", required=True, type=Path)
     parser.add_argument("--accelerator", choices=("cpu", "gpu", "mps"), default="cpu")
+    parser.add_argument("--affinity", action="store_true", help="also run the separate local affinity model")
     args = parser.parse_args()
 
     import torch
     from boltz import main as boltz
 
     recipe = json.loads(args.input.read_text())
-    if "properties" in recipe or any(entity.get("protein", {}).get("msa") != "empty"
+    expected = [{"affinity": {"binder": "Z"}}] if args.affinity else []
+    if recipe.get("properties", []) != expected or any(entity.get("protein", {}).get("msa") != "empty"
                                      for entity in recipe["sequences"] if "protein" in entity):
-        raise ValueError("Screening uses local single-sequence structure prediction")
+        raise ValueError("Screening requires a local single-sequence input and an explicitly selected affinity run")
     cache = args.cache.resolve()
     checkpoint = cache / "boltz2_conf.ckpt"
     if not checkpoint.is_file() or not (cache / "mols").is_dir():
@@ -59,10 +61,17 @@ def main():
         if Path(requested_cache).resolve() != cache:
             raise ValueError("The Boltz-2 model cache changed")
 
-    with checkpoint.open("rb") as stream:
+    def checkpoint_hash(path):
         fingerprint = sha256()
-        for block in iter(lambda: stream.read(1024 * 1024), b""):
-            fingerprint.update(block)
+        with path.open("rb") as stream:
+            for block in iter(lambda: stream.read(1024 * 1024), b""):
+                fingerprint.update(block)
+        return fingerprint.hexdigest()
+
+    affinity_settings = {}
+    if args.affinity:
+        affinity_settings = {"affinity_checkpoint_sha256": checkpoint_hash(cache / "boltz2_aff.ckpt"),
+                             "affinity_sampling_steps": 200, "affinity_diffusion_samples": 5}
     for distribution in ("boltz", "boltz2-opt"):
         try:
             model_version = version(distribution)
@@ -72,22 +81,31 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     (args.output / "runtime.json").write_text(json.dumps({
         "boltz_version": model_version, "model_entrypoint_sha256": sha256(Path(boltz.__file__).read_bytes()).hexdigest(),
-        "checkpoint_sha256": fingerprint.hexdigest(),
+        "checkpoint_sha256": checkpoint_hash(checkpoint),
         "accelerator": args.accelerator, "diffusion_samples": 3, "sampling_steps": 100,
-        "recycling_steps": 3, "seed": 20261211,
+        "recycling_steps": 3, "seed": 20261211, **affinity_settings,
     }, indent=2) + "\n")
 
     # Boltz otherwise checks for affinity weights even for structure-only inputs.
     boltz.download_boltz2 = use_installed_cache
     boltz._download = no_download
     torch.set_num_threads(4)
-    boltz.cli([
+    command = [
         "predict", str(args.input.resolve()), "--out_dir", str(args.output.resolve()),
         "--cache", str(cache), "--model", "boltz2", "--accelerator", args.accelerator,
         "--devices", "1", "--recycling_steps", "3", "--sampling_steps", "100",
         "--diffusion_samples", "3", "--max_parallel_samples", "1", "--num_workers", "0",
         "--seed", "20261211", "--output_format", "mmcif", "--no_kernels",
-    ], standalone_mode=False)
+    ]
+    if args.affinity:
+        command.extend(("--sampling_steps_affinity", "200", "--diffusion_samples_affinity", "5"))
+    try:
+        boltz.cli(command, standalone_mode=False)
+    except (Exception, SystemExit) as exc:
+        model = args.output / f"boltz_results_{args.input.stem}" / "predictions" / args.input.stem
+        if not args.affinity or not (model / f"{args.input.stem}_model_0.cif").is_file():
+            raise
+        (args.output / "affinity-error.txt").write_text(str(exc) + "\n")
     write_ligand_graphs(args.output, args.input.stem)
 
 

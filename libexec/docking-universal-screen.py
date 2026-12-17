@@ -72,6 +72,8 @@ def main():
     parser.add_argument("--check-only", action="store_true", help="validate protocol, ligand, receptor, and box without docking")
     parser.add_argument("--analysis", choices=("none", "summary", "representatives"), default="representatives", help="none: docking only; summary: cluster tables; representatives: tables plus selected PLIP/PyMOL output (default)")
     add_pose_ranking_arguments(parser)
+    parser.add_argument("--boltz-affinity", action="store_true",
+                        help="Run the local Boltz-2 affinity model with combined pose ranking")
     parser.add_argument("--representatives", type=int, default=3, help="number of lowest-energy distinct pose clusters analyzed (default: 3)")
     parser.add_argument("--cluster-rmsd", type=float, default=1.5, help="cross-run symmetry-aware no-fit heavy-atom RMSD cutoff in A (default: 1.5)")
     parser.add_argument("--mk-export", default="mk_export.py")
@@ -262,6 +264,8 @@ def main():
                                               gnina_available=gnina is not None, boltz_available=boltz is not None)
     except ValueError as exc:
         parser.error(str(exc))
+    if args.boltz_affinity and (ranking_method != "consensus" or not boltz.affinity_available):
+        parser.error("Boltz-2 affinity requires combined pose ranking and the local affinity checkpoint")
     if args.pose_ranking == "auto" and ranking_method == "engine" and engine == "vina" and args.analysis != "none":
         print("Local GNINA is unavailable. Results will be ranked by Vina energy.")
 
@@ -380,6 +384,7 @@ def main():
         "docking_site_count": len(boxes),
         "engine": engine,
         "pose_ranking": ranking_method,
+        "boltz_affinity_requested": args.boltz_affinity,
         "site_pose_rankings": [],
         **({'scoring_function':'AD4','ad4_settings':parameters['ad4'],
             'ad4_grids':[region['ad4_grid'] for region in boxes]} if engine=='adgpu' else {}),
@@ -417,12 +422,17 @@ def main():
             feedback('gnina', f'Rescoring Vina poses with GNINA for site {site_progress}…')
             ranking = rescore(analysis, receptor, gnina)
             scored = {"site": site_number, "method": "gnina", "status": ranking["status"]}
+            if args.boltz_affinity:
+                scored["boltz_affinity"] = {"status": "unavailable"}
             if ranking["status"] == "failed":
                 print(f"GNINA rescoring failed for site {site_number}: {ranking['message']}", file=sys.stderr)
                 scored.update(method="engine", message=ranking["message"])
             elif ranking_method == "consensus":
                 feedback('boltz', f'Predicting and scoring Boltz-2 poses for site {site_number}/{len(boxes)}…')
-                result = rescore_consensus(analysis, site_box, gnina, boltz, ranking)
+                result = rescore_consensus(analysis, site_box, gnina, boltz, ranking,
+                                           predict_affinity=args.boltz_affinity)
+                if args.boltz_affinity:
+                    scored["boltz_affinity"] = result["boltz_affinity"]
                 if result["status"] == "completed" and result["candidates"]:
                     scored.update(method="consensus", eligible_boltz_poses=len(result["candidates"]),
                                   lead_source=result["clusters"][0]["method"], rejected=result["rejected"])
@@ -437,6 +447,7 @@ def main():
                 scored["representatives"] = [{
                     "rank": row["rank"], "cluster": row["cluster_id"], "pose": row["pose_id"],
                     "source": row.get("method", "vina"), "cnnscore": row["cnnscore"],
+                    **({"cnnaffinity_pk": row["cnnaffinity_pk"]} if "cnnaffinity_pk" in row else {}),
                 } for row in ranking["clusters"][:args.representatives]]
             manifest["site_pose_rankings"].append(scored)
         if args.analysis == "representatives":

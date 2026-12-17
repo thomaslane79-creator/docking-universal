@@ -3187,8 +3187,20 @@ def build_report(resources):
             Paragraph(escape(", ".join(labels)) + ". GNINA CNNscores are unitless. "
                       "The docking energy tables and figures summarize the Vina search.", styles["SmallDU"]),
         ]
-        if len(pose_rankings) <= 8:
+        show_gnina_affinity = any("cnnaffinity_pk" in next(iter(site.get("representatives", [])), {})
+                                  for site in pose_rankings)
+        show_boltz_affinity = any("boltz_affinity" in site for site in pose_rankings)
+        if len(pose_rankings) <= 8 or show_gnina_affinity or show_boltz_affinity:
             ranking_rows = [["Ligand", "Region", "Ranking", "Leading pose", "CNNscore"]]
+            widths = [1.5, .8, 1.75, 1.35, .85]
+            if show_gnina_affinity or show_boltz_affinity:
+                widths = [1.10, .55, 1.4, .95, .57]
+            if show_gnina_affinity:
+                ranking_rows[0].append("GNINA pK")
+                widths.append(.78)
+            if show_boltz_affinity:
+                ranking_rows[0].append("Boltz-2 pIC50")
+                widths.append(.9)
             for site in pose_rankings:
                 region = regions_by_number.get(str(site["site"])) or f"Site {site['site']}"
                 lead = next(iter(site.get("representatives", [])), {})
@@ -3197,9 +3209,23 @@ def build_report(resources):
                     label += " fallback"
                 generator = {"vina": "Vina", "boltz2": "Boltz-2"}.get(lead.get("source"))
                 pose = f"{generator} · {lead['pose']}" if generator else "—"
-                ranking_rows.append([site["compound"], region, label, pose,
-                                     f"{lead['cnnscore']:.5f}" if lead else "—"])
-            story += [Spacer(1, 4), table(ranking_rows, [1.5*inch, .8*inch, 1.75*inch, 1.35*inch, .85*inch], compact=True)]
+                row = [site["compound"], region, label, pose, f"{lead['cnnscore']:.5f}" if lead else "—"]
+                if show_gnina_affinity:
+                    pk = lead.get("cnnaffinity_pk")
+                    row.append(f"{pk:.2f}" if pk is not None else "—")
+                if show_boltz_affinity:
+                    affinity = site.get("boltz_affinity", {})
+                    estimate = affinity.get("affinity_log10_ic50_um")
+                    row.append(f"{6 - estimate:.2f}" if affinity.get("status") == "completed" and estimate is not None
+                               else "Unavailable" if affinity else "—")
+                ranking_rows.append(row)
+            story += [Spacer(1, 4), table(ranking_rows, [width * inch for width in widths], compact=True)]
+            if show_gnina_affinity:
+                story.append(Paragraph("GNINA pK estimates the leading pose’s affinity on its scored receptor. "
+                                       "The model was trained on a mix of Kd, Ki and IC50 labels.", styles["SmallDU"]))
+            if show_boltz_affinity:
+                story.append(Paragraph("Boltz-2 pIC50 is an optional prediction from a separate pass on its own "
+                                       "predicted complex. Affinity estimates do not affect pose ranking.", styles["SmallDU"]))
         story.append(Spacer(1, 8))
     inventory = read_json(args.study / "inputs" / "compound_library_inventory.json")
     inventory_rows = inventory.get("compounds", inventory.get("entries", []))
