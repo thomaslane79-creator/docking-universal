@@ -2828,7 +2828,7 @@ if QtWidgets is not None:
                 getattr(getattr(self.viewer_coordinator, 'adapter', None), 'set_pockets_hidden', None)))
             self.all_pockets_toggle.setVisible(pocket_review and callable(
                 getattr(getattr(self.viewer_coordinator, 'adapter', None), 'show_pocket_space', None)))
-            self.receptor_surface_control.refresh_context()
+            self.receptor_surface_control.refresh_context(ligand_review=pocket_review)
             self.candidates.setVisible(pocket_review)
             self.region_approval_controls.setVisible(pocket_review)
             if hasattr(self, "stage_form_scroll"):

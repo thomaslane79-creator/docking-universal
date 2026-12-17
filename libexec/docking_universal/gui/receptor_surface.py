@@ -1,4 +1,4 @@
-"""Opt-in receptor surface modes for the embedded structural review."""
+"""Opt-in molecular surfaces for the embedded structural review."""
 
 from pathlib import Path
 import re
@@ -15,6 +15,7 @@ class ReceptorSurfaceControl(QtWidgets.QWidget):
         self._process = None
         self._context = None
         self._map = None
+        self._ligand_review = False
         layout = QtWidgets.QHBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         self.mode = QtWidgets.QComboBox()
@@ -34,16 +35,25 @@ class ReceptorSurfaceControl(QtWidgets.QWidget):
         self.key.hide()
         layout.addWidget(self.key)
         self.mode.currentIndexChanged.connect(self._mode_changed)
+        self.ligand_surface = QtWidgets.QCheckBox("Ligand surface")
+        self.ligand_surface.setObjectName("ligand_surface_toggle")
+        self.ligand_surface.setToolTip(
+            "Show a translucent molecular surface around each visible ligand. "
+            "The surface follows the ligand’s atom colors."
+        )
+        self.ligand_surface.toggled.connect(self._set_ligand_surface)
+        layout.addWidget(self.ligand_surface)
         self.hide()
 
-    def _review_source(self):
-        coordinator = self.owner.viewer_coordinator
-        adapter = getattr(coordinator, "adapter", None)
-        if not callable(getattr(adapter, "show_receptor_surface", None)):
-            return None
+    def _review_adapter(self):
         if (getattr(self.owner, "_workflow_target", None) != "central"
                 or getattr(self.owner, "_linked_pose_active", False)
                 or getattr(self.owner, "_paired_interaction_window", None) is not None):
+            return None
+        return getattr(self.owner.viewer_coordinator, "adapter", None)
+
+    def _review_source(self):
+        if not callable(getattr(self._review_adapter(), "show_receptor_surface", None)):
             return None
         artifacts = self.owner.state.artifacts
         receptor = next((item for item in artifacts if item.kind == "prepared_receptor_structure"), None)
@@ -55,17 +65,42 @@ class ReceptorSurfaceControl(QtWidgets.QWidget):
         cache = self.owner.store.path_for(self.owner.study_id).parent / "receptor_surface_maps"
         return Path(receptor.path), receptor.sha256, cache / f"{MAP_VERSION}-{receptor.sha256}"
 
-    def refresh_context(self):
+    def refresh_context(self, *, ligand_review=None):
+        if ligand_review is not None:
+            self._ligand_review = ligand_review
         source = self._review_source()
         if source != self._context:
-            self.reset()
+            self._reset_receptor()
             self.stop()
             self._context = source
-        self.setVisible(source is not None)
+        ligand_available = bool(self._ligand_review
+                               and callable(getattr(self._review_adapter(), "set_ligand_surface_visible", None)))
         connected = getattr(self.owner.viewer_coordinator, "connected", False)
+        if not ligand_available:
+            self.ligand_surface.setChecked(False)
+        self.ligand_surface.setVisible(ligand_available)
+        self.ligand_surface.setEnabled(bool(connected))
+        self.mode.setVisible(source is not None)
         self.mode.setEnabled(bool(source and connected and self._process is None))
+        self.setVisible(source is not None or ligand_available)
+
+    def _set_ligand_surface(self, visible):
+        coordinator = self.owner.viewer_coordinator
+        adapter = getattr(coordinator, "adapter", None)
+        display = getattr(adapter, "set_ligand_surface_visible", None)
+        if callable(display) and coordinator.connected:
+            try:
+                display(visible)
+            except (OSError, RuntimeError, ValueError) as exc:
+                with QtCore.QSignalBlocker(self.ligand_surface):
+                    self.ligand_surface.setChecked(False)
+                self.owner.statusBar().showMessage(f"Ligand surface unavailable. {exc}", 20000)
 
     def reset(self):
+        self._reset_receptor()
+        self.ligand_surface.setChecked(False)
+
+    def _reset_receptor(self):
         if self._map is not None:
             adapter = getattr(self.owner.viewer_coordinator, "adapter", None)
             if adapter is not None:
@@ -90,11 +125,11 @@ class ReceptorSurfaceControl(QtWidgets.QWidget):
 
     def _mode_changed(self, _index):
         if self.mode.currentData() == "off":
-            self.reset()
+            self._reset_receptor()
             self.owner._layout_pocket_controls()
             return
         if not self._context or not self.owner.viewer_coordinator.connected:
-            self.reset()
+            self._reset_receptor()
             return
         receptor, digest, cache = self._context
         try:
@@ -185,6 +220,6 @@ class ReceptorSurfaceControl(QtWidgets.QWidget):
         self.owner._layout_pocket_controls()
 
     def _show_error(self, detail):
-        self.reset()
+        self._reset_receptor()
         self.owner.statusBar().showMessage(f"Receptor surface unavailable. {detail}", 20000)
         self.owner._layout_pocket_controls()

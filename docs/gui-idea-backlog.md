@@ -346,6 +346,11 @@ request and reuses a verified cache for the same receptor. Native acceptance
 checks include changing the display while a pocket is selected, restoring
 the receptor view, and rejecting unsupported components.
 
+Structural Review also offers an independent translucent molecular surface
+for visible experimental ligands. It uses the retained ligand coordinates and
+atom colors. The saved QM/report projections are specific to their prepared
+geometry and remain a separate electrostatic analysis.
+
 ### Compact GUI explanations (authorized 2026-11-04)
 
 The user reports excessive text throughout the interface and explicitly requests

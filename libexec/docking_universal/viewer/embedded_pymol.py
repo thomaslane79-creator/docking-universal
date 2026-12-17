@@ -37,6 +37,7 @@ RECEPTOR_SURFACE = 'du_receptor_surface'
 RECEPTOR_FIELD = 'du_receptor_surface_field'
 RECEPTOR_RAMP = 'du_receptor_surface_ramp'
 RECEPTOR_SURFACE_ANCHORS = 'du_receptor_surface_anchors'
+LIGAND_SURFACE_PREFIX = 'du_ligand_surface_'
 ROTAMER_COLORS = {'study': (0.05, 0.55, 0.78), 'boltz': (0.90, 0.41, 0.08),
                   'modeled': (0.58, 0.27, 0.78)}
 
@@ -330,6 +331,7 @@ class EmbeddedPymolAdapter:
         self._hidden_source_box: str | None = None
         self._hidden_redundant_boxes: list[str] = []
         self._visible_associated_object_names: set[str] = set()
+        self._ligand_surface_visible = False
         self._input_preview = None
 
     def begin_input_preview(self, path: Path | str) -> dict[str, Any]:
@@ -651,6 +653,8 @@ class EmbeddedPymolAdapter:
             self.cmd.set_view(view)
         self.widget._du_box_bounds = [[values[i] - values[i+3]/2 for i in range(3)],
                                      [values[i] + values[i+3]/2 for i in range(3)]]
+        if self._ligand_surface_visible:
+            self._sync_ligand_surfaces()
         self.expand_scene_clipping()
         self.widget.update()
         return {
@@ -1019,6 +1023,8 @@ class EmbeddedPymolAdapter:
         for name in self.cmd.get_names("objects"):
             if name == "du_review_pose" or name.startswith(("du_multi_pose_", "du_evidence_")):
                 self.cmd.disable(name)
+        if self._ligand_surface_visible:
+            self._sync_ligand_surfaces()
         self.widget.update()
 
     def set_pockets_hidden(self, hidden):
@@ -1026,6 +1032,43 @@ class EmbeddedPymolAdapter:
             self.cmd, hidden, getattr(self, '_temporarily_hidden_pockets', set()), self.pockets,
         )
         self.widget.update()
+
+    def set_ligand_surface_visible(self, visible):
+        self._ligand_surface_visible = bool(visible)
+        try:
+            self._sync_ligand_surfaces()
+        except Exception as exc:
+            self._ligand_surface_visible = False
+            self._sync_ligand_surfaces()
+            raise ValueError(str(exc)) from exc
+        finally:
+            self.widget.update()
+
+    def _sync_ligand_surfaces(self):
+        from ..figure_theme import Surface
+
+        objects = set(self.cmd.get_names('objects'))
+        surfaces = {name for name in objects if name.startswith(LIGAND_SURFACE_PREFIX)}
+        targets = {}
+        if self._ligand_surface_visible:
+            enabled = self.cmd.get_names('objects', enabled_only=1)
+            targets = {
+                LIGAND_SURFACE_PREFIX + name: name for name in enabled
+                if (name == 'ligand_site_representative'
+                    or name.startswith(('du_evidence_', 'ligand_site_representative_')))
+                and self.cmd.get_type(name) == 'object:molecule'
+            }
+        for obsolete in surfaces - targets.keys():
+            self.cmd.delete(obsolete)
+        for name, source in targets.items():
+            if name in surfaces:
+                continue
+            self.cmd.create(name, source, zoom=0)
+            self.cmd.hide('everything', name)
+            self.cmd.set('pickable', 0, name)
+            self.cmd.set('transparency', Surface.ligand_transparency, name)
+            self.cmd.set('surface_quality', 2, name)
+            self.cmd.show('surface', name)
 
     def show_receptor_surface(self, manifest, *, mode, geometry=None):
         """Overlay the verified molecular surface without moving the view."""
@@ -1125,6 +1168,8 @@ class EmbeddedPymolAdapter:
                     self.cmd.hide("surface", name)
                 if name.startswith(("du_evidence_", "ligand_site_representative")):
                     self.cmd.disable(name)
+        if self._ligand_surface_visible:
+            self._sync_ligand_surfaces()
         self.widget.update()
 
     def show_linked_interactions(self, view, *, focus_on_new_receptor=True):
@@ -1735,6 +1780,8 @@ class EmbeddedPymolAdapter:
         finally:
             self.cmd.set("auto_zoom", auto_zoom)
             self.cmd.set_view(view)
+        if self._ligand_surface_visible:
+            self._sync_ligand_surfaces()
         self.expand_scene_clipping()
         self.widget.update()
         return {"paths": [str(path) for path in ligands], "objects": names}

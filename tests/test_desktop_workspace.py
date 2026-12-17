@@ -55,6 +55,32 @@ class DesktopWorkspaceTests(unittest.TestCase):
             self.assertEqual(control.mode.currentData(), "off")
             self.assertTrue(control.key.isHidden())
 
+    def test_ligand_surface_is_independent_of_receptor_map_availability(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        window = self.window
+        control = window.receptor_surface_control
+        adapter = Mock()
+        window.viewer_coordinator = SimpleNamespace(adapter=adapter, connected=True)
+        window._workflow_target = "central"
+        window.state.artifacts = []
+
+        control.refresh_context(ligand_review=True)
+        self.assertFalse(control.isHidden())
+        self.assertFalse(control.ligand_surface.isHidden())
+        self.assertTrue(control.mode.isHidden())
+        adapter.set_ligand_surface_visible.assert_not_called()
+
+        control.ligand_surface.setChecked(True)
+        adapter.set_ligand_surface_visible.assert_called_once_with(True)
+        adapter.show_receptor_surface.assert_not_called()
+
+        window._linked_pose_active = True
+        control.refresh_context()
+        self.assertTrue(control.ligand_surface.isHidden())
+        adapter.set_ligand_surface_visible.assert_called_with(False)
+
     def test_reference_dock_reports_missing_scientific_host_without_starting_a_worker(self):
         from docking_universal.gui.qt import QtWidgets
 
@@ -2184,7 +2210,8 @@ class DesktopWorkspaceTests(unittest.TestCase):
         from docking_universal.viewer.embedded_pymol import EmbeddedPymolAdapter
         cmd = SimpleNamespace(get_names=Mock(return_value=['receptor', 'du_evidence_old', 'du_review_pose', 'du_multi_pose_1']),
                               disable=Mock(), hide=Mock())
-        adapter = SimpleNamespace(cmd=cmd, widget=SimpleNamespace(update=Mock()), clear_linked_contacts=Mock())
+        adapter = SimpleNamespace(cmd=cmd, widget=SimpleNamespace(update=Mock()), clear_linked_contacts=Mock(),
+                                  _ligand_surface_visible=False)
         adapter.clear_site_review_overlays = lambda: EmbeddedPymolAdapter.clear_site_review_overlays(adapter)
         with patch.object(self.window, 'viewer_coordinator', SimpleNamespace(adapter=adapter, connected=False)), \
              patch.object(self.window, '_update_candidate_review_action'), \
@@ -2340,7 +2367,7 @@ class DesktopWorkspaceTests(unittest.TestCase):
         ligand_site = dict(candidate, id='L1', label='L1', evidence={'kind': 'ligand_defined'})
         self.window.state.workflow_data['pocket_candidates'] = [candidate, ligand_site]
         cmd = SimpleNamespace(get_names=Mock(return_value=['du_box']), enable=Mock(), disable=Mock(), hide=Mock())
-        adapter = SimpleNamespace(cmd=cmd, widget=SimpleNamespace(update=Mock()))
+        adapter = SimpleNamespace(cmd=cmd, widget=SimpleNamespace(update=Mock()), _ligand_surface_visible=False)
         adapter.set_site_review_visibility = partial(EmbeddedPymolAdapter.set_site_review_visibility, adapter)
         with patch.object(self.window, 'viewer_coordinator', SimpleNamespace(adapter=adapter)):
             browser = FullPyMOLStudyPanel(self.window)
