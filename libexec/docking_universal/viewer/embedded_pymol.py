@@ -1066,9 +1066,18 @@ class EmbeddedPymolAdapter:
             self.cmd.create(name, source, zoom=0)
             self.cmd.hide('everything', name)
             self.cmd.set('pickable', 0, name)
+            self.cmd.set('surface_color', pymol_color(Surface.ligand_color), name)
             self.cmd.set('transparency', Surface.ligand_transparency, name)
             self.cmd.set('surface_quality', 2, name)
             self.cmd.show('surface', name)
+        if RECEPTOR_SURFACE in objects:
+            self._set_receptor_surface_transparency(bool(targets))
+
+    def _set_receptor_surface_transparency(self, ligand_visible):
+        from ..figure_theme import Surface
+
+        transparency = Surface.receptor_transparency_with_ligand if ligand_visible else 0
+        self.cmd.set('transparency', transparency, RECEPTOR_SURFACE)
 
     def show_receptor_surface(self, manifest, *, mode, geometry=None):
         """Overlay the verified molecular surface without moving the view."""
@@ -1117,6 +1126,9 @@ class EmbeddedPymolAdapter:
             else:
                 self.cmd.set('surface_color', RECEPTOR_RAMP, RECEPTOR_SURFACE)
             self._focus_receptor_surface(geometry)
+            self._set_receptor_surface_transparency(any(
+                name.startswith(LIGAND_SURFACE_PREFIX) for name in self.cmd.get_names('objects', enabled_only=1)
+            ))
             self.cmd.show('surface', RECEPTOR_SURFACE)
             self.cmd.rebuild(RECEPTOR_SURFACE)
             self.cmd.enable(RECEPTOR_SURFACE)

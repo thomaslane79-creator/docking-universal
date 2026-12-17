@@ -5,7 +5,7 @@ import re
 
 from ..figure_theme import Surface
 from ..receptor_surfaces import MAP_VERSION, retained_receptor_map
-from .qt import QtCore, QtWidgets
+from .qt import QtCore, QtGui, QtWidgets
 
 
 class ReceptorSurfaceControl(QtWidgets.QWidget):
@@ -37,9 +37,12 @@ class ReceptorSurfaceControl(QtWidgets.QWidget):
         self.mode.currentIndexChanged.connect(self._mode_changed)
         self.ligand_surface = QtWidgets.QCheckBox("Ligand surface")
         self.ligand_surface.setObjectName("ligand_surface_toggle")
+        swatch = QtGui.QPixmap(10, 10)
+        swatch.fill(QtGui.QColor(Surface.ligand_color))
+        self.ligand_surface.setIcon(QtGui.QIcon(swatch))
         self.ligand_surface.setToolTip(
-            "Show a translucent molecular surface around each visible ligand. "
-            "The surface follows the ligand’s atom colors."
+            "Show the shape of each visible ligand in green. "
+            "The protein surface becomes more transparent while both surfaces are visible."
         )
         self.ligand_surface.toggled.connect(self._set_ligand_surface)
         layout.addWidget(self.ligand_surface)

@@ -347,9 +347,10 @@ checks include changing the display while a pocket is selected, restoring
 the receptor view, and rejecting unsupported components.
 
 Structural Review also offers an independent translucent molecular surface
-for visible experimental ligands. It uses the retained ligand coordinates and
-atom colors. The saved QM/report projections are specific to their prepared
-geometry and remain a separate electrostatic analysis.
+for visible experimental ligands. It uses their retained coordinates and a
+uniform green surface. The protein surface becomes more translucent while
+both are visible. The saved QM/report projections are specific to their
+prepared geometry and remain a separate electrostatic analysis.
 
 ### Compact GUI explanations (authorized 2026-11-04)
 

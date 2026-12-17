@@ -195,7 +195,9 @@ class Surface:
     hydropathy = ("#06797c", "#f6f5ef", "#b45b06")
     hydropathy_limit = 4.5  # Kyte–Doolittle
     hydrophobic = "#ffffff"
-    ligand_transparency = .57
+    ligand_color = Common.evidence
+    ligand_transparency = .46
+    receptor_transparency_with_ligand = .68
     panel_pixels = 3200
     dpi = 600
     height_inches = 3.5
