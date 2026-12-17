@@ -337,9 +337,14 @@ and cache maps for display. Keep the interface compact with expanded detail in
 a separate window. Ligand partial-charge maps remain requested as a subsequent
 increment; the other explorer/template/interpretation proposals are separate.
 
-This changes the presentation priority after the compact-GUI pass; no surface
-or scientific method has been implemented or accepted by this record. The
-current user's failed scientific run takes precedence over implementing it.
+The failed scientific run took precedence in November. The user renewed
+this priority on December 16 after reviewing the report maps.
+Structural Review now offers the APBS surface and the combined electrostatic
+and hydrophobic display. The report and the viewer use the same charge and
+radius assignment, solver settings, and color scale. Mapping runs only on
+request and reuses a verified cache for the same receptor. Native acceptance
+checks include changing the display while a pocket is selected, restoring
+the receptor view, and rejecting unsupported components.
 
 ### Compact GUI explanations (authorized 2026-11-04)
 

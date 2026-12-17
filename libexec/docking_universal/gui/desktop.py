@@ -31,6 +31,7 @@ try:
     from .application_host_controller import ApplicationHostController
     from .pocket_evidence import PocketEvidencePanel, conformation_summary
     from .pocket_plot import PocketScorePlot
+    from .receptor_surface import ReceptorSurfaceControl
     from .navigation_table import NavigationTable, enable_table_sorting, numeric_cell
     from .decision_dialog import DecisionDialog
     from .linked_pose_review import LinkedPosePanel, pose_view, control_view, write_comparison_report
@@ -666,6 +667,8 @@ if QtWidgets is not None:
             self.removed_residue_labels.toggled.connect(self._show_removed_residue_locations)
             self.removed_residue_labels.hide()
             pocket_controls.addWidget(self.removed_residue_labels)
+            self.receptor_surface_control = ReceptorSurfaceControl(self)
+            pocket_controls.addWidget(self.receptor_surface_control)
             pocket_controls.addStretch()
             self.fit_receptor_button = QtWidgets.QPushButton('Fit receptor')
             self.fit_receptor_button.setToolTip('Center and fit the full receptor in the 3D view.')
@@ -1797,6 +1800,7 @@ if QtWidgets is not None:
             origin_tab = (origin_panel.tabs.currentIndex() if origin_panel is not None
                           else getattr(existing, '_return_to_full_pymol_tab', None))
             self._close_interaction_review()
+            self.receptor_surface_control.reset()
             self._return_detached_structure()
             if self.linked_pose_panel._detached_window is not None:
                 self.linked_pose_panel._detached_window.close()
@@ -2824,6 +2828,7 @@ if QtWidgets is not None:
                 getattr(getattr(self.viewer_coordinator, 'adapter', None), 'set_pockets_hidden', None)))
             self.all_pockets_toggle.setVisible(pocket_review and callable(
                 getattr(getattr(self.viewer_coordinator, 'adapter', None), 'show_pocket_space', None)))
+            self.receptor_surface_control.refresh_context()
             self.candidates.setVisible(pocket_review)
             self.region_approval_controls.setVisible(pocket_review)
             if hasattr(self, "stage_form_scroll"):
@@ -4970,6 +4975,7 @@ if QtWidgets is not None:
             task.start(lambda: self.host_controller.retry_recorded_stage(revision))
 
         def _open_visual_scene(self, scene: Path) -> None:
+            self.receptor_surface_control.reset()
             self._close_interaction_review()
             self._evidence_2d_record = None
             self._evidence_2d_view = None
@@ -5252,6 +5258,8 @@ if QtWidgets is not None:
                 self._apply_site_box_visibility()
                 if self.all_pockets_toggle.isChecked():
                     self._ensure_pocket_space()
+                self.receptor_surface_control.refresh_context()
+                self.receptor_surface_control.focus_selection()
                 return
             candidates = self._selected_candidates()
             if not candidates:
@@ -5279,6 +5287,8 @@ if QtWidgets is not None:
                     self.viewer_coordinator.show_candidate(self.state, str(candidate["id"]))
                 self._apply_site_box_visibility()
                 self._ensure_pocket_space()
+                self.receptor_surface_control.refresh_context()
+                self.receptor_surface_control.focus_selection()
                 self._show_embedded_viewer()
                 if len(selected_ids) == 1:
                     self._show_site_representative(candidate)
@@ -5548,6 +5558,7 @@ if QtWidgets is not None:
                     self.viewer_coordinator.show_candidate(self.state, candidate_id)
                 self._apply_site_box_visibility()
                 self._ensure_pocket_space()
+                self.receptor_surface_control.refresh_context()
                 adapter = getattr(self.viewer_coordinator, "adapter", None)
                 if (
                     self._uses_companion_viewer() and adapter is not None
@@ -7657,6 +7668,7 @@ if QtWidgets is not None:
                     process.kill()
                     process.waitForFinished(1000)
             self._close_evidence_render_progress()
+            self.receptor_surface_control.stop()
             process = getattr(self, '_pocket_space_process', None)
             if process and process.state() != QtCore.QProcess.ProcessState.NotRunning:
                 process.terminate()

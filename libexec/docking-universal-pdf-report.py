@@ -1940,6 +1940,8 @@ def build_report(resources):
                     help="Limit embedded figures to 300 DPI or keep their original pixels")
     ap.add_argument('--reuse-figures', action='store_true', help='reuse current figures and update older layouts from retained inputs')
     ap.add_argument("--include-control-appendix", action="store_true", help="include the full experimental control analysis and protocol provenance")
+    ap.add_argument("--receptor-surfaces", choices=("combined", "paired"),
+                    help="include optional PDB2PQR/APBS receptor maps")
     args = ap.parse_args()
 
     args.study = args.study.expanduser().resolve()
@@ -3000,6 +3002,34 @@ def build_report(resources):
         story.append(Spacer(1,10))
         section_number += 1
 
+    surface_record = None
+    if args.receptor_surfaces:
+        from docking_universal.receptor_surfaces import (
+            render_receptor_surfaces, surface_caption, verified_receptor,
+        )
+        combined = args.receptor_surfaces == 'combined'
+        target = assets_output / 'receptor_surface_properties.png'
+        try:
+            data = verified_receptor(protocol, protocol_path, args.study, summary)
+            surface_record = render_receptor_surfaces(data, target, combined=combined)
+        except (OSError, ValueError) as exc:
+            raise SystemExit(f"Receptor surface export failed. {exc}") from exc
+        story += [KeepTogether([
+            image(target, single_structure=combined),
+            Spacer(1, figure_gap(5)),
+            Paragraph(f"<b>Figure {figure_number}. Receptor surface properties.</b> "
+                      + escape(surface_caption(surface_record, combined)), styles["CaptionDU"]),
+        ]), Spacer(1, figure_gap(8))]
+        figure_number += 1
+
+    def validated_report_provenance(control, docking):
+        provenance = retain_used_report_methods(reproducibility_record(protocol, args.study, control), cavity, docking)
+        if surface_record:
+            from docking_universal.receptor_surfaces import add_surface_methods
+            add_surface_methods(provenance, surface_record)
+        require_complete_used_versions(provenance)
+        return provenance
+
     # The pocket overview and selected boxes lead the protocol report. Control
     # figures follow them so their figure numbers match the order on the page.
     for figure, title, detail in deferred_control_figures:
@@ -3010,10 +3040,7 @@ def build_report(resources):
 
     if cavity and not has_any_docking:
         story += pdb_inventory_section()
-        provenance = retain_used_report_methods(
-            reproducibility_record(protocol, args.study, args.control), cavity, has_docking
-        )
-        require_complete_used_versions(provenance)
+        provenance = validated_report_provenance(args.control, has_docking)
         software = provenance["software"]
         references = provenance["references"]
         (assets_output / "software_versions_and_references.json").write_text(json.dumps(provenance, indent=2) + "\n")
@@ -3081,10 +3108,7 @@ def build_report(resources):
     # empty, scientifically misleading "Ligand docking results" page.
     if not has_docking:
         story += pdb_inventory_section()
-        provenance = retain_used_report_methods(
-            reproducibility_record(protocol, args.study, control_source), cavity, has_any_docking
-        )
-        require_complete_used_versions(provenance)
+        provenance = validated_report_provenance(control_source, has_any_docking)
         (assets_output / "software_versions_and_references.json").write_text(
             json.dumps(provenance, indent=2) + "\n"
         )
@@ -3374,10 +3398,7 @@ def build_report(resources):
         story += [Paragraph(f"{result_number + 1}. Supporting tables", styles["Heading1"]), *supporting_tables]
     methods_number = result_number + (2 if supporting_tables else 1)
 
-    provenance = retain_used_report_methods(
-        reproducibility_record(protocol, args.study, args.control), cavity, has_docking
-    )
-    require_complete_used_versions(provenance)
+    provenance = validated_report_provenance(args.control, has_docking)
     (assets_output / "software_versions_and_references.json").write_text(
         json.dumps(provenance, indent=2) + "\n"
     )

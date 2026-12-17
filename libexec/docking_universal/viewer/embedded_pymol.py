@@ -33,6 +33,10 @@ from ..pose_visuals import REPORT_POSE_COLORS
 POCKET_SURFACE_PROBE = 1.4
 POCKET_SURFACE_STYLE = 'rolling-probe-1.4-quality-2-v1'
 ROTAMER_OBJECTS = ('du_rotamer_changed', 'du_rotamer_modeled', 'du_rotamer_study', 'du_rotamer_boltz')
+RECEPTOR_SURFACE = 'du_receptor_surface'
+RECEPTOR_FIELD = 'du_receptor_surface_field'
+RECEPTOR_RAMP = 'du_receptor_surface_ramp'
+RECEPTOR_SURFACE_ANCHORS = 'du_receptor_surface_anchors'
 ROTAMER_COLORS = {'study': (0.05, 0.55, 0.78), 'boltz': (0.90, 0.41, 0.08),
                   'modeled': (0.58, 0.27, 0.78)}
 
@@ -1022,6 +1026,85 @@ class EmbeddedPymolAdapter:
             self.cmd, hidden, getattr(self, '_temporarily_hidden_pockets', set()), self.pockets,
         )
         self.widget.update()
+
+    def show_receptor_surface(self, manifest, *, mode, geometry=None):
+        """Overlay the verified molecular surface without moving the view."""
+        from ..figure_drawing import rgb
+        from ..figure_theme import Surface
+        from ..receptor_surfaces import HYDROPHOBIC_RESIDUES
+
+        if mode not in {'potential', 'combined'}:
+            raise ValueError("Unknown receptor surface mode.")
+        if self.structure_context != manifest['receptor_sha256']:
+            raise ValueError("The live structure does not match this receptor map.")
+        camera = self.cmd.get_view()
+        signature = manifest['pqr_sha256'], manifest['grid_sha256']
+        try:
+            objects = self.cmd.get_names('objects')
+            if (getattr(self, '_receptor_surface_signature', None) != signature
+                    or any(name not in objects for name in (RECEPTOR_SURFACE, RECEPTOR_FIELD, RECEPTOR_RAMP))):
+                for name in (RECEPTOR_SURFACE, RECEPTOR_FIELD, RECEPTOR_RAMP, RECEPTOR_SURFACE_ANCHORS):
+                    self.cmd.delete(name)
+                self.cmd.load(manifest['pqr'], RECEPTOR_SURFACE, zoom=0)
+                self.cmd.hide('everything', RECEPTOR_SURFACE)
+                self.cmd.remove(f'{RECEPTOR_SURFACE} and hydro')
+                shown = f'enabled and polymer and not {RECEPTOR_SURFACE} and name CA'
+                prepared = f'{RECEPTOR_SURFACE} and name CA'
+
+                def alpha_carbons(selection):
+                    return sorted(tuple(round(value, 3) for value in atom.coord)
+                                  for atom in self.cmd.get_model(selection).atom)
+
+                coordinates = alpha_carbons(shown)
+                if not coordinates or coordinates != alpha_carbons(prepared):
+                    raise ValueError("The visible receptor coordinates differ from this receptor map.")
+                self.cmd.load(manifest['grid'], RECEPTOR_FIELD, zoom=0)
+                limit = Surface.potential_limit
+                self.cmd.ramp_new(RECEPTOR_RAMP, RECEPTOR_FIELD, [-limit, 0, limit],
+                                  [list(rgb(color)) for color in Surface.potential])
+                self.cmd.disable(RECEPTOR_RAMP)
+                self.cmd.disable(RECEPTOR_FIELD)
+                self.cmd.set('surface_quality', 2, RECEPTOR_SURFACE)
+                self._receptor_surface_signature = signature
+            if mode == 'combined':
+                self.cmd.set('surface_color', -1, RECEPTOR_SURFACE)
+                self.cmd.color(RECEPTOR_RAMP, RECEPTOR_SURFACE)
+                self.cmd.color(pymol_color(Surface.hydrophobic),
+                               f'{RECEPTOR_SURFACE} and resn {HYDROPHOBIC_RESIDUES}')
+            else:
+                self.cmd.set('surface_color', RECEPTOR_RAMP, RECEPTOR_SURFACE)
+            self._focus_receptor_surface(geometry)
+            self.cmd.show('surface', RECEPTOR_SURFACE)
+            self.cmd.rebuild(RECEPTOR_SURFACE)
+            self.cmd.enable(RECEPTOR_SURFACE)
+        except Exception as exc:
+            self.hide_receptor_surface()
+            raise ValueError(str(exc)) from exc
+        finally:
+            self.cmd.set_view(camera)
+            self.widget.update()
+
+    def _focus_receptor_surface(self, geometry):
+        self.cmd.delete(RECEPTOR_SURFACE_ANCHORS)
+        selection = ''
+        if geometry:
+            center = [float(geometry[f'center_{axis}']) for axis in 'xyz']
+            radius = [float(geometry[f'size_{axis}']) * .5 for axis in 'xyz']
+            atoms = self.cmd.get_model(RECEPTOR_SURFACE).atom
+            indices = [atom.index for atom in atoms if all(
+                abs(position - origin) <= width + 2.0 for position, origin, width in zip(atom.coord, center, radius)
+            )]
+            if indices:
+                self.cmd.select_list(RECEPTOR_SURFACE_ANCHORS, RECEPTOR_SURFACE, indices, mode='index')
+                self.cmd.disable(RECEPTOR_SURFACE_ANCHORS)
+                selection = RECEPTOR_SURFACE_ANCHORS
+        self.cmd.set('surface_carve_selection', selection, RECEPTOR_SURFACE)
+        self.cmd.set('surface_carve_cutoff', 3.0, RECEPTOR_SURFACE)
+
+    def hide_receptor_surface(self):
+        if RECEPTOR_SURFACE in self.cmd.get_names('objects'):
+            self.cmd.disable(RECEPTOR_SURFACE)
+            self.widget.update()
 
     def show_removed_residue_markers(self, markers, *, labels_visible=True):
         self._removed_marker_float_labels = show_removed_residue_markers(

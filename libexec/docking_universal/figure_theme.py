@@ -187,6 +187,24 @@ class Scene:
     live_marker_label = 14
 
 
+class Surface:
+    """Fixed, comparable scales for the two receptor surface views."""
+    # Reserve white for the hydrophobic overlay. Zero potential stays gray.
+    potential = ("#b83c4b", "#929599", "#315d9c")
+    potential_limit = 10.0  # kT/e
+    hydropathy = ("#06797c", "#f6f5ef", "#b45b06")
+    hydropathy_limit = 4.5  # Kyte–Doolittle
+    hydrophobic = "#ffffff"
+    panel_pixels = 3200
+    dpi = 600
+    height_inches = 3.5
+    key_points = 7.5
+    # Smooth the edge of the display mask at the mesh scale, independent of DPI.
+    mask_radius = .16  # Å
+    lighting = dict(ambient=.43, specular=.165, shininess=38, direct=.32, reflect=.32,
+                    ray_trace_mode=1, ray_trace_gain=.03, ray_trace_color='gray45')
+
+
 class Contact:
     # Entries are (legend text, color, dashed in live 3D).
     styles = {

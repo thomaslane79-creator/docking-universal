@@ -18,6 +18,43 @@ from docking_universal.state import JsonStudyStore
 
 @unittest.skipIf(QT_IMPORT_ERROR is not None, "selected Qt 6 binding is unavailable")
 class DesktopWorkspaceTests(unittest.TestCase):
+    def test_receptor_surface_is_opt_in_cached_and_cleared_for_a_different_receptor(self):
+        from hashlib import sha256
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+
+        window = self.window
+        control = window.receptor_surface_control
+        adapter = Mock()
+        window.viewer_coordinator = SimpleNamespace(adapter=adapter, connected=True)
+        window._workflow_target = "central"
+        receptor = self.root / "observed.pdb"
+        receptor.write_text("retained receptor")
+        digest = sha256(receptor.read_bytes()).hexdigest()
+        window.state.artifacts = [SimpleNamespace(
+            kind="site_review_receptor_structure", path=str(receptor), sha256=digest)]
+        manifest = {"receptor_sha256": digest, "pdb2pqr": "3.6.2",
+                    "apbs": "3.4.1", "terminal_oxygens": []}
+        geometry = {f"{field}_{axis}": 16 if field == "size" else 0
+                    for field in ("size", "center") for axis in "xyz"}
+        with patch("docking_universal.gui.receptor_surface.retained_receptor_map", return_value=manifest) as cache, \
+                patch.object(control, "_start") as launch, \
+                patch.object(window, "_selected_candidates", return_value=[{"evidence": {"geometry": geometry}}]):
+            control.refresh_context()
+            self.assertFalse(control.isHidden())
+            cache.assert_not_called()
+            control.mode.setCurrentIndex(control.mode.findData("combined"))
+            adapter.show_receptor_surface.assert_called_once_with(manifest, mode="combined", geometry=geometry)
+            self.assertIn("White", control.key.text())
+            control.mode.setCurrentIndex(control.mode.findData("potential"))
+            self.assertEqual(cache.call_count, 1)
+            launch.assert_not_called()
+            window.state.artifacts[0].sha256 = "f" * 64
+            control.refresh_context()
+            adapter.hide_receptor_surface.assert_called_once()
+            self.assertEqual(control.mode.currentData(), "off")
+            self.assertTrue(control.key.isHidden())
+
     def test_reference_dock_reports_missing_scientific_host_without_starting_a_worker(self):
         from docking_universal.gui.qt import QtWidgets
 

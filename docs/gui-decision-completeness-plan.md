@@ -397,6 +397,10 @@ Consensus interaction review compares nearby side chains in the study frame
 and identifies coordinates modeled by Boltz-2. Screening and full-study
 reports show available GNINA affinity estimates and optional Boltz-2 affinity
 estimates alongside the pose-ranking results.
+Structural Review offers optional receptor surface maps from the same
+PDB2PQR and APBS calculation as the report. Surface colors support pocket
+inspection before docking decisions. The calculation and its cached
+provenance stay separate from the docking inputs.
 Site selection and protocol help guide the choice of search region and additional sampling.
 
 ## Revised interaction rule (2026-09-23)
