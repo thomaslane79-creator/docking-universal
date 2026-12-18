@@ -165,7 +165,7 @@ class WorkflowPanelTests(unittest.TestCase):
             ('win32', 'QuickVina-W (native Windows: 1 CPU worker)'),
             ('darwin', 'QuickVina-W'),
         ):
-            with patch('docking_universal.gui.docking_methods.sys.platform', platform):
+            with patch('docking_universal.gui.docking_methods.HOST_PLATFORM', platform):
                 setup, finalization = StudySetupPanel(), ProtocolFinalizationPanel()
                 self.addCleanup(setup.close)
                 self.addCleanup(finalization.close)

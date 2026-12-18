@@ -20,7 +20,7 @@ import sys
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
-from .browser_runtime import find_chromium
+from .browser_runtime import find_chromium, find_playwright_package
 
 
 SCHEMA_NAME = "docking-universal-runtime-inventory"
@@ -55,7 +55,8 @@ def discover_poseedit_runtime(
     if node:
         try:
             result = subprocess.run(
-                [node, "-e", "process.stdout.write(require.resolve('playwright'))"],
+                [node, "-e", "process.stdout.write(require.resolve(process.argv[1]))",
+                 str(find_playwright_package(renderer_root, environment=values) or "playwright")],
                 capture_output=True, text=True, timeout=5, env=values, cwd=renderer_root,
             )
             if result.returncode == 0 and result.stdout.strip():

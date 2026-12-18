@@ -8,6 +8,7 @@ from pathlib import Path
 import platform
 import shutil
 import subprocess
+import sys
 
 
 def private_chromium(prefix):
@@ -40,6 +41,36 @@ def register_private_chromium(prefix, executable, playwright_version):
     temporary.write_text(json.dumps(record, indent=2) + '\n')
     temporary.replace(target)
     return record
+
+
+def find_playwright_package(renderer, *, environment=None, prefix=None):
+    """Locate the pinned package in the release or its scientific installation."""
+    renderer = Path(renderer)
+    values = os.environ if environment is None else environment
+    prefixes = [Path(sys.prefix if prefix is None else prefix)]
+    scientific_python = values.get("DOCKING_UNIVERSAL_PYTHON")
+    if scientific_python:
+        executable = Path(scientific_python).resolve()
+        scientific_prefix = executable.parent
+        if scientific_prefix.name in {"bin", "Scripts"}:
+            scientific_prefix = scientific_prefix.parent
+        prefixes.insert(0, scientific_prefix)
+    roots = [renderer] + [root / "libexec/docking-universal/docking_universal/poseedit_renderer"
+                          for root in prefixes]
+    try:
+        expected = json.loads((renderer / "package.json").read_text())["dependencies"]["playwright"]
+    except (OSError, KeyError, TypeError, ValueError):
+        return None
+    for root in dict.fromkeys(roots):
+        modules = root / "node_modules"
+        try:
+            versions = [json.loads((modules / package / "package.json").read_text())["version"]
+                        for package in ("playwright", "playwright-core")]
+        except (OSError, KeyError, TypeError, ValueError):
+            continue
+        if versions == [expected, expected] and (modules / "playwright/index.js").is_file():
+            return (modules / "playwright").resolve()
+    return None
 
 
 def find_chromium(explicit=None, *, environment=None, which=shutil.which, system=None):

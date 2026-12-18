@@ -13,7 +13,7 @@ import sys
 import tempfile
 from pathlib import Path
 from docking_universal.poseedit_renderer import LAYOUT_REVISION
-from docking_universal.browser_runtime import find_chromium
+from docking_universal.browser_runtime import find_chromium, find_playwright_package
 from docking_universal.report_figure_style import renderer_fingerprint
 from docking_universal.viewer.plip_contacts import PAIRED_CONTACT_PREFIXES
 from docking_universal.figure_drawing import diagram_theme
@@ -51,10 +51,13 @@ def main() -> int:
     node = shutil.which(args.node) or (Path(args.node) if Path(args.node).is_file() else None)
     if not node:
         raise FileNotFoundError("Node.js is required for the approved local renderer")
+    root = Path(__file__).resolve().parent / "docking_universal" / "poseedit_renderer"
+    playwright = find_playwright_package(root)
+    if playwright is None:
+        raise FileNotFoundError("Pinned Playwright is missing from the local diagram runtime. Repair the Docking Universal installation.")
     chrome = find_chromium(args.chrome)
     if chrome is None:
         raise FileNotFoundError("A local Chrome, Chromium or Microsoft Edge executable is required; check --chrome or DOCKING_UNIVERSAL_CHROME")
-    root = Path(__file__).resolve().parent / "docking_universal" / "poseedit_renderer"
     output = args.output.expanduser().resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix="du-poseedit-") as temporary:
@@ -73,7 +76,7 @@ def main() -> int:
         environment = os.environ.copy()
         environment["CHROME_PATH"] = str(chrome)
         environment["RENDER_SCALE"] = str(args.scale)
-        command(node, root / "render.cjs", work, output, env=environment)
+        command(node, root / "render.cjs", work, output, playwright, env=environment)
     collision = json.loads(Path(str(output) + ".collision-audit.json").read_text())
     packing = json.loads(Path(str(output) + ".packing-audit.json").read_text())
     crop = json.loads(Path(str(output) + ".crop-audit.json").read_text())

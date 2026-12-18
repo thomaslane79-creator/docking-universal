@@ -23,6 +23,7 @@ def main():
         'test_pocket_plot', 'test_pocket_evidence', 'test_study_viewer',
         'test_linked_pose_review', 'test_cluster_contacts',
         'test_embedded_pymol_adapter', 'test_protocol_finalization', 'test_workflow_panels',
+        'test_gui_evidence_browser', 'test_gui_option_clicks',
     )
     suite = unittest.defaultTestLoader.loadTestsFromNames(['tests.' + name for name in modules])
     result = unittest.TextTestRunner(verbosity=1).run(suite)

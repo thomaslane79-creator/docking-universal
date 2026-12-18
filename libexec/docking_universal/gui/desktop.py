@@ -5936,7 +5936,8 @@ if QtWidgets is not None:
             cache = Path(record["cache"])
             if code == 0 and (cache / "result.json").is_file():
                 current = self.pocket_evidence_panel.selected_observation() or {}
-                if current.get("aligned_ligand_pdb") == record["aligned"]:
+                aligned = current.get("aligned_ligand_pdb")
+                if aligned and Path(aligned).resolve() == Path(record["aligned"]).resolve():
                     self._show_evidence_diagram(record)
                 else:
                     self.linked_pose_panel.clear_pose("Diagram cached. Select its observation and click Render 2D interactions to view it.")
@@ -5959,6 +5960,10 @@ if QtWidgets is not None:
             cache = Path(record['cache'])
             try:
                 log = (cache / 'worker.log').read_text(errors='replace')
+                if "Pinned Playwright is missing" in log or "Cannot find module 'playwright'" in log:
+                    return ("The contacts were calculated, but the local diagram renderer could not load Playwright. "
+                            "Repair the Docking Universal installation to restore 2D diagrams. "
+                            f"Details: {cache / 'worker.log'}")
                 if 'Deposited ligand atoms do not match CCD chemistry' in log:
                     linked = False
                     for line in Path(record.get('source', '')).read_text(errors='replace').splitlines():

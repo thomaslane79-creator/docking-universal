@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import sys
+from sys import platform as HOST_PLATFORM
 from typing import Callable
 
 from .. import ad4_gpu
@@ -25,7 +25,7 @@ class DockingMethod:
     available: Callable[[], bool] | None = None
 
     def display_label(self) -> str:
-        return self.windows_label if sys.platform == "win32" and self.windows_label else self.label
+        return self.windows_label if HOST_PLATFORM == "win32" and self.windows_label else self.label
 
     def breakdown(self) -> str:
         return "\n".join((

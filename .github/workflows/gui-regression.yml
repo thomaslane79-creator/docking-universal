@@ -25,10 +25,24 @@ jobs:
           environment-file: environments/gui-test.yml
           auto-activate: false
           conda-remove-defaults: true
-      - name: Exercise existing GUI behavior with a real Qt binding
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install the pinned 2D diagram browser
+        shell: bash
+        run: |
+          renderer=libexec/docking_universal/poseedit_renderer
+          npm ci --prefix "$renderer" --omit=dev --ignore-scripts --no-audit --no-fund
+          flags=(--no-shell)
+          if [[ "$RUNNER_OS" == Linux ]]; then flags+=(--with-deps); fi
+          node "$renderer/node_modules/playwright/cli.js" install chromium "${flags[@]}"
+          browser=$(node -p "require('./$renderer/node_modules/playwright').chromium.executablePath()")
+          echo "DOCKING_UNIVERSAL_CHROME=$browser" >> "$GITHUB_ENV"
+      - name: Exercise GUI controls and render evidence with a real browser
         shell: bash -el {0}
         env:
           QT_QPA_PLATFORM: offscreen
+          DOCKING_UNIVERSAL_TEST_EVIDENCE_BROWSER: '1'
         run: python -u validation/gui_regression.py
 
   review_gate:

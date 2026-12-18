@@ -11,6 +11,7 @@ from pathlib import Path
 
 from .assistant_context import METHODS
 from .explanations import ExplanationWindow
+from .protocol_help import AUTODOCK_GPU_HELP
 from .qt import QtCore, QtWidgets
 
 
@@ -19,6 +20,13 @@ _RANKING_QUESTION = re.compile(
     rf"(?:how does {_ACTIVE_RANKING} (?:rank poses|work)(?:,? and does it add (?:any )?new poses)?|"
     rf"(?:what is|explain) {_ACTIVE_RANKING}|does {_ACTIVE_RANKING} add (?:any )?new poses)[?.]?",
     re.IGNORECASE,
+)
+
+
+_AD4_NAME = re.compile(r"\b(?:auto\s*dock[\s‐‑–-]*gpu|ad(?:4|gpu))\b", re.IGNORECASE)
+_AD4_DIRECT_QUESTION = re.compile(
+    r"\b(?:advantages?|benefits?|useful|faster|support|supported|available|what\s+is|how\s+does|"
+    r"explain|what\s+does|why\s+use|can\s+(?:i|it|this|docking universal))\b", re.IGNORECASE,
 )
 
 
@@ -190,15 +198,20 @@ class MacAssistantDialog(QtWidgets.QDialog):
             completed[1:] if completed and completed[0] == analysis_selection else (None, None)
         )
         context = (screen, selection, results, analysis_selection, completed_action, analysis_summary)
-        if not include_results and _RANKING_QUESTION.fullmatch(question):
-            setting = next((item for item in screen["settings"] if item["name"] == "Pose ranking"), None)
-            if setting is not None:
-                answer = f'{setting["name"]} · {setting["value"]}\n\n{setting["help"]}'
-                self._clear_proposal()
-                self._pending = (question, context, b"")
-                self._timed_out = False
-                self._complete({"status": "answer", "answer": answer}, source="Docking Universal help")
-                return
+        answer = None
+        if not include_results:
+            if _AD4_NAME.search(question) and _AD4_DIRECT_QUESTION.search(question):
+                answer = AUTODOCK_GPU_HELP
+            elif _RANKING_QUESTION.fullmatch(question):
+                setting = next((item for item in screen["settings"] if item["name"] == "Pose ranking"), None)
+                if setting is not None:
+                    answer = f'{setting["name"]} · {setting["value"]}\n\n{setting["help"]}'
+        if answer:
+            self._clear_proposal()
+            self._pending = (question, context, b"")
+            self._timed_out = False
+            self._complete({"status": "answer", "answer": answer}, source="Docking Universal help")
+            return
         previous = self._previous if context == self._previous_context else None
         request = {"question": question, "screen": screen, "previous": previous, "reference": METHODS,
                    "results": results.interpretation if results else None,

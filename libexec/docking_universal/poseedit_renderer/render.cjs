@@ -1,4 +1,4 @@
-const { chromium } = require('playwright');
+const { chromium } = require(process.argv[4] || 'playwright');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
 const path = require('node:path');

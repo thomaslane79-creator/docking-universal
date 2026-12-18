@@ -312,6 +312,28 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertIn("disabled", settings["Pose ranking"]["help"])
         self.assertIn("Disabled", settings["Docking CPU threads"]["value"])
 
+    def test_assistant_explains_autodock_gpu_on_review_screen(self):
+        from docking_universal.gui.mac_assistant import MacAssistantDialog
+        from docking_universal.gui.qt import QtCore
+        from PyQt6.QtTest import QTest
+        from unittest.mock import patch
+
+        panel = MacAssistantDialog(self.root / "unused-helper", self.window._assistant_snapshot,
+                                   self.window._open_screen_help, self.window)
+        self.addCleanup(panel.close)
+        self.window._workflow_target = "central"
+        panel._available = True
+        panel.question.setText("what is the advantage of autodock-gpu?")
+        panel.show()
+        with patch.object(panel, "_start") as start:
+            QTest.mouseClick(panel.ask_button, QtCore.Qt.MouseButton.LeftButton)
+        start.assert_not_called()
+        answer = panel.transcript.toPlainText()
+        self.assertIn("Review and decide", answer)
+        self.assertIn("accelerates the repeated AutoDock4 genetic searches", answer)
+        self.assertIn("optional runtime configured", answer)
+        self.assertIn("different scale from Vina", answer)
+
     def test_assistant_failure_keeps_built_in_help_available(self):
         from docking_universal.gui.mac_assistant import MacAssistantDialog
         from docking_universal.gui.qt import QtWidgets
@@ -3119,11 +3141,12 @@ class DesktopWorkspaceTests(unittest.TestCase):
         window._update_stage_review_visibility()
         self.assertTrue(window.pose_review_controls.isHidden())
         controls = window.pymol_controls.layout()
-        window.pymol_controls.resize(1400, 48)
+        window.pymol_controls.setFixedWidth(2600)
         window._layout_pocket_controls()
         self.assertEqual(controls.getItemPosition(controls.indexOf(window.detach_viewer_button))[0], 0)
-        self.assertEqual(controls.itemAtPosition(0, 2).layout().indexOf(window.all_pockets_toggle), 0)
-        window.pymol_controls.resize(260, 72)
+        self.assertEqual(controls.getItemPosition(controls.indexOf(window.pocket_controls))[:2], (0, 2))
+        self.assertEqual(window.pocket_controls.indexOf(window.all_pockets_toggle), 0)
+        window.pymol_controls.setFixedWidth(260)
         window._layout_pocket_controls()
         self.assertIs(controls.itemAtPosition(1, 0).layout(), window.pocket_controls)
         self.assertEqual(controls.getItemPosition(controls.indexOf(window.detach_viewer_button))[0], 0)

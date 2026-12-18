@@ -58,6 +58,23 @@ class BrowserRuntimeTests(unittest.TestCase):
                 register_private_chromium(Path(tmp), Path(tmp) / 'outside/chrome', 'pinned')
             run.assert_not_called()
 
+    def test_versioned_renderer_uses_pinned_scientific_installation(self):
+        from docking_universal.browser_runtime import find_playwright_package
+        with tempfile.TemporaryDirectory() as tmp:
+            prefix = Path(tmp) / "scientific"
+            overlay = Path(tmp) / "overlay"
+            overlay.mkdir()
+            (overlay / "package.json").write_text('{"dependencies":{"playwright":"1.63.0"}}')
+            modules = prefix / "libexec/docking-universal/docking_universal/poseedit_renderer/node_modules"
+            for name in ("playwright", "playwright-core"):
+                (modules / name).mkdir(parents=True)
+                (modules / name / "package.json").write_text('{"version":"1.63.0"}')
+            (modules / "playwright/index.js").touch()
+            self.assertEqual(find_playwright_package(overlay, environment={}, prefix=prefix),
+                             (modules / "playwright").resolve())
+            (modules / "playwright-core/package.json").write_text('{"version":"1.62.0"}')
+            self.assertIsNone(find_playwright_package(overlay, environment={}, prefix=prefix))
+
     def test_installer_keeps_an_existing_local_browser(self):
         from docking_universal.browser_runtime import install_private_chromium
         from unittest.mock import patch

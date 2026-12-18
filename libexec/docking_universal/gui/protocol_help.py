@@ -2,7 +2,16 @@
 from html import escape
 
 
+AUTODOCK_GPU_HELP = (
+    "AutoDock-GPU accelerates the repeated AutoDock4 genetic searches and local optimization on a GPU. "
+    "Docking Universal can use its AD4 backend on Apple Silicon Macs with the optional runtime configured. "
+    "It is useful for running many AD4 searches or comparing AD4 and Vina predictions. "
+    "AD4 uses AutoGrid maps, atom types and charges on a fixed receptor. "
+    "Its energy scores use a different scale from Vina, and faster sampling does not guarantee a more accurate pose."
+)
+
 DOCKING_METHOD_HELP = {
+    "AutoDock-GPU (AD4)": AUTODOCK_GPU_HELP,
     "Vina docking limitations": (
         "Vina uses a finite, stochastic search inside the chosen box and an approximate scoring function. "
         "It can miss a plausible pose during sampling or find it and rank it poorly. Docking Universal’s "
