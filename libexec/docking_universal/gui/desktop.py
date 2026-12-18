@@ -1188,7 +1188,7 @@ if QtWidgets is not None:
             self._mac_assistant = None
             self._mac_assistant_helper = installed_helper()
             if self._mac_assistant_helper is not None:
-                assistant = menu.addAction("Ask Docking Universal…")
+                assistant = menu.addAction("Ask Docking Universal (experimental)…")
                 assistant.setObjectName("ask_docking_universal_action")
                 assistant.triggered.connect(self._open_mac_assistant)
             help_action = menu.addAction("Current screen help…")

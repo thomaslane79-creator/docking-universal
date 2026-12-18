@@ -14,7 +14,8 @@ class LinkedIdentityTests(unittest.TestCase):
     def test_boltz_review_uses_the_predicted_receptor_and_compares_clicked_side_chains(self):
         import json
         from unittest.mock import Mock, patch
-        from docking_universal.gui.qt import QtWidgets
+        from PyQt6.QtTest import QTest
+        from docking_universal.gui.qt import QtCore, QtWidgets
         from docking_universal.gui.interaction_review_window import InteractionReviewWindow
         from docking_universal.gui.linked_pose_review import LinkedPosePanel
         from docking_universal.protocol_finalization import sha256
@@ -60,16 +61,29 @@ class LinkedIdentityTests(unittest.TestCase):
             adapter.show_review_contacts.return_value = {}
             changed = SideChainChange('A', '112B', 'SER', False, ((1, -60, 60),), ('study',), ('predicted',))
             modeled = SideChainChange('A', '113', 'THR', True, (), (), ('predicted',))
-            window = InteractionReviewWindow(view, LinkedPosePanel(), QtWidgets.QWidget(), adapter)
+            viewer = QtWidgets.QWidget()
+            window = InteractionReviewWindow(view, LinkedPosePanel(), viewer, adapter)
+            window.show()
+            app.processEvents()
+            toggle = window.rotamer_toggle
+            toggle_point = QtCore.QPoint(8, toggle.height() // 2)
             with patch('docking_universal.services.rotamer_comparison.compare_side_chains',
                        return_value=(changed, modeled)):
-                window.rotamer_toggle.click()
+                QTest.mouseClick(toggle, QtCore.Qt.MouseButton.LeftButton, pos=toggle_point)
+            self.assertTrue(toggle.isChecked())
+            self.assertTrue(window.rotamer_selector.isVisible())
+            self.assertTrue(window.rotamer_key.isVisible())
             self.assertIn('Modeled', window.rotamer_selector.itemText(2))
             window.clicked_3d_residue({'chain': 'A', 'number': '112B', 'name': 'SER', 'object': 'du_rotamer_changed'})
             adapter.show_rotamer_comparison.assert_called_once_with(changed, animate=False)
             self.assertIn('χ1', window.status.text())
-            window.rotamer_toggle.click()
+            window.clicked_3d_residue({'chain': 'A', 'number': '113', 'name': 'THR', 'object': 'du_rotamer_modeled'})
+            adapter.show_rotamer_comparison.assert_called_with(modeled, animate=False)
+            self.assertIn('Modeled', window.status.text())
+            self.assertIn('Study coordinates are missing or incomplete', window.status.text())
+            QTest.mouseClick(toggle, QtCore.Qt.MouseButton.LeftButton, pos=toggle_point)
             adapter.clear_rotamer_comparison.assert_called_once()
+            self.assertFalse(window.rotamer_selector.isVisible())
             window.dispose()
             window.close()
             result['receptor'] = str(view.study_receptor)

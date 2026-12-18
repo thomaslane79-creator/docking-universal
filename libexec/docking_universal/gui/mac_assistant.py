@@ -66,7 +66,7 @@ class MacAssistantDialog(QtWidgets.QDialog):
     def __init__(self, helper, snapshot, open_help, parent, *, selected_results=None,
                  results_summary=None, analysis_directory=None, analysis_selection=None, analysis_actions=None):
         super().__init__(parent, QtCore.Qt.WindowType.Window)
-        self.setWindowTitle("Ask Docking Universal")
+        self.setWindowTitle("Ask Docking Universal (experimental)")
         self.setObjectName("local_docking_assistant")
         self.resize(600, 370)
         self._snapshot = snapshot

@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import time
 from pathlib import Path
@@ -16,6 +17,7 @@ from docking_universal.gui.desktop import StudyWindow
 from docking_universal.gui.host_client import ApplicationHostClient
 from docking_universal.gui.qt import QtCore, QtWidgets
 from docking_universal.state import JsonStudyStore
+from PyQt6.QtTest import QTest
 
 
 def wait_for(app, window, store, study_id, predicate, label, timeout=900):
@@ -30,6 +32,77 @@ def wait_for(app, window, store, study_id, predicate, label, timeout=900):
             raise RuntimeError(f"{label} failed: {state.jobs[-1].error}")
         time.sleep(0.1)
     raise TimeoutError(f"Timed out waiting for {label}")
+
+
+def verify_ranking(screen_root, engine, ranking):
+    """Require the selected method's retained output, including a real Boltz-2 candidate."""
+    methods = {("gnina", "engine"): ("gnina-native", "GNINA native search CNNscore"),
+               ("vina", "gnina"): ("gnina", "GNINA default CNN ensemble"),
+               ("vina", "consensus"): ("consensus", "GNINA default CNN ensemble")}
+    expected_method, scorer = methods[engine, ranking]
+    manifests = sorted(screen_root.glob("compounds/*/screen_manifest.json"))
+    if not manifests:
+        raise RuntimeError("No completed compound manifest verifies the requested docking method")
+    receipts = []
+    for path in manifests:
+        manifest = json.loads(path.read_text())
+        sites = manifest.get("site_pose_rankings") or []
+        if (manifest.get("engine") != engine or manifest.get("pose_ranking") != ranking
+                or not sites or any(site.get("status") != "completed" or site.get("method") != expected_method
+                                    or not site.get("representatives") for site in sites)):
+            raise RuntimeError(f"{path}: requested {engine}/{ranking}, but saved site ranking was missing or fell back")
+        scores = sorted(path.parent.glob("pose_analysis/**/gnina_ranking.json"))
+        if len(scores) != len(sites):
+            raise RuntimeError(f"{path}: expected a GNINA receipt for each completed site")
+        for scoring_file in scores:
+            score = json.loads(scoring_file.read_text())
+            if score.get("status") != "completed" or score.get("scorer") != scorer or not score.get("pose_scores"):
+                raise RuntimeError(f"{scoring_file}: no completed {scorer} scores")
+            receipt = {"site": str(scoring_file.parent.relative_to(screen_root)), "scorer": scorer}
+            if ranking == "consensus":
+                path_boltz = scoring_file.with_name("consensus_ranking.json")
+                if not path_boltz.is_file():
+                    raise RuntimeError(f"{path_boltz}: no Boltz-2 receipt")
+                boltz = json.loads(path_boltz.read_text())
+                candidates = [item for item in boltz.get("candidates", [])
+                              if item.get("method") == "boltz2"
+                              and isinstance(item.get("cnnscore"), (int, float))
+                              and math.isfinite(item["cnnscore"])]
+                if boltz.get("status") != "completed" or not candidates:
+                    raise RuntimeError(f"{path_boltz}: no Boltz-2 pose was scored by GNINA")
+                receipt["boltz_poses_scored"] = len(candidates)
+                receipt["lead_source"] = next(
+                    (site.get("lead_source") for site in sites if len(sites) == 1), None)
+            receipts.append(receipt)
+    return receipts
+
+
+def click_action(app, button, label):
+    app.processEvents()
+    if not button.isVisible() or not button.isEnabled():
+        raise RuntimeError(f"{label} is not available in the GUI: {button.toolTip()}")
+    QTest.mouseClick(button, QtCore.Qt.MouseButton.LeftButton)
+    app.processEvents()
+
+
+def choose_option(app, combo, index, label):
+    if index < 0 or not combo.isVisible() or not combo.isEnabled():
+        raise RuntimeError(f"{label} is unavailable in the GUI")
+    if not combo.model().item(index).isEnabled():
+        raise RuntimeError(f"{label} is disabled in the GUI")
+    point = QtCore.QPoint(combo.width() - 8, combo.height() // 2)
+    QTest.mouseClick(combo, QtCore.Qt.MouseButton.LeftButton, pos=point)
+    app.processEvents()
+    if not combo.view().isVisible():
+        raise RuntimeError(f"The chooser for {label} did not open")
+    combo.hidePopup()
+    QTest.keyClick(combo, QtCore.Qt.Key.Key_Home)
+    for _ in range(index):
+        if combo.currentIndex() < index:
+            QTest.keyClick(combo, QtCore.Qt.Key.Key_Down)
+    app.processEvents()
+    if combo.currentIndex() != index:
+        raise RuntimeError(f"The chooser did not select {label}")
 
 
 def main() -> int:
@@ -49,6 +122,8 @@ def main() -> int:
     parser.add_argument("--control-ligand", help="Exact deposited instance as RESNAME:CHAIN:RESIDUE")
     parser.add_argument("--engine", "--control-engine", choices=("vina", "qvinaw", "adgpu", "gnina"), default="vina")
     parser.add_argument("--control-tier", default="repeatability")
+    parser.add_argument("--ranking", choices=("gnina", "consensus"),
+                        help="Choose, run, and verify GNINA rescoring or Boltz-2 with GNINA.")
     parser.add_argument("--control-timeout", type=float, default=3600,
                         help="Seconds to wait for control docking, rendering and report registration")
     parser.add_argument("--approve-test-component", action="append", default=[],
@@ -64,6 +139,8 @@ def main() -> int:
         parser.error("--ligand is required unless --protocol-only is selected")
     if args.engine == "gnina" and args.control_ligand:
         parser.error("GNINA native search is available for exploratory screening")
+    if args.ranking and args.engine != "vina":
+        parser.error("GNINA rescoring and Boltz-2 with GNINA require Vina-generated poses")
     if args.control_timeout <= 0:
         parser.error("--control-timeout must be positive")
     if args.review_snapshot and not (args.resume and args.snapshots):
@@ -127,8 +204,8 @@ def main() -> int:
         snapshots = []
         if args.snapshots:
             (root / "snapshots").mkdir(exist_ok=True)
-            window.resize(1680, 1050)
-            window.show()
+        window.resize(1680, 1050)
+        window.show()
 
         def snapshot(name, number=None):
             if not args.snapshots:
@@ -202,7 +279,7 @@ def main() -> int:
                     raise RuntimeError(f"Unknown control tier: {args.control_tier}")
                 window.control_tier.setCurrentIndex(tier)
             snapshot("study-setup")
-            window.start_preparation()
+            click_action(app, window.start_preparation_button, "Prepare receptor and detect pockets")
             if not store.load(study_id).jobs:
                 raise RuntimeError(f"Preparation did not start: {window.statusBar().currentMessage()}")
             state = wait_for(app, window, store, study_id, lambda s: bool(s.pending_decisions), "pocket evidence and review")
@@ -230,7 +307,7 @@ def main() -> int:
                 "Real GUI validation: selected " + ", ".join(selected_regions)
                 + " after reviewing pocket and deposited-ligand evidence"
             )
-            window.approve_selected_regions()
+            click_action(app, window.approve_button, "Approve selected docking regions")
             state = wait_for(
                 app, window, store, study_id,
                 lambda s: s.selected_pocket_ids == selected_regions and not window._pocket_approval_pending,
@@ -243,7 +320,7 @@ def main() -> int:
                 window.refresh()
                 if not window.protocol_finalization_panel.prepare_reviewed_button.isEnabled():
                     raise RuntimeError(window.finalization_status.text())
-                window.protocol_finalization_panel.prepare_reviewed_button.click()
+                click_action(app, window.protocol_finalization_panel.prepare_reviewed_button, "Prepare reviewed receptor")
             state = wait_for(
                 app, window, store, study_id,
                 lambda s: s.workflow_data.get("receptor_parameterization_status") == "completed",
@@ -255,7 +332,7 @@ def main() -> int:
                 engine = window.protocol_engine.findData(args.engine)
                 if engine < 0:
                     raise RuntimeError(f"Protocol engine is unavailable: {args.engine}")
-                window.protocol_engine.setCurrentIndex(engine)
+                choose_option(app, window.protocol_engine, engine, args.engine)
                 window.final_output_directory.setText(str(root / "protocol"))
                 window.exploratory_approval.setChecked(True)
                 if args.smoke:
@@ -265,7 +342,7 @@ def main() -> int:
             if not window.finalize_button.isEnabled():
                 raise RuntimeError(window.finalization_status.text())
             snapshot("protocol-settings")
-            window.start_protocol_finalization()
+            click_action(app, window.finalize_button, "Create reusable protocol and report")
             if args.control_ligand:
                 state = wait_for(
                     app, window, store, study_id,
@@ -302,13 +379,17 @@ def main() -> int:
             retry += 1
         window.screen_ligands.setText(str(args.ligand.resolve()))
         window.screen_output.setText(str(screen_root))
-        window.preview_screening()
+        click_action(app, window.preview_screening_button, "Preview workload")
         if not window._screening_plan:
             raise RuntimeError("GUI did not accept the SDF screening preview")
+        if args.ranking:
+            chooser = window.screening_setup_panel.pose_ranking
+            index = chooser.findData(args.ranking)
+            choose_option(app, chooser, index, args.ranking)
         window.screen_exploratory_approval.setChecked(True)
         snapshot("screening-workload")
         app.processEvents()
-        window.start_screening()
+        click_action(app, window.start_screening_button, "Run locked-protocol screening")
         state = wait_for(
             app, window, store, study_id,
             lambda s: Path(str(s.workflow_data.get("latest_screening_output", ""))).resolve() == screen_root,
@@ -316,6 +397,8 @@ def main() -> int:
         )
         if state.workflow_data.get("latest_screening_status") != "completed":
             raise RuntimeError("The screening output was retained but the run did not complete")
+        ranking = args.ranking or ("engine" if args.engine == "gnina" else None)
+        receipts = verify_ranking(screen_root, args.engine, ranking) if ranking else []
         snapshot_results()
         manifests = list(screen_root.glob(
             "compounds/*/pose_analysis/cluster_*/interactions/representative_plip2d.manifest.json"
@@ -341,6 +424,7 @@ def main() -> int:
             "screening_input": str(args.ligand.resolve()),
             "control_engine": (state.workflow_data.get("study_setup") or {}).get("engine") if args.control_ligand else None,
             "screening_engine": window._screening_plan.get("engine") if window._screening_plan else args.engine,
+            "verified_ranking_receipts": receipts,
             "approved_test_components": sorted(approved_components),
             "smoke_settings": args.smoke,
             "snapshots": snapshots,

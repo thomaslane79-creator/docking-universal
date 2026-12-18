@@ -321,6 +321,7 @@ class DesktopWorkspaceTests(unittest.TestCase):
         panel = MacAssistantDialog(self.root / "unused-helper", self.window._assistant_snapshot,
                                    self.window._open_screen_help, self.window)
         self.addCleanup(panel.close)
+        self.assertEqual(panel.windowTitle(), "Ask Docking Universal (experimental)")
         self.window._workflow_target = "central"
         panel._available = True
         panel.question.setText("what is the advantage of autodock-gpu?")

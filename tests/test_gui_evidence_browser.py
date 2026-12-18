@@ -44,7 +44,8 @@ class EvidenceBrowserClickTests(unittest.TestCase):
         window = StudyWindow(state, "browser", settings=settings, host_client=client,
                              viewer_coordinator=Mock(connected=True, status="connected", report_view_available=False),
                              viewer_widget=QtWidgets.QFrame())
-        self.addCleanup(lambda: None if sip.isdeleted(window) else window.close())
+        # Keep the settings object alive through closeEvent if a subtest fails.
+        self.addCleanup(lambda settings=settings: None if sip.isdeleted(window) else window.close())
         window.refresh_timer.stop()
         window.resize(1300, 920)
         window.show()
@@ -53,8 +54,17 @@ class EvidenceBrowserClickTests(unittest.TestCase):
         original = state.path_for("browser").read_bytes()
         ligand = Chem.AddHs(Chem.MolFromSmiles("CCO"))
         self.assertEqual(AllChem.EmbedMolecule(ligand, randomSeed=42), 0)
-        ligand = Chem.RemoveHs(ligand)
-        receptor = "ATOM      1  CA  GLY A   1       8.000   8.000   8.000  1.00 20.00           C  \nEND\n"
+        receptor = (
+            "ATOM      1  N   ALA A   1       2.700   1.200   0.000  1.00 20.00           N  \n"
+            "ATOM      2  CA  ALA A   1       3.800   0.300   0.000  1.00 20.00           C  \n"
+            "ATOM      3  C   ALA A   1       5.100   1.000   0.000  1.00 20.00           C  \n"
+            "ATOM      4  O   ALA A   1       5.200   2.200   0.000  1.00 20.00           O  \n"
+            "ATOM      5  CB  ALA A   1       3.700  -0.800   1.100  1.00 20.00           C  \n"
+        )
+        deposited_ligand = [line[:17] + "LIG A   9 " + line[27:]
+                            for line in Chem.MolToPDBBlock(ligand).splitlines() if line.startswith("HETATM")]
+        names = [line[12:16].strip() for line in deposited_ligand]
+        fresh = os.environ.get("DOCKING_UNIVERSAL_TEST_FRESH_EVIDENCE") == "1"
         xml = ('<report><bindingsite id="1"><identifiers><hetid>UNL</hetid><chain>Z</chain>'
                '<position>1</position></identifiers><interactions/></bindingsite></report>')
         for kind in ("related", "deposited"):
@@ -65,16 +75,25 @@ class EvidenceBrowserClickTests(unittest.TestCase):
                 aligned.write_text(Chem.MolToPDBBlock(ligand))
                 source = folder / "structural_ensemble/source_structures/1ABC.pdb"
                 source.parent.mkdir(parents=True)
-                source.write_text(receptor)
+                source.write_text(receptor + "\n".join(deposited_ligand) + "\nEND\n")
                 observation = {"source_ligand_id": "1ABC/LIG/A/9", "aligned_ligand_pdb": str(aligned)}
                 if kind == "related":
+                    related_ligand = Chem.RemoveHs(ligand)
+                    aligned.write_text(Chem.MolToPDBBlock(related_ligand))
                     chemistry = folder / "ccd/LIG_ideal.sdf"
                     chemistry.parent.mkdir()
                     with Chem.SDWriter(str(chemistry)) as writer:
-                        writer.write(ligand)
+                        writer.write(related_ligand)
                 else:
                     chemistry = folder / "component.cif"
-                    chemistry.write_text("data_LIG\n_chem_comp.id LIG\n")
+                    atoms = ["loop_", "_chem_comp_atom.comp_id", "_chem_comp_atom.atom_id",
+                             "_chem_comp_atom.type_symbol", "_chem_comp_atom.charge"]
+                    atoms.extend(f"LIG {name} {atom.GetSymbol()} 0" for name, atom in zip(names, ligand.GetAtoms()))
+                    bonds = ["loop_", "_chem_comp_bond.comp_id", "_chem_comp_bond.atom_id_1",
+                             "_chem_comp_bond.atom_id_2", "_chem_comp_bond.value_order"]
+                    bonds.extend(f"LIG {names[bond.GetBeginAtomIdx()]} {names[bond.GetEndAtomIdx()]} SING"
+                                 for bond in ligand.GetBonds())
+                    chemistry.write_text("\n".join(("data_LIG", *atoms, *bonds, "")))
                     observation.update(source="input_structure", deposited_source=str(source),
                                        component_source=str(chemistry),
                                        deposited_source_sha256=hashlib.sha256(source.read_bytes()).hexdigest(),
@@ -82,12 +101,13 @@ class EvidenceBrowserClickTests(unittest.TestCase):
                                        ligand_sha256=hashlib.sha256(aligned.read_bytes()).hexdigest())
                 record = evidence_inputs(observation)
                 cache = Path(record["cache"])
-                (cache / "plip").mkdir(parents=True)
-                (cache / "receptor.pdb").write_text(receptor)
-                with Chem.SDWriter(str(cache / "ligand.sdf")) as writer:
-                    writer.write(ligand)
-                (cache / "plip/report.xml").write_text(xml)
-                (cache / "result.json").write_text(json.dumps(record))
+                if not fresh:
+                    (cache / "plip").mkdir(parents=True)
+                    (cache / "receptor.pdb").write_text(receptor + "END\n")
+                    with Chem.SDWriter(str(cache / "ligand.sdf")) as writer:
+                        writer.write(ligand)
+                    (cache / "plip/report.xml").write_text(xml)
+                    (cache / "result.json").write_text(json.dumps(record))
                 panel.set_candidate({"id": "P1", "evidence": {
                     "experimental_ligand_evidence": {"observations": [observation]},
                 }})
@@ -104,6 +124,10 @@ class EvidenceBrowserClickTests(unittest.TestCase):
                     QTest.qWait(25)
                 log = cache / "worker.log"
                 self.assertTrue(evidence_diagram_current(cache), log.read_text() if log.exists() else "worker did not start")
+                saved = json.loads((cache / "result.json").read_text())
+                self.assertEqual(saved["contacts_reused"], not fresh)
+                if fresh:
+                    self.assertTrue(list(cache.glob("plip_attempt_*/report.xml")))
                 self.assertIsNone(getattr(window, "_evidence_2d_error_dialog", None))
                 review = getattr(window, "_paired_interaction_window", None)
                 self.assertIsNotNone(review, window.statusBar().currentMessage())

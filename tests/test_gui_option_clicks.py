@@ -7,7 +7,9 @@ from unittest.mock import patch
 from PyQt6.QtTest import QTest
 
 from docking_universal.gui.qt import QtCore, QtWidgets
+from docking_universal.gui.results_review import ResultsReviewPanel
 from docking_universal.gui.workflow_panels import ProtocolFinalizationPanel, ScreeningSetupPanel, StudySetupPanel
+from validation.real_gui_journey import choose_option
 
 
 class WorkflowOptionClickTests(unittest.TestCase):
@@ -16,19 +18,7 @@ class WorkflowOptionClickTests(unittest.TestCase):
         cls.app = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
 
     def click_choice(self, combo, row):
-        point = QtCore.QPoint(combo.width() - 8, combo.height() // 2)
-        QTest.mouseClick(combo, QtCore.Qt.MouseButton.LeftButton, pos=point)
-        self.app.processEvents()
-        self.assertTrue(combo.view().isVisible(), "The chooser did not open")
-        # Offscreen Qt cannot grab the menu mouse. Use the same keyboard
-        # navigation a user can apply after opening the control.
-        combo.hidePopup()
-        QTest.keyClick(combo, QtCore.Qt.Key.Key_Home)
-        for _ in range(row):
-            if combo.currentIndex() < row:
-                QTest.keyClick(combo, QtCore.Qt.Key.Key_Down)
-        self.app.processEvents()
-        self.assertEqual(combo.currentIndex(), row, f"Click did not select {combo.itemText(row)}")
+        choose_option(self.app, combo, row, combo.itemText(row))
 
     def exercise_choices(self, name, combo):
         self.assertTrue(combo.isEnabled(), name)
@@ -55,9 +45,10 @@ class WorkflowOptionClickTests(unittest.TestCase):
         original = button.isChecked()
         point = QtCore.QPoint(8, button.height() // 2)
         for expected in (not original, original):
-            QTest.mouseClick(button, QtCore.Qt.MouseButton.LeftButton, pos=point)
-            self.app.processEvents()
-            self.assertEqual(button.isChecked(), expected, button.text())
+            with self.subTest(control=button.text(), checked=expected):
+                QTest.mouseClick(button, QtCore.Qt.MouseButton.LeftButton, pos=point)
+                self.app.processEvents()
+                self.assertEqual(button.isChecked(), expected, button.text())
 
     def test_setup_and_protocol_choices_with_available_engines(self):
         with patch("docking_universal.ad4_gpu.available", return_value=True), \
@@ -83,6 +74,17 @@ class WorkflowOptionClickTests(unittest.TestCase):
         self.show(finalization)
         finalization.set_control_mode(False)
         self.exercise_choices("Protocol engine", finalization.engine)
+        for row in range(finalization.engine.count()):
+            if not finalization.engine.model().item(row).isEnabled():
+                continue
+            self.click_choice(finalization.engine, row)
+            for field, button in finalization.help_buttons.items():
+                if button.isVisible():
+                    with self.subTest(engine=finalization.engine.currentData(), help=field):
+                        QTest.mouseClick(button, QtCore.Qt.MouseButton.LeftButton)
+                        self.app.processEvents()
+                        self.assertTrue(finalization._settings_guide.isVisible())
+                        finalization._settings_guide.close()
 
     def test_screening_choices_and_toggles(self):
         panel = ScreeningSetupPanel()
@@ -93,3 +95,18 @@ class WorkflowOptionClickTests(unittest.TestCase):
         self.exercise_choices("Clustering preset", panel.cluster_preset)
         self.exercise_choices("CPU mode", panel.cpu)
         self.switch_both_ways(panel.stop_on_error)
+        self.click_choice(panel.pose_ranking, panel.pose_ranking.findData("consensus"))
+        self.assertTrue(panel.predict_boltz_affinity.isVisible())
+        self.switch_both_ways(panel.predict_boltz_affinity)
+
+    def test_results_review_choices(self):
+        panel = ResultsReviewPanel({"status": "available"})
+        self.show(panel)
+        for option, button in (("all_poses", panel.poses_mode), ("clusters", panel.clusters_mode)):
+            with self.subTest(control="Results view", option=option):
+                QTest.mouseClick(button, QtCore.Qt.MouseButton.LeftButton,
+                                 pos=QtCore.QPoint(8, button.height() // 2))
+                self.assertEqual(panel.review_mode.currentData(), option)
+        self.exercise_choices("Diagram zoom", panel.interaction_zoom)
+        panel.set_viewer_presentation(embedded=True)
+        self.switch_both_ways(panel.smooth_site_pan)
