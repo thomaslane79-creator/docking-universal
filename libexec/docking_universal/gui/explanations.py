@@ -41,11 +41,12 @@ class ExplanationWindow(QtWidgets.QDialog):
 
 
 class ExplanationLabel(QtWidgets.QLabel):
-    """A short wrapping sentence and a keyboard-accessible Explain… link."""
+    """Wrapping guidance with a keyboard-accessible link to more detail."""
 
-    def __init__(self, summary, title, details, parent=None):
+    def __init__(self, summary, title, details, parent=None, *, link_text="Explain…"):
         super().__init__(parent)
         self.explanation_title = title
+        self.link_text = link_text
         self.explanation_window = None
         self.details_text = ''
         self.summary_text = ''
@@ -62,7 +63,7 @@ class ExplanationLabel(QtWidgets.QLabel):
 
     def set_content(self, summary, details):
         self.summary_text, self.details_text = str(summary), str(details)
-        link = ' <a href="explain">Explain…</a>' if self.details_text else ''
+        link = f' <a href="explain">{escape(self.link_text)}</a>' if self.details_text else ''
         super().setText(escape(self.summary_text).replace('\n', '<br>') + link)
         self.setAccessibleName(self.summary_text)
         self.setAccessibleDescription(self.details_text)

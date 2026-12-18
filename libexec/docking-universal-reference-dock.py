@@ -5,7 +5,7 @@ import argparse
 import json
 from pathlib import Path
 
-from docking_universal.services.reference_dock import run_comparison
+from docking_universal.services.reference_dock import run_comparison, run_reference_panel
 
 
 def main():
@@ -13,7 +13,9 @@ def main():
     parser.add_argument("--request", required=True, type=Path)
     request = parser.parse_args().request
     try:
-        run_comparison(json.loads(request.read_text()), request.parent, Path(__file__).resolve().parent)
+        plan = json.loads(request.read_text())
+        runner = run_reference_panel if plan.get("mode") == "reference_panel" else run_comparison
+        runner(plan, request.parent, Path(__file__).resolve().parent)
     except Exception as exc:
         (request.parent / "error.txt").write_text(str(exc) + "\n", encoding="utf-8")
         raise

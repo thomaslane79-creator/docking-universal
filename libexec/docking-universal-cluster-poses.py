@@ -283,7 +283,7 @@ conformer support are reported separately as measures of search repeatability.
     source.add_argument("--docking-root", type=Path, help="raw cross-seed docking tree to export and cluster")
     source.add_argument("--retained-analysis", type=Path, help="recluster an existing pose analysis into a NEW directory, without exporting or docking again")
     parser.add_argument("--ligand-work", type=Path, help="typed per-conformer SDF directory; required with --docking-root")
-    parser.add_argument("--engine", choices=("vina", "qvinaw", "adgpu"), default="vina", help="Engine-specific output suffix; AD4 energies remain distinct")
+    parser.add_argument("--engine", choices=("vina", "qvinaw", "adgpu", "gnina"), default="vina", help="Engine-specific output suffix; AD4 energies remain distinct")
     parser.add_argument("--receptor", type=Path, help="fixed receptor-frame PDB; retained analyses use their recorded receptor")
     parser.add_argument("--out", required=True, type=Path, help="cluster tables, all-pose SDF, representatives, and PyMOL scripts")
     parser.add_argument("--cluster-rmsd", type=float, default=1.5, help="symmetry-aware no-fit heavy-atom RMSD cutoff in A (default: 1.5)")

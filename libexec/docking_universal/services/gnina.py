@@ -26,6 +26,7 @@ CNN_AFFINITY = re.compile(r"^CNNaffinity:[ \t]*(\S+)", re.M)
 POSE_RANKINGS = ("auto", "gnina", "consensus", "engine")
 POSE_RANKING_LABELS = {
     "gnina": "Vina + GNINA",
+    "gnina-native": "GNINA docking",
     "consensus": "Vina + Boltz-2 + GNINA",
     "engine": "Docking engine scores",
 }
@@ -60,6 +61,84 @@ def resolve_pose_ranking(requested, engine, analysis, *, gnina_available, boltz_
     return requested
 
 
+def _native_score(block, key):
+    match = re.search(r"^REMARK " + re.escape(key) + r"\s+(\S+)", block, re.M)
+    if match is None:
+        raise ValueError(f"GNINA pose has no {key}")
+    value = float(match.group(1))
+    if not math.isfinite(value) or (key == "CNNscore" and not 0 <= value <= 1):
+        raise ValueError(f"GNINA pose has invalid {key}")
+    return value
+
+
+def normalize_search_output(template: Path, source: Path, output: Path, *, energy_range=None) -> None:
+    """Retain native coordinates and scores with the prepared ligand's Meeko atom map."""
+    def atom_map(text):
+        atoms = {}
+        for line in text.splitlines():
+            if line.startswith(("ATOM  ", "HETATM")):
+                key = line[6:27], line[77:].strip()
+                if key in atoms or not all(math.isfinite(float(line[i:i + 8])) for i in (30, 38, 46)):
+                    raise ValueError("GNINA ligand atom identity or coordinates are invalid")
+                atoms[key] = line[30:54]
+        if not atoms:
+            raise ValueError("GNINA ligand has no atom records")
+        return atoms
+
+    original = template.read_text()
+    expected = atom_map(original)
+    models = MODEL_BLOCK.findall(source.read_text())
+    if not models or [int(number) for number, _ in models] != list(range(1, len(models) + 1)):
+        raise ValueError("GNINA output has missing or invalid model numbers")
+    normalized = []
+    limit = (min(_native_score(block, "minimizedAffinity") for _, block in models) + float(energy_range)
+             if energy_range is not None else math.inf)
+    retained = 0
+    for number, block in models:
+        coordinates = atom_map(block)
+        if coordinates.keys() != expected.keys():
+            raise ValueError(f"GNINA pose {number} does not match the prepared ligand atom map")
+        energy = _native_score(block, "minimizedAffinity")
+        score = _native_score(block, "CNNscore")
+        affinity = _native_score(block, "CNNaffinity")
+        mapped = [
+            line[:30] + coordinates[line[6:27], line[77:].strip()] + line[54:]
+            if line.startswith(("ATOM  ", "HETATM")) else line
+            for line in original.splitlines()
+        ]
+        if energy > limit:
+            continue
+        retained += 1
+        normalized.extend((f"MODEL {retained}", f"REMARK minimizedAffinity {energy}",
+                           f"REMARK CNNscore {score}", f"REMARK CNNaffinity {affinity}",
+                           f"REMARK GNINA NATIVE MODEL {number}", *mapped, "ENDMDL"))
+    output.write_text("\n".join(normalized) + "\n")
+
+
+def read_native_search_scores(analysis: Path) -> dict:
+    """Publish the existing native CNN scores for the exact retained GNINA poses."""
+    analysis = analysis.resolve()
+    records, hashes = load_retained_records(analysis, "gnina")
+    with tempfile.TemporaryDirectory(prefix=".gnina-search-", dir=analysis) as tmp:
+        directory = Path(tmp)
+        poses, sources = _pose_files(analysis, records, directory, engine="gnina")
+        blocks = [pose.read_text() for pose in poses]
+        scores = [_native_score(block, "CNNscore") for block in blocks]
+        affinities = [_native_score(block, "CNNaffinity") for block in blocks]
+        result = dict(schema_version=1, status="completed", scorer="GNINA native search CNNscore",
+                      ligand_format="pdbqt", source_input_sha256=hashes,
+                      source_pose_sha256={str(path.relative_to(analysis.parent)): digest
+                                          for path, digest in sources.items()},
+                      pose_scores=scores, pose_affinities_pk=affinities,
+                      clusters=_rank_clusters(analysis, scores, affinities))
+        if input_hashes(analysis) != hashes or any(sha256(path) != digest for path, digest in sources.items()):
+            raise ValueError("Retained GNINA search inputs changed during ranking")
+        staged = directory / RANKING_FILE
+        staged.write_text(json.dumps(result, indent=2) + "\n")
+        staged.replace(analysis / RANKING_FILE)
+    return result
+
+
 def _model_coords(block):
     """Compare PDBQT and SDF heavy coordinates at the original PDBQT precision."""
     lines = (line for line in block.splitlines() if line.startswith(("ATOM  ", "HETATM")))
@@ -69,19 +148,19 @@ def _model_coords(block):
     )
 
 
-def _pose_files(analysis, records, directory):
+def _pose_files(analysis, records, directory, *, engine="vina"):
     sources = {}
     files = []
     for pose_id, record in enumerate(records, 1):
         source = Path(record["source"]).resolve()
-        if analysis.parent not in source.parents or not source.name.endswith("_vina.pdbqt"):
-            raise ValueError(f"Pose {pose_id} has no original Vina output in this site's results.")
+        if analysis.parent not in source.parents or not source.name.endswith(f"_{engine}.pdbqt"):
+            raise ValueError(f"Pose {pose_id} has no original {engine} output in this site's results.")
         if source not in sources:
             data = source.read_bytes()
             blocks = MODEL_BLOCK.findall(data.decode().replace("\r\n", "\n"))
             models = {int(key): block for key, block in blocks}
             if not models or len(models) != len(blocks):
-                raise ValueError(f"Invalid Vina model records in {source.name}.")
+                raise ValueError(f"Invalid {engine} model records in {source.name}.")
             sources[source] = (hashlib.sha256(data).hexdigest(), models)
         block = sources[source][1].get(record["model"], "")
         mol = record["molecule"]
@@ -91,7 +170,7 @@ def _pose_files(analysis, records, directory):
             for atom in mol.GetAtoms() if atom.GetAtomicNum() > 1
         )
         if not expected or _model_coords(block) != expected:
-            raise ValueError(f"Original Vina model does not match retained coordinates for pose {pose_id}.")
+            raise ValueError(f"Original {engine} model does not match retained coordinates for pose {pose_id}.")
         path = directory / f"pose_{pose_id}.pdbqt"
         path.write_text(block)
         files.append(path)

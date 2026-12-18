@@ -261,8 +261,8 @@ class FinalizationSettings:
     ad4_heuristic_cap: int = 12_000_000
 
     def validate(self) -> None:
-        if self.engine not in {"vina", "qvinaw", "adgpu"}:
-            raise ValueError("Protocol engine must be vina, qvinaw or experimental adgpu")
+        if self.engine not in {"vina", "qvinaw", "adgpu", "gnina"}:
+            raise ValueError("Protocol engine must be vina, qvinaw, adgpu or gnina")
         if self.engine == 'adgpu':
             from .ad4_gpu import Ad4Settings
             Ad4Settings(lga_runs=self.ad4_runs,heuristic_cap=self.ad4_heuristic_cap).validate()

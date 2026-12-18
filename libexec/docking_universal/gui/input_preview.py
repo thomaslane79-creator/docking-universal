@@ -138,6 +138,11 @@ class MoleculeInspectorPanel(QtWidgets.QWidget):
         self.both_button.clicked.connect(self.bothRequested)
         actions.addWidget(self.reference_button)
         actions.addWidget(self.both_button)
+        self.qm_button = QtWidgets.QPushButton("Calculate QM charges…")
+        self.qm_button.setToolTip("Calculate local quantum partial charges. This may take several minutes per compound.")
+        self.qm_button.clicked.connect(self._calculate_qm)
+        self.qm_button.hide()
+        actions.addWidget(self.qm_button)
         self.choices.currentIndexChanged.connect(self._show_current)
         if self._viewer is not None and hasattr(self._viewer, 'inputMoleculePicked'):
             self._viewer.inputMoleculePicked.connect(self._picked_molecule)
@@ -308,8 +313,31 @@ class MoleculeInspectorPanel(QtWidgets.QWidget):
             tooltip = entry['label'] + ('\n' + entry['display_reason'] if entry.get('display_reason') else '')
             self.choices.setItemData(index, tooltip, QtCore.Qt.ItemDataRole.ToolTipRole)
 
+    def _calculate_qm(self):
+        entry = self.choices.currentData()
+        if not entry or entry.get("kind") == "whole":
+            return
+        request = {"label": entry["label"], "entry": entry}
+        library = getattr(self._window.screening_setup_panel, "library_panel", None)
+        selection = library.selection() if library and self._library_context else None
+        ids = set(selection["record_ids"]) if selection else set()
+        batch = [{"label": row["label"], "entry": row} for row in self._entries
+                 if row.get("origin") == "library" and row.get("record_id") in ids]
+        if len(batch) < 2:
+            self._window.open_ligand_qm([request])
+            return
+        menu = QtWidgets.QMenu(self)
+        individual = menu.addAction("This compound")
+        selected = menu.addAction(f"{len(batch)} selected compounds")
+        choice = menu.exec(self.qm_button.mapToGlobal(self.qm_button.rect().bottomLeft()))
+        if choice == individual:
+            self._window.open_ligand_qm([request])
+        elif choice == selected:
+            self._window.open_ligand_qm(batch)
+
     def _show_current(self, *_args):
         entry = self.choices.currentData()
+        self.qm_button.setVisible(bool(entry and entry.get("kind") != "whole"))
         inspection_help = ('Inspect compounds from the selected screening library. The 2D drawing comes from the local input. '
                            '3D uses supplied coordinates or a generated, minimized preview. '
                            'Viewing does not select a compound for docking.' if self._library_context else self._inspection_help)

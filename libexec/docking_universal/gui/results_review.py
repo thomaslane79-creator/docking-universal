@@ -231,12 +231,22 @@ if QtWidgets is not None:
             self.sync_pose_button.setEnabled(False)
             self.open_diagram_button = QtWidgets.QPushButton("Open 2D/3D review")
             self.open_diagram_button.setObjectName("open_interaction_diagram_button")
+            self.reference_scores_button = QtWidgets.QPushButton("Compare pocket reference scores…")
+            self.reference_scores_button.setObjectName("compare_pocket_reference_scores_button")
+            self.reference_scores_button.setToolTip(
+                "Dock the original ligand and unique same-pocket PDB ligands with the current study settings."
+            )
             buttons.addWidget(self.open_report_button, 0, 0)
             buttons.addWidget(self.dock_more_button, 2, 0, 1, 2)
             buttons.addWidget(self.choose_run_reports_button, 3, 0, 1, 2)
             buttons.addWidget(self.open_pose_session_button, 0, 1)
             buttons.addWidget(self.sync_pose_button, 1, 0)
             buttons.addWidget(self.open_diagram_button, 1, 1)
+            buttons.addWidget(self.reference_scores_button, 4, 0, 1, 2)
+            self.qm_button = QtWidgets.QPushButton("Calculate QM charges…")
+            self.qm_button.setToolTip("Calculate local quantum partial charges for the selected pose. This may take several minutes.")
+            self.qm_button.setEnabled(False)
+            buttons.addWidget(self.qm_button, 5, 0, 1, 2)
 
             layout.addLayout(session_row)
             layout.addWidget(warning)

@@ -1603,7 +1603,7 @@ class ProtocolWorkflowRunner:
         plan = self.screening_plan(study_id, Path(str(payload["ligand_source"])),
                                    ligand_selection=payload.get("ligand_selection"))
         if plan['engine'] == 'adgpu' and cpu is not None:
-            raise ValueError('CPU thread overrides do not apply to the experimental AD4 GPU engine')
+            raise ValueError('The AutoDock-GPU option requires the default CPU setting and runs searches on the GPU.')
         if plan["exploratory_authorization_required"] and payload.get("exploratory_use_approved") is not True:
             raise ValueError("Exploratory protocol screening requires explicit approval")
         analysis = str(payload.get("analysis", "representatives"))

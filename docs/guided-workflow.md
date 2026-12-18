@@ -128,7 +128,7 @@ For the two starting cases, see [bound-ligand and ligand-free workflow examples]
 
 `docking-universal run` is the recommended entry point for a complete study. It organizes the composable preparation, docking, clustering, interaction, and rendering commands without hiding their files or assumptions.
 
-This release performs rigid-receptor docking with AutoDock Vina or QuickVina-W. Protein coordinates are fixed during searches; ligand torsions and independently prepared ligand conformers may still be sampled according to the engine-compatible ligand representation. Receptor conformational change and induced fit are outside the current scope. One MOL (V2000/V3000), a single/multi-record SDF, or a folder containing SDF and MOL files can be processed, with failures and outputs isolated by compound. In the GUI use **File…** or **Folder…** under screening. MOL is one molecule per file; use SDF for multi-molecule libraries. Input extensions are case-insensitive. Imports preserve typed chemistry and original-source provenance; normal protocol-driven ligand preparation occurs afterward.
+AutoDock Vina, QuickVina-W, and AutoDock-GPU (AD4) hold the prepared receptor fixed during docking. Ligand torsions and independently prepared ligand conformers may still be sampled according to the engine-compatible ligand representation. The optional Vina + Boltz-2 + GNINA ranking can add poses from an independently predicted protein–ligand complex. One MOL (V2000/V3000), a single/multi-record SDF, or a folder containing SDF and MOL files can be processed, with failures and outputs isolated by compound. In the GUI use **File…** or **Folder…** under screening. MOL is one molecule per file; use SDF for multi-molecule libraries. Input extensions are case-insensitive. Imports preserve typed chemistry and original-source provenance; normal protocol-driven ligand preparation occurs afterward.
 
 Batch processing attempts every independent compound by default. Successful outputs and reports are retained, but the command returns a nonzero final status if any ligand preparation or docking job fails, so automated callers cannot mistake a partial batch for complete success.
 
@@ -330,7 +330,22 @@ docking-universal run exploratory \
 The output is permanently marked `EXPLORATORY_NO_CONTROL`. Convergence across seeds can reveal whether the search repeatedly finds similar poses, but it cannot substitute for pose-recovery evidence or experimental validation.
 
 The desktop starts with **P2Rank — primary** for predicted pockets and **AutoDock
-Vina** for docking. QuickVina-W is an explicit alternative, not the default.
+Vina** for docking. In the method chooser, **Compare engines…** explains how
+each program searches, whether the receptor moves, how poses are scored, and
+when to choose it. Use **Compare rankings…** in screening to see which methods
+rerank saved poses and which add new predictions.
+When a local GNINA executable is available, **GNINA docking** can be selected
+for an exploratory protocol. It performs an independent CPU search using a
+fixed receptor. The results retain unitless CNNscore for pose ranking and the
+separate minimized affinity for energy comparisons.
+
+Use **Calculate QM charges…** to calculate partial charges for the molecule
+being inspected. In the screening library you can also calculate charges for
+selected compounds as a batch. For a retained pose, the calculation uses that
+pose's coordinates. A 2D-only input gets a generated conformer. Calculations
+run locally with PySCF and may take several minutes per compound. The charge
+table records the geometry and the DF-RHF/6-31G* IAO method. The calculation
+does not write to docking inputs.
 Pocket prediction and docking are separate calculations: a P2Rank score is not
 a docking energy. You may instead start review from a selected bound ligand,
 and choose one or more evidence-backed regions before finalizing the protocol.
@@ -385,6 +400,8 @@ study/
 The PDF report stage automatically generates numbered control and compound figures from retained pose, cluster, receptor, and protocol artifacts. A control-backed screen is divided explicitly into configured protocol, experimental control redocking, and ligand docking sections. The configured-protocol table contains only selectable options: docking program, preparation pH, starting shapes, independent repeats, starting seed and engine-specific search/output controls. Scoring-function identification belongs beside the best docking score in the results: an adjacent column in the overview and an adjacent row in each compound summary identify AD4 or Vina. Energy values remain in kcal/mol. Fixed defaults, derived values and approval/file metadata are not included in protocol options. Full technical details stay in the saved protocol and study files; actual AD4 grid dimensions belong with pocket geometry. The target and ligand labels appear only where they describe the corresponding evidence or docking result. The report shows the approved control figures and the recorded control date, ligand, PASS/REVIEW status, best-sampled RMSD, acceptance threshold, and locked pocket/box. Detailed artifacts and provenance remain in the `.duprotocol` bundle and retained study directory.
 
 New-ligand results include the three top energy-ranked cluster representatives. Ligand chemistry comes from retained SDF files and PLIP calls come from retained XML; the report-figure manifest and per-diagram manifests record these sources and coordinate mapping. Filename-only provenance suffixes such as `_pubchem` and `_pubchem_<CID>` are not presented as part of a ligand's chemical name.
+
+In Results Review, select a cluster in the pocket you want to compare and choose **Compare pocket reference scores…**. This runs additional docking using the retained screen's receptor, box, seeds and settings. It starts with the original ligand when that ligand belongs to the pocket, then docks each unique retained PDB ligand confirmed in the same pocket on the same protein or an exact sequence match. The comparison plots the best docking scores for clusters 1 and 2 against the scores of recovered references. A reference contributes its lowest docking score within 2 Å heavy-atom RMSD of the experimental pose in the receptor frame. Failed recoveries and ligands recovered below their top-scoring pose are listed. The comparison is saved with the study's analyses, and its reference range describes docking scores for known binders in that pocket.
 
 ### Reading the cluster plots and linked views
 

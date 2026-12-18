@@ -117,7 +117,8 @@ def screen_snapshot(window):
             toggle("Predict additional pockets", panel.predict_with_ligand, panel.predict_with_ligand.toolTip())
         if not panel.pocket_engine.isHidden():
             add("Pocket detector", panel.pocket_engine.currentText(),
-                "Automatic prefers P2Rank when available. fpocket is an alternative detector.")
+                "Automatic uses P2Rank when available and fpocket otherwise, depending on local tools. "
+                "Pocket prediction analyzes the receptor geometry. Public PDB matching is a separate evidence lookup.")
         toggle("Search related public PDB structures", panel.pdb_evidence, panel.pdb_evidence.toolTip())
         if panel.pdb_evidence.isChecked():
             add("PDB search scope", panel.pdb_search_scope.currentText(), panel.pdb_search_scope.toolTip())
@@ -158,12 +159,25 @@ def screen_snapshot(window):
                 widget = getattr(panel, key)
                 if not widget.isHidden():
                     title, _, detail = SETTINGS_HELP[key]
-                    value = widget.currentText() if key == "engine" else widget.value()
-                    add(title, value, detail)
+                    if key == "engine":
+                        add(title, widget.currentText(), widget.note.summary_text)
+                    else:
+                        add(title, widget.value(), detail)
     elif target == "locked_protocol_screening_dock":
         panel = window.screening_setup_panel
-        ranking_value = panel.pose_ranking.currentText() if panel.pose_ranking.isEnabled() else "The selector is disabled on this screen right now"
-        add("Pose ranking", ranking_value, panel.pose_ranking_note.details_text)
+        ranking = panel.pose_ranking
+        ranking_help = ranking.note.summary_text
+        if not ranking.isEnabled():
+            ranking_help += "\nThe selector is currently disabled. Availability depends on the protocol, analysis and local tools."
+        add("Pose ranking", ranking.currentText(), ranking_help)
+        if not panel.predict_boltz_affinity.isHidden():
+            toggle("Predict Boltz-2 affinity", panel.predict_boltz_affinity, panel.predict_boltz_affinity.toolTip())
+        if panel.cpu.isEnabled():
+            threads = panel.cpu_override()
+            cpu_value = (f"{threads} threads (custom)" if threads else panel.cpu.currentText())
+        else:
+            cpu_value = "Disabled for the current docking program"
+        add("Docking CPU threads", cpu_value, "Applies to each search. A preview may be needed after changing this setting.")
         for key, getter in (("analysis", "currentText"), ("representatives", "value"),
                             ("cluster_rmsd", "text")):
             note = panel.inline_explanations[key]

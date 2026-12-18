@@ -30,6 +30,7 @@ class Common:
 
 class Plot:
     dpi = 240
+    reference_preview_dpi = 108
     pocket_size = (8, 7)
     cluster_size = (10.4, 7.7)
     control_pose_size = (11, 6.5)

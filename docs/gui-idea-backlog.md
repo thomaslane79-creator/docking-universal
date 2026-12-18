@@ -2,6 +2,14 @@
 
 Status: active scope-control record, established 2026-09-24.
 
+### Pocket reference score comparison (2026-12-17)
+
+The user prioritized extending the existing single-reference comparison in
+Results Review. Redock the retained original ligand, then dock unique same-pocket
+PDB ligands from the same protein or an exact sequence match. Run serially with
+the locked screening settings. Show recovered reference scores alongside clusters
+1 and 2 and retain docking and pose-recovery failures in the comparison.
+
 ### Optional GNINA ranking for Vina results (2026-12-10)
 
 The user prioritized trying GNINA after it improved first-cluster pose recovery
@@ -21,6 +29,21 @@ On December 16 the user approved comparing predicted side chains with the
 study coordinates in consensus review and adding affinity estimates to the
 reports. GNINA pK is retained during the usual scoring pass. The separate
 Boltz-2 affinity model is an optional local calculation.
+
+### Native GNINA search and local GUI acceptance (2026-12-17)
+
+Add GNINA docking as an optional exploratory program when a local executable is
+available. Keep the established default and known-ligand control choices. A
+native screening run preserves GNINA's pose coordinates and records its
+CNNscore and minimized affinity separately. The local acceptance report
+prioritizes broken workflows, failed processes and missing results, with
+separate findings for explanation quality and layout.
+
+Add **Calculate QM charges…** to molecule inspection before docking and to
+retained-pose review. Individual and selected-library batch jobs run locally,
+show progress, and retain per-compound failures and results. Use PySCF
+DF-RHF/6-31G* with IAO charges on a documented 3D conformation. Changing the
+charge model used by an engine requires a separate protocol decision.
 
 ### Guidance for choosing docking options (2026-12-13)
 

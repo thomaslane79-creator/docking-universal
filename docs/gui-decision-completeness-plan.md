@@ -1,5 +1,11 @@
 # Complete interactive GUI workflow plan
 
+The December 17 acceptance update prioritizes crashes, failed stages and missing
+results. Use the saved pre-update comparison, then follow each new native
+engine from a private setup through protocol, screening and Results review.
+Record optional-runtime failures and retain test logs. GNINA native search and
+QM charge analysis are separate from Vina pose rescoring.
+
 2026-12-16 user-requested prototype adds [optional on-device study help](guided-workflow.md#optional-on-device-assistant)
 for Apple Silicon, with built-in screen and methodology help available on every platform.
 

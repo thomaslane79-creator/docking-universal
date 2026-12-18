@@ -1366,7 +1366,7 @@ def write_reports(study, manifest, compounds):
     if manifest["study_status"] == "EXPLORATORY_NO_CONTROL":
         lines += ["> **Exploratory result:** no approved bound-ligand pose-recovery control was available. Generated poses and scores are hypotheses for structural review.", ""]
     configured = protocol.get('parameters') or manifest.get('configured_docking_parameters') or {}
-    settings_rows = protocol_summary_rows(engine,{},configured) if engine in {'vina','qvinaw','adgpu'} else []
+    settings_rows = protocol_summary_rows(engine,{},configured) if engine in {'vina','qvinaw','adgpu','gnina'} else []
     overview = compound_overview_rows([{
         'name':row['compound_name'],'best_energy_kcal_per_mol':row['best_cluster_energy_kcal_per_mol'],
         'scoring_function':row['scoring_function'],'top_cluster':row['top_cluster_id'],
@@ -1393,7 +1393,7 @@ def write_reports(study, manifest, compounds):
             for pose in group.get("representatives") or [{}]:
                 ranking_table.append([
                     group["compound"], group["site"], label, pose.get("rank", "—"), pose.get("pose", "—"),
-                    {"boltz2": "Boltz-2", "vina": "Vina"}.get(pose.get("source"), "—"),
+                    {"boltz2": "Boltz-2", "vina": "Vina", "gnina": "GNINA"}.get(pose.get("source"), "—"),
                     f"{pose['cnnscore']:.5f}" if "cnnscore" in pose else "—",
                 ])
         lines += ["", "## Pose ranking", "", markdown_row(ranking_header), "| --- | ---: | --- | ---: | ---: | --- | ---: |"]
@@ -1501,7 +1501,7 @@ def parse_args():
     parser.add_argument("--receptor-pdb", type=Path)
     parser.add_argument("--receptor-pdbqt", type=Path)
     parser.add_argument("--box", type=Path)
-    parser.add_argument("--engine", choices=("vina", "qvinaw", "adgpu"), help="docking engine; adgpu requires an explicitly configured experimental AD4 protocol")
+    parser.add_argument("--engine", choices=("vina", "qvinaw", "adgpu", "gnina"), help="docking engine. adgpu requires a configured AutoDock-GPU runtime and uses AD4 scoring")
     parser.add_argument("--control-tier", choices=("quick", "repeatability", "broader", "conformers", "robust"), default="quick")
     parser.add_argument("--seeds", type=int, default=5, help="exploratory independent seeds (default: 5)")
     parser.add_argument("--conformers", type=int, default=3, help="exploratory conformers per state (default: 3)")
@@ -1591,6 +1591,8 @@ def main():
             mode = "exploratory"
             args.protocol = None
             print("Switching to explicitly uncalibrated exploratory docking.")
+    if mode == "control" and args.engine == "gnina":
+        raise SystemExit("GNINA docking is supported for exploratory screening, not control validation.")
     if mode == "control" and args.pose_ranking in {"gnina", "consensus"}:
         raise SystemExit("GNINA pose ranking applies to screening and exploratory docking")
     explain_workflow(mode)

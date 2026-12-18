@@ -2,12 +2,6 @@
 from html import escape
 
 
-POSE_RANKING_HINTS = {
-    'gnina': 'Start here for most Vina screens. Rerank the poses already found.',
-    'consensus': 'Try for selected ligands when another pocket conformation could matter.',
-    'engine': 'Use for engine-only comparisons or when GNINA is unavailable.',
-}
-
 DOCKING_METHOD_HELP = {
     "Vina docking limitations": (
         "Vina uses a finite, stochastic search inside the chosen box and an approximate scoring function. "
@@ -37,17 +31,6 @@ DOCKING_METHOD_HELP = {
     ),
 }
 
-POSE_RANKING_GUIDE = (
-    "Vina + GNINA is the starting option for most Vina screens. Choose docking engine scores to repeat "
-    "an engine-only comparison or when GNINA is unavailable.\n\n"
-    + DOCKING_METHOD_HELP["GNINA rescoring"] + "\n\n"
-    + DOCKING_METHOD_HELP["Vina and Boltz-2 consensus"] + "\n\n"
-    "When a deposited ligand is available, first check whether redocking recovers its pose. "
-    "Then inspect the first few distinct cluster representatives. Compare contacts, clashes and "
-    "receptor changes when rankings disagree. Experimental measurements establish binding affinity."
-)
-
-
 SETTINGS_HELP = {
     'output_directory': ('Final output folder',
         'Where the final report and reusable protocol bundle will be saved.',
@@ -56,16 +39,8 @@ SETTINGS_HELP = {
         'the completed preparation; it does not dock new ligands now. The report documents the '
         'recipe and its limitations, not a completed ligand screen.'),
     'engine': ('Docking program',
-        'The program that will search for ligand positions during later screening.',
-        'AutoDock Vina and QuickVina-W are different search implementations; neither choice '
-        'guarantees a correct pose or measured affinity. The selected program must be installed. '
-        'Changing it can change sampling, runtime and results, so record it consistently. '
-        'In this pipeline Vina uses Meeko flexible-macrocycle preparation when supported; '
-        'QuickVina-W uses a rigid-conformer ensemble for large rings. This does not make the '
-        'receptor flexible. The optional experimental AutoDock-GPU uses AD4 scoring and a '
-        'different genetic/local search, not GPU Vina. Its energies are not interchangeable '
-        'with Vina, and it rejects unsupported atom types and macrocycles instead of substituting '
-        'another engine. No experimental validation is implied by selecting a program.'),
+        'The program that searches for ligand positions in the approved region.',
+        'The program affects sampling, runtime and scores. A control redock checks pose recovery for the selected settings.'),
     'ph': ('Ligand preparation pH',
         'The pH used to consider ligand protonation states before docking.',
         'A chemical state is a particular protonation or tautomer form: it can differ in charge '
@@ -179,7 +154,7 @@ macrocycles rather than changing their chemistry or falling back to Vina.
 Receptor metals with parameters in the verified AutoGrid table are retained;
 the standard AD4 model does not explicitly model metal coordination. A bound-ligand
 control tests pose recovery using this exact AD4 engine, receptor and settings.</p>
-<p><b>Platforms and experimental status:</b> the common workflow is intended for
+<p><b>Supported platforms:</b> the common workflow is intended for
 macOS, Windows and Linux. Only the pinned, locally tested Apple-Silicon OpenCL
 128-work-item build is accepted in this release. Windows/Linux GPU builds need
 their own hardware and driver acceptance checks. A work item is a GPU execution
@@ -196,7 +171,6 @@ This explanation is available offline; opening links is optional.</p>
 
 INLINE_HELP = {
     'output_directory': 'Save the report and reusable .duprotocol file here.',
-    'engine': 'Changing programs may change results. No program proves that a ligand binds.',
     'ph': 'Sets ligand chemical states; the prepared receptor is unchanged.',
     'conformers': 'More starting shapes mean more docking runs.',
     'seeds': 'Repeat to check whether the search reliably finds similar poses.',
@@ -225,6 +199,9 @@ def settings_guide_html(values):
         parts.append(f'<h3 id="{key}">{escape(title)}</h3><p><b>Current setting: '
                      f'{escape(str(values.get(key, "")))}</b></p><p>{escape(short)}</p><p>{escape(detail)}</p>')
         if key == 'engine':
+            guide = escape(values.get('engine_guide', ''))
+            if guide:
+                parts.append('<p>' + guide.replace('\n\n', '</p><p>').replace('\n', '<br>') + '</p>')
             parts.append(AD4_ENGINE_GUIDE_HTML)
     parts.extend([
         '<h3>Other settings recorded in the current recipe</h3><p>These are not extra controls '

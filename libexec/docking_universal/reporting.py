@@ -1,14 +1,16 @@
 """Shared reader-facing tables for PDF, HTML and Markdown reports."""
 import json
 
+from .ad4_gpu import ENGINE_LABEL as AD4_ENGINE_LABEL
+
 
 def engine_display_name(engine):
     return {'qvinaw':'QuickVina-W','vina':'AutoDock Vina',
-            'adgpu':'AutoDock-GPU (AD4, experimental)'}.get(str(engine).lower(),str(engine))
+            'adgpu':AD4_ENGINE_LABEL,'gnina':'GNINA docking'}.get(str(engine).lower(),str(engine))
 
 
 def scoring_function_label(engine):
-    return {'adgpu':'AD4','vina':'Vina','qvinaw':'Vina'}.get(str(engine).lower(),'Not recorded')
+    return {'adgpu':'AD4','vina':'Vina','qvinaw':'Vina','gnina':'GNINA minimized affinity (Vina)'}.get(str(engine).lower(),'Not recorded')
 
 
 def engine_parameter_rows(engine, manifest, configured, regions=()):

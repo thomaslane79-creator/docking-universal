@@ -1040,6 +1040,7 @@ if QtWidgets is not None:
             self.results_review_panel = ResultsReviewPanel(self.poseedit_runtime)
             panel = self.results_review_panel
             panel.set_viewer_presentation(embedded=self.viewer_widget is not None)
+            panel.qm_button.clicked.connect(self._calculate_result_qm)
             # Compatibility aliases keep the existing scientific controller
             # methods stable while the presentation component is extracted.
             self.results_session_status = panel.session_status
@@ -1093,6 +1094,7 @@ if QtWidgets is not None:
             self._add_study_report_choices(self.open_screen_report_button.menu())
             self.dock_more_button.clicked.connect(self._dock_more_compounds)
             self.choose_run_reports_button.clicked.connect(self.choose_run_reports)
+            panel.reference_scores_button.clicked.connect(lambda: self._dock_reference_ligand(reference_panel=True))
             self.open_pose_session_button.clicked.connect(self.open_selected_pose_session)
             self.sync_pose_button.clicked.connect(self.sync_selected_pose_to_pymol)
             self.open_interaction_diagram_button.clicked.connect(
@@ -1203,6 +1205,35 @@ if QtWidgets is not None:
                 lambda: self._open_path(self._assistant_analysis_directory)
             )
 
+        def open_ligand_qm(self, requests):
+            from .ligand_charges import LigandChargesDialog
+
+            current = getattr(self, "_ligand_qm_dialog", None)
+            if current is not None:
+                current.show()
+                current.raise_()
+                return
+            python = getattr(self.host_client, "python_executable", None)
+            receipt_dir = self.store.path_for(self.study_id).parent / "qm-charges"
+            dialog = LigandChargesDialog(self, python, receipt_dir, requests)
+            self._ligand_qm_dialog = dialog
+            dialog.destroyed.connect(lambda: setattr(self, "_ligand_qm_dialog", None))
+            dialog.show()
+
+        def _calculate_result_qm(self):
+            selection = self.session.selection
+            if not selection.analysis_root or selection.pose_id is None:
+                self.statusBar().showMessage("Select a pose or cluster before calculating QM charges.", 8000)
+                return
+            root = Path(selection.analysis_root)
+            pose = root / "pose_interactions" / f"pose_{selection.pose_id:04d}" / "pose.sdf"
+            request = {"label": f"{Path(selection.compound).name if selection.compound else 'Selected ligand'} · pose {selection.pose_id}"}
+            if pose.is_file():
+                request["pose_path"] = str(pose)
+            else:
+                request.update(analysis_path=str(root), pose_id=selection.pose_id)
+            self.open_ligand_qm([request])
+
         def _assistant_snapshot(self):
             from .assistant_context import screen_snapshot
 
@@ -1248,11 +1279,11 @@ if QtWidgets is not None:
                 for row in range(table.rowCount()) if (item := table.item(row, 0)) is not None
             )
 
-        def _dock_reference_ligand(self, parent=None) -> bool:
+        def _dock_reference_ligand(self, parent=None, *, reference_panel=False) -> bool:
             from ..services.reference_dock import make_plan
 
             parent = self if parent is None else parent
-            title = "Dock reference ligand (experimental)"
+            title = "Compare pocket reference scores" if reference_panel else "Dock reference ligand (experimental)"
             try:
                 if getattr(self.session, "reference_dock_process", None) is not None:
                     raise ValueError("A reference-ligand comparison is already running for this study.")
@@ -1264,7 +1295,7 @@ if QtWidgets is not None:
                 if not compound or selection.compound != str(compound.resolve()) or not selection.analysis_root:
                     raise ValueError("Select a screened pose or a cluster in Results review.")
                 pose_id = selection.pose_id
-                if pose_id is None:
+                if pose_id is None and not reference_panel:
                     rows = self.cluster_comparison.selectionModel().selectedRows()
                     if len(rows) != 1:
                         raise ValueError("Select one cluster or one pose for the comparison.")
@@ -1277,7 +1308,11 @@ if QtWidgets is not None:
                                     and item.energy_kcal_per_mol is not None),
                                    key=lambda item: (item.energy_kcal_per_mol, item.pose_id), default=None)
                         pose_id = pose.pose_id if pose else None
-                plan, options = make_plan(compound, Path(selection.analysis_root), pose_id, self.state)
+                if reference_panel:
+                    plan, options = make_plan(compound, Path(selection.analysis_root), None, self.state,
+                                              reference_panel=True)
+                else:
+                    plan, options = make_plan(compound, Path(selection.analysis_root), pose_id, self.state)
                 python = getattr(self.host_client, "python_executable", None)
                 if not python:
                     raise ValueError("The scientific Python host is unavailable.")
@@ -1285,20 +1320,32 @@ if QtWidgets is not None:
                 QtWidgets.QMessageBox.information(parent, title, str(exc))
                 return False
 
-            label, accepted = QtWidgets.QInputDialog.getItem(
-                parent, title,
-                f"Choose an experimental ligand in {plan['site_label']} to start docking. "
-                f"The comparison uses screened pose {plan['pose_id']} "
-                f"({plan['score']['energy_kcal_per_mol']:.2f} kcal/mol) and the same docking settings.",
-                [option["label"] for option in options], editable=False,
-            )
-            if not accepted:
-                return False
+            if reference_panel:
+                label = plan["site_label"]
+                accepted = QtWidgets.QMessageBox.question(
+                    parent, title,
+                    f"Dock up to {len(options)} retained ligands in {label} with the screening settings? "
+                    "Duplicate ligands are docked once. This additional docking runs one ligand at a time."
+                )
+                if accepted != QtWidgets.QMessageBox.StandardButton.Yes:
+                    return False
+                plan["references"] = options
+            else:
+                label, accepted = QtWidgets.QInputDialog.getItem(
+                    parent, title,
+                    f"Choose an experimental ligand in {plan['site_label']} to start docking. "
+                    f"The comparison uses screened pose {plan['pose_id']} "
+                    f"({plan['score']['energy_kcal_per_mol']:.2f} kcal/mol) and the same docking settings.",
+                    [option["label"] for option in options], editable=False,
+                )
+                if not accepted:
+                    return False
+                plan["reference"] = next(option for option in options if option["label"] == label)
             try:
                 self._assistant_analysis_directory.mkdir(parents=True, exist_ok=True)
-                directory = Path(tempfile.mkdtemp(prefix="reference-dock-", dir=self._assistant_analysis_directory))
+                prefix = "pocket-reference-scores-" if reference_panel else "reference-dock-"
+                directory = Path(tempfile.mkdtemp(prefix=prefix, dir=self._assistant_analysis_directory))
                 request = directory / "request.json"
-                plan["reference"] = next(option for option in options if option["label"] == label)
                 request.write_text(json.dumps(plan, indent=2) + "\n")
             except OSError as exc:
                 QtWidgets.QMessageBox.warning(parent, title, str(exc))
@@ -1311,7 +1358,8 @@ if QtWidgets is not None:
             process.setProcessChannelMode(QtCore.QProcess.ProcessChannelMode.MergedChannels)
             process.setStandardOutputFile(str(directory / "worker.log"))
             self.session.reference_dock_process = process
-            self.statusBar().showMessage(f"Docking reference ligand {label}…")
+            subject = f"references in {label}" if reference_panel else f"reference ligand {label}"
+            self.statusBar().showMessage(f"Docking {subject}…")
             if parent is self._mac_assistant:
                 parent.status.setText(f"Docking reference ligand {label}…")
 
@@ -1323,7 +1371,7 @@ if QtWidgets is not None:
                 report = directory / "comparison.md"
                 if code == 0 and report.is_file():
                     self.statusBar().showMessage("Reference ligand comparison saved", 15000)
-                    if parent is self._mac_assistant:
+                    if parent is self._mac_assistant and not reference_panel:
                         result = json.loads((directory / "comparison.json").read_text(encoding="utf-8"))
                         selected_energy = result["score"]["energy_kcal_per_mol"]
                         reference_energy = result["reference_score"]["energy_kcal_per_mol"]
@@ -1344,12 +1392,14 @@ if QtWidgets is not None:
                     dialog.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
                     layout = QtWidgets.QVBoxLayout(dialog)
                     summary = QtWidgets.QTextBrowser(dialog)
+                    if reference_panel:
+                        summary.document().setBaseUrl(QtCore.QUrl.fromLocalFile(str(directory) + "/"))
                     summary.setMarkdown(report.read_text(encoding="utf-8"))
                     layout.addWidget(summary)
                     folder = QtWidgets.QPushButton("Open analysis folder", dialog)
                     folder.clicked.connect(lambda: self._open_path(directory))
                     layout.addWidget(folder)
-                    dialog.resize(560, 440)
+                    dialog.resize(850 if reference_panel else 560, 540 if reference_panel else 440)
                     dialog.show()
                 else:
                     self.statusBar().showMessage("Reference ligand comparison could not complete", 15000)
@@ -4834,10 +4884,6 @@ if QtWidgets is not None:
             affinity.setEnabled(can_combine and affinity_available and not active)
             affinity.setToolTip("Runs an extra local model to estimate IC50 for the predicted complex."
                                 if affinity_available else "Requires the local Boltz-2 affinity checkpoint.")
-            ranking.setItemData(ranking.findData("consensus"),
-                                "Scores poses from both engines on their respective receptors." if can_combine
-                                else "Requires local GNINA and a configured Boltz-2 runtime and cache.",
-                                QtCore.Qt.ItemDataRole.ToolTipRole)
             self.screening_setup_panel.another_run_button.setVisible(bool(
                 getattr(self, 'state', None) and self.state.workflow_data.get('latest_screening_output')))
             self.screening_setup_panel.another_run_button.setEnabled(not bool(active))
@@ -6381,6 +6427,8 @@ if QtWidgets is not None:
             """Mirror another window's presentation selection without approval."""
             self._render_results_session_status(selection)
             self._render_central_selection_status(selection)
+            self.results_review_panel.qm_button.setEnabled(
+                selection.pose_id is not None and bool(selection.analysis_root))
             if self._applying_session_selection:
                 return
             self._applying_session_selection = True

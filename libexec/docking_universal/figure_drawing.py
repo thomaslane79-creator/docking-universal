@@ -69,6 +69,32 @@ def themed_plot(draw):
     return render
 
 
+@themed_plot
+def reference_score_plot(path, scores, clusters, scoring_function):
+    from matplotlib import pyplot as plt
+
+    figure, axis = plt.subplots(figsize=(6.8, 2.4), layout="constrained")
+    try:
+        axis.axvspan(min(scores), max(scores), color=Common.axis, alpha=.10)
+        axis.scatter(scores, [0] * len(scores), color=Common.axis, s=marker_area(20), alpha=.7)
+        labels = ["Recovered references"]
+        for index, cluster in enumerate(clusters, 1):
+            labels.append(f"Cluster {cluster['cluster_id']}")
+            score = cluster.get("energy_kcal_per_mol")
+            if score is not None:
+                axis.scatter([score], [index], color=Common.ranks[index - 1],
+                             marker="D", s=marker_area(48), zorder=3)
+        axis.set_yticks(range(len(labels)), labels)
+        axis.set_ylim(len(labels) - .5, -.5)
+        axis.set_xlabel(f"{scoring_function} docking score (kcal/mol)")
+        axis.set_axisbelow(True)
+        axis.grid(axis="x")
+        axis.spines[["top", "right"]].set_visible(False)
+        figure.savefig(path, dpi=Plot.reference_preview_dpi)
+    finally:
+        plt.close(figure)
+
+
 @lru_cache(maxsize=16)
 def _font_file(family, bold):
     from matplotlib.font_manager import FontProperties, findfont

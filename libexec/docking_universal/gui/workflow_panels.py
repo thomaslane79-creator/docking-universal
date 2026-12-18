@@ -6,18 +6,14 @@ from dataclasses import dataclass
 import sys
 
 from .qt import QtCore, QtWidgets
-from .protocol_help import (INLINE_HELP, POSE_RANKING_GUIDE, POSE_RANKING_HINTS,
-                            SETTINGS_HELP, settings_guide_html)
+from .protocol_help import INLINE_HELP, SETTINGS_HELP, settings_guide_html
+from .docking_methods import DOCKING_ENGINES, POSE_RANKING_METHODS, SCREENING_ENGINES, MethodChooser
 from .explanations import ExplanationLabel, ExplanationWindow
 from .navigation_table import enable_table_sorting, numeric_cell
 from ..reproducibility import DOCKING_REPRODUCIBILITY_NOTICE
 
 
 REPRODUCIBILITY_SUMMARY = 'Scores and poses can differ across operating systems and software, even with the same seed.'
-
-
-def _quickvina_label():
-    return 'QuickVina-W (native Windows: 1 CPU worker)' if sys.platform == 'win32' else 'QuickVina-W'
 
 
 def _path_row(field, button_text):
@@ -133,12 +129,11 @@ class StudySetupPanel(QtWidgets.QWidget):
             "Review and choose one or more regions before docking. Prediction is local; public-PDB lookup is independent."
         )
         self.predict_with_ligand.toggled.connect(self._update_mode)
-        self.control_engine = QtWidgets.QComboBox()
-        self.control_engine.addItem("AutoDock Vina", "vina")
-        self.control_engine.addItem(_quickvina_label(), "qvinaw")
-        from ..ad4_gpu import available, ENGINE_LABEL
-        if available():
-            self.control_engine.addItem(ENGINE_LABEL, 'adgpu')
+        self.control_engine = MethodChooser(
+            DOCKING_ENGINES, "Comparing docking engines", "Compare engines…",
+            context="Redock a known ligand to check whether this engine and its settings recover the experimental pose.",
+        )
+        self.control_engine.note.setObjectName("control_explain_engine")
         self.control_tier = QtWidgets.QComboBox()
         for label, value in (
             ("Standard control (5 seeds)", "quick"), ("Repeatability (5 seeds)", "repeatability"),
@@ -146,7 +141,6 @@ class StudySetupPanel(QtWidgets.QWidget):
             ("Robust sampling", "robust"),
         ):
             self.control_tier.addItem(label, value)
-        self.control_engine.setToolTip('A control validates the exact engine and settings used. AutoDock-GPU uses AD4 scoring, which is distinct from Vina.')
         self.control_tier.setToolTip('Each control runs at least five independent seeds so it can meet the approval requirement. AutoDock-GPU uses 20 genetic runs per seed for standard and repeatability, 40 for broader and more-conformers, and 60 for robust sampling. Vina exhaustiveness does not apply to AD4.')
         self.pdb_evidence = QtWidgets.QCheckBox(
             "Search related public PDB structures (recommended; internet required)"
@@ -178,7 +172,12 @@ class StudySetupPanel(QtWidgets.QWidget):
         )
         self.pdb_backbone_rmsd.setToolTip('Maximum Cα backbone RMSD for related PDB structures.')
         self.pdb_backbone_rmsd_help = ExplanationLabel(
-            'Maximum backbone RMSD', 'Maximum backbone RMSD', rmsd_explanation,
+            '', 'Maximum backbone RMSD', rmsd_explanation,
+        )
+        self.pdb_backbone_rmsd_help.setAccessibleName('Explain maximum backbone RMSD')
+        self.pdb_backbone_rmsd_help.setObjectName('pdb_backbone_rmsd_help')
+        self.pdb_backbone_rmsd_help.setSizePolicy(
+            QtWidgets.QSizePolicy.Policy.Fixed, QtWidgets.QSizePolicy.Policy.Preferred,
         )
         self.pdb_evidence_note = ExplanationLabel(
             '', 'Public PDB evidence and privacy',
@@ -275,10 +274,20 @@ class StudySetupPanel(QtWidgets.QWidget):
         form.addRow("Additional site discovery", self.predict_with_ligand)
         form.addRow("Experimental evidence", self.pdb_evidence)
         form.addRow("Search scope", self.pdb_search_scope)
-        form.addRow(self.pdb_backbone_rmsd_help, self.pdb_backbone_rmsd)
+        self.pdb_backbone_rmsd_row = QtWidgets.QWidget()
+        rmsd_row = QtWidgets.QHBoxLayout(self.pdb_backbone_rmsd_row)
+        rmsd_row.setContentsMargins(0, 0, 0, 0)
+        rmsd_row.setSpacing(10)
+        rmsd_row.addWidget(self.pdb_backbone_rmsd)
+        rmsd_row.addWidget(self.pdb_backbone_rmsd_help)
+        rmsd_row.addStretch(1)
+        rmsd_label = QtWidgets.QLabel('Maximum backbone RMSD')
+        rmsd_label.setBuddy(self.pdb_backbone_rmsd)
+        form.addRow(rmsd_label, self.pdb_backbone_rmsd_row)
         form.addRow(self.pdb_evidence_note)
         form.addRow("Bound ligand", ligand_row)
         form.addRow("Control docking engine", self.control_engine)
+        form.addRow(self.control_engine.note)
         form.addRow("Initial control sampling", self.control_tier)
         self.reproducibility_notice = ExplanationLabel(REPRODUCIBILITY_SUMMARY,
             'Comparing docking runs across systems', DOCKING_REPRODUCIBILITY_NOTICE)
@@ -450,9 +459,10 @@ class StudySetupPanel(QtWidgets.QWidget):
         self._form.setRowVisible(self.predict_with_ligand, ligand_site)
         prediction = not related_only and (not ligand_site or self.predict_with_ligand.isChecked())
         self._form.setRowVisible(self.pocket_engine, not reuse and prediction)
-        for widget in (self.pdb_evidence, self.pdb_search_scope, self.pdb_backbone_rmsd, self.pdb_evidence_note):
+        for widget in (self.pdb_evidence, self.pdb_search_scope,
+                       self.pdb_backbone_rmsd_row, self.pdb_evidence_note):
             self._form.setRowVisible(widget, not reuse)
-        for widget in (self.control_engine, self.control_tier):
+        for widget in (self.control_engine, self.control_engine.note, self.control_tier):
             self._form.setRowVisible(widget, control)
         self._form.setRowVisible(self.reproducibility_notice, control)
         # The visual molecule inspector owns selection. Keep this exact-identity
@@ -701,9 +711,7 @@ class ProtocolFinalizationPanel(QtWidgets.QWidget):
         form.addRow(self.review_model_button)
         self.output_directory = QtWidgets.QLineEdit()
         output_row, output_button = _path_row(self.output_directory, "Browse…")
-        self.engine = QtWidgets.QComboBox(); self.engine.addItem("AutoDock Vina", "vina"); self.engine.addItem(_quickvina_label(), "qvinaw")
-        from ..ad4_gpu import available, ENGINE_LABEL
-        if available():self.engine.addItem(ENGINE_LABEL,'adgpu')
+        self.engine = MethodChooser(SCREENING_ENGINES, "Comparing docking engines", "Compare engines…")
         self.ph = QtWidgets.QDoubleSpinBox(); self.ph.setRange(.1, 14); self.ph.setValue(7.4); self.ph.setDecimals(2)
         self.conformers = QtWidgets.QSpinBox(); self.conformers.setRange(1, 100); self.conformers.setValue(3)
         self.seeds = QtWidgets.QSpinBox(); self.seeds.setRange(1, 100); self.seeds.setValue(5)
@@ -743,11 +751,14 @@ class ProtocolFinalizationPanel(QtWidgets.QWidget):
             label_layout.addWidget(help_button)
             label_row.setMaximumWidth(250)
             widget.setMaximumWidth(300 if key == 'output_directory' else 190 if key == 'engine' else 140)
-            explanation = QtWidgets.QLabel(INLINE_HELP[key])
+            if key == 'engine':
+                explanation = self.engine.note
+            else:
+                explanation = QtWidgets.QLabel(INLINE_HELP[key])
+                explanation.setWordWrap(True)
+                explanation.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse |
+                                                   QtCore.Qt.TextInteractionFlag.TextSelectableByKeyboard)
             explanation.setObjectName('protocol_explain_' + key)
-            explanation.setWordWrap(True)
-            explanation.setTextInteractionFlags(QtCore.Qt.TextInteractionFlag.TextSelectableByMouse |
-                                               QtCore.Qt.TextInteractionFlag.TextSelectableByKeyboard)
             row = len(self.inline_explanations)
             settings_grid.addWidget(label_row, row, 0, QtCore.Qt.AlignmentFlag.AlignTop)
             settings_grid.addWidget(widget, row, 1, QtCore.Qt.AlignmentFlag.AlignTop)
@@ -755,8 +766,9 @@ class ProtocolFinalizationPanel(QtWidgets.QWidget):
             self.inline_explanations[key] = explanation
             self._field_rows[key]=(label_row,widget,explanation)
             field = getattr(self, key)
-            field.setToolTip(short)
-            field.setAccessibleDescription(short + ' ' + detail)
+            if key != 'engine':
+                field.setToolTip(short)
+                field.setAccessibleDescription(short + ' ' + detail)
             field.setWhatsThis(short + '\n\n' + detail)
         self.workload_hint = QtWidgets.QLabel()
         self.workload_hint.setWordWrap(True)
@@ -781,9 +793,6 @@ class ProtocolFinalizationPanel(QtWidgets.QWidget):
 
     def _update_engine_fields(self):
         is_ad4=self.engine.currentData()=='adgpu'
-        self.inline_explanations['engine'].setText(
-            'Experimental AD4, not GPU Vina. Energies are not comparable with Vina; tested Apple-Silicon build only.'
-            if is_ad4 else INLINE_HELP['engine'])
         for key,widgets in self._field_rows.items():
             if key.startswith('ad4_') or key in ('exhaustiveness','modes','energy_range'):
                 visible=is_ad4 if key.startswith('ad4_') else not is_ad4
@@ -848,7 +857,9 @@ class ProtocolFinalizationPanel(QtWidgets.QWidget):
         values = {name: getattr(self, name).value() for name in
                   ('ph', 'conformers', 'seeds', 'base_seed', 'exhaustiveness', 'modes', 'energy_range','ad4_runs','ad4_heuristic_cap')}
         values.update(output_directory=self.output_directory.text() or 'Not chosen',
-                      engine=self.engine.currentText(),engine_key=self.engine.currentData(), approval='Approved' if self.approval.isChecked() else 'Not approved')
+                      engine=self.engine.currentText(), engine_key=self.engine.currentData(),
+                      engine_guide=self.engine.note.details_text,
+                      approval='Approved' if self.approval.isChecked() else 'Not approved')
         self._guide_text.setHtml(settings_guide_html(values))
         self._settings_guide.show()
         if key:
@@ -972,25 +983,19 @@ class ScreeningSetupPanel(QtWidgets.QWidget):
             if key == 'cluster_rmsd':
                 self.cluster_preset.setToolTip(explanation)
                 self.cluster_preset.setAccessibleDescription(explanation)
-        self.pose_ranking = QtWidgets.QComboBox()
+        self.pose_ranking = MethodChooser(
+            POSE_RANKING_METHODS, "Choosing a pose ranking", "Compare rankings…",
+            context="When rankings disagree, compare contacts, clashes and receptor changes across distinct clusters.",
+        )
         self.pose_ranking.setObjectName("screening_pose_ranking")
-        self.pose_ranking.addItem("Vina + GNINA (default)", "gnina")
-        self.pose_ranking.addItem("Vina + Boltz-2 + GNINA", "consensus")
-        self.pose_ranking.addItem("Docking engine scores", "engine")
         self.preferred_pose_ranking = "gnina"
         self.pose_ranking.activated.connect(
             lambda: setattr(self, "preferred_pose_ranking", self.pose_ranking.currentData())
         )
         self.pose_ranking.setEnabled(False)
-        self.pose_ranking.setToolTip("Choose how to rank saved poses or add a new source of poses.")
         self.pose_ranking.setMaximumWidth(330)
-        self.pose_ranking_note = ExplanationLabel(
-            POSE_RANKING_HINTS["gnina"], "Choosing a pose ranking", POSE_RANKING_GUIDE
-        )
+        self.pose_ranking_note = self.pose_ranking.note
         self.pose_ranking_note.setObjectName("screening_explain_pose_ranking")
-        self.pose_ranking.currentIndexChanged.connect(
-            lambda _: self.pose_ranking_note.setText(POSE_RANKING_HINTS[self.pose_ranking.currentData()])
-        )
         ranking_label = QtWidgets.QLabel("Pose ranking")
         ranking_label.setBuddy(self.pose_ranking)
         ranking_row = settings_grid.rowCount()
@@ -1065,7 +1070,7 @@ class ScreeningSetupPanel(QtWidgets.QWidget):
         self.cpu.setEnabled(not ad4)
         self.cpu_count.setVisible(not ad4 and self.cpu.currentData() == 'custom')
         details = (
-            'Not used by AutoDock-GPU. The experimental AD4 profile uses the Apple GPU; CPU thread selections are not applied. Compounds still run sequentially.'
+            'AutoDock-GPU uses the Apple GPU and runs compounds sequentially.'
             if ad4 else
             'Native Windows QuickVina-W uses one CPU worker to contain reproduced parallel-worker heap-corruption crashes. '
             'Default selects one worker; explicit automatic or multi-worker settings are rejected before search. '

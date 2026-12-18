@@ -152,7 +152,7 @@ def install(assets, scientific_prefix, gui_prefix, *, gpu=False):
         receipt["gpu"] = install_gpu_only(assets, scientific_prefix)
     atomic_json(shared / 'native-runtime-install.json', receipt)
     print('Embedded PyMOL installed in GUI environment.' +
-          (' Optional experimental AD4 GPU and AutoGrid installed; Vina remains the default.' if gpu else ' GPU installation not requested.'))
+          (' Optional AutoDock-GPU (AD4) and AutoGrid installed. Vina remains the default.' if gpu else ' GPU installation not requested.'))
     return receipt
 
 

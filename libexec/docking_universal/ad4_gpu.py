@@ -1,4 +1,4 @@
-"""Bounded experimental AD4 GPU method; never a Vina fallback or score rewrite.
+"""GPU docking with the AutoDock4 scoring function.
 
 The first supported profile is dry rigid-receptor docking of ordinary mapped
 ligands on Apple Silicon. Native XML/PDBQT files and build identity stay retained.
@@ -21,7 +21,7 @@ import xml.etree.ElementTree as ET
 
 
 ENGINE = "adgpu"
-ENGINE_LABEL = "AutoDock-GPU (AD4, experimental)"
+ENGINE_LABEL = "AutoDock-GPU (AD4)"
 PINNED_ENGINE_SHA256 = "062b5816f8342fa4c2150d65852e83f52940fe2f2cb603710e27527b33a9d02a"
 LIGAND_TYPES = frozenset(("A", "C", "HD", "N", "NA", "OA", "S", "SA", "F", "Cl", "Br", "I", "P"))
 RECEPTOR_TYPES = LIGAND_TYPES | {"H", "O"}
@@ -48,7 +48,7 @@ class Ad4Settings:
                 raise ValueError(f"AD4 {name} must be an integer from {low} to {high}")
         if not isinstance(self.autostop,bool):raise ValueError("AD4 autostop must be boolean")
         if (self.population,self.generations,self.local_iterations,self.grid_spacing)!=(150,42000,300,.375):
-            raise ValueError("Unsupported experimental AD4 profile; population/local search/grid spacing are fixed")
+            raise ValueError("Unsupported AD4 profile. Population, local search and grid spacing are fixed.")
 
     def to_dict(self):
         self.validate();return asdict(self)
@@ -106,7 +106,7 @@ def atom_inventory(path, *, receptor=False, receptor_types=None):
             atoms.append((line[:30],xyz,charge,kind))
     if not atoms:raise ValueError("Empty AD4 atom inventory")
     unsupported=sorted({a[3] for a in atoms}-((receptor_types or RECEPTOR_TYPES) if receptor else LIGAND_TYPES))
-    if unsupported:raise ValueError("Unsupported experimental AD4 atom types: "+", ".join(unsupported)+". The installed parameter set does not establish support for these types; no fallback was run.")
+    if unsupported:raise ValueError("Unsupported AD4 atom types: "+", ".join(unsupported)+". The installed parameter set does not establish support for these types; no fallback was run.")
     return atoms
 
 
@@ -117,7 +117,7 @@ def typed_ligand(text):
     if len(molecules)!=1 or molecules[0] is None:raise ValueError("AD4 requires one Meeko-mapped ligand")
     mol=Chem.RemoveHs(molecules[0])
     if any(len(ring)>=8 for ring in mol.GetRingInfo().AtomRings()):
-        raise ValueError("Macrocycles are not validated for the experimental AD4 option; their treatment will not be silently changed")
+        raise ValueError("The local AD4 profile supports ligands without macrocycles.")
     return mol
 
 
@@ -208,7 +208,7 @@ def assemble_results(native_root, template, output, settings):
 
 
 def runtime_descriptor(environment=None, *, allow_validation=False):
-    """Only a locally configured, pinned, explicitly experimental installation."""
+    """Resolve the locally configured and validated build."""
     environment=os.environ if environment is None else environment
     if 'DOCKING_UNIVERSAL_ADGPU_CONFIG' in environment:
         # An explicit missing override is intentional (including isolated tests):
@@ -217,21 +217,21 @@ def runtime_descriptor(environment=None, *, allow_validation=False):
     else:
         local=Path(sys.prefix)/'share/docking-universal/adgpu/runtime.json'
         path=local if local.is_file() else Path.home()/'.config/docking-universal/adgpu.json'
-    if not path.is_file():raise ValueError("Experimental AD4 GPU is not configured; Vina has not been substituted")
+    if not path.is_file():raise ValueError("AutoDock-GPU is not configured. AD4 scoring requires a locally validated runtime.")
     record=json.loads(path.read_text())
     if not isinstance(record, dict):
-        raise ValueError('Experimental AD4 runtime configuration must be an object')
+        raise ValueError('AutoDock-GPU runtime configuration must be an object.')
     validation=(allow_validation and environment.get('DOCKING_UNIVERSAL_ADGPU_VALIDATION')=='1'
                 and record.get('validation_only') is True)
     if record.get('schema')!='docking-universal-adgpu-runtime-v1' or not (record.get('integration_accepted') is True or validation):
-        raise ValueError("Experimental AD4 GPU has not passed local integration acceptance")
+        raise ValueError("The AutoDock-GPU runtime requires local integration validation.")
     engine=Path(record['executable']).expanduser().resolve()
-    if platform.system()!='Darwin' or platform.machine()!='arm64':raise ValueError("This experimental AD4 build requires Apple-Silicon macOS")
+    if platform.system()!='Darwin' or platform.machine()!='arm64':raise ValueError("This AutoDock-GPU build requires an Apple Silicon Mac.")
     version=platform.mac_ver()[0]
     if not version or tuple(int(p) for p in version.split('.')[:2]) < (26,2):
-        raise ValueError('The pinned experimental AD4 build requires macOS 26.2 or newer')
+        raise ValueError('The AutoDock-GPU build requires macOS 26.2 or newer.')
     if not engine.is_file() or not os.access(engine,os.X_OK) or digest(engine)!=PINNED_ENGINE_SHA256:
-        raise ValueError("Experimental AD4 executable differs from the tested patched 128-work-item build")
+        raise ValueError("The AutoDock-GPU executable differs from the tested patched 128-work-item build.")
     if record.get('autogrid_executable'):
         autogrid=Path(record['autogrid_executable'])
         if (not autogrid.is_file() or not os.access(autogrid,os.X_OK)

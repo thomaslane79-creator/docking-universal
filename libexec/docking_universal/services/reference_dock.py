@@ -5,6 +5,7 @@ import json
 import math
 import os
 from pathlib import Path
+from statistics import median
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
@@ -15,6 +16,12 @@ from ..plip_sites import select_binding_site
 from ..sdf_io import read_sdf, sdf_writer, write_pdb
 from .evidence_interactions import evidence_inputs, materialize_inputs
 from .pose_interactions import _set_ligand_pdb_info, _write_complex, read_pose_inventory
+
+
+RECOVERY_RMSD_ANGSTROM = 2.0
+TARGET_MATCHES = {"same_protein", "exact_sequence_match"}
+RUNTIME_SETTINGS = ("engine", "engine_version", "exhaustiveness", "num_modes",
+                    "energy_range_kcal_per_mol", "cpu")
 
 
 def _read(path):
@@ -88,6 +95,7 @@ def _related_references(protocol_path, protocol, region, box, artifacts, contact
                     "label": f"{identity[0]} · {identity[1]} {identity[2]}:{identity[3]}",
                     "identity": identity, "aligned": aligned, "chemistry": chemistry,
                     "evidence_basis": "direct pocket match",
+                    "evidence_class": row.get("evidence_class"),
                     "ca_rmsd_angstrom": row.get("ca_rmsd_angstrom"),
                 })
         except (OSError, ValueError, KeyError):
@@ -98,7 +106,7 @@ def _related_references(protocol_path, protocol, region, box, artifacts, contact
     ))
 
 
-def _live_choices(state, box_digest, box):
+def _live_choices(state, box_digest, box, *, reference_panel=False, contacts=None):
     """Use the same retained observations shown in a matching pocket review."""
     from .molecule_inspection import is_supporting_component_observation
     from .pocket_review import candidate_with_input_ligand_evidence
@@ -110,18 +118,22 @@ def _live_choices(state, box_digest, box):
     for candidate in state.workflow_data.get("pocket_candidates", []):
         if candidate.get("box_artifact_id") not in box_ids:
             continue
-        evidence = candidate_with_input_ligand_evidence(state, candidate).get("evidence") or {}
+        evidence = candidate_with_input_ligand_evidence(
+            state, candidate, include_box_related=not reference_panel
+        ).get("evidence") or {}
         local = evidence.get("input_ligand_evidence") or {}
         for observation in (local.get("observations") or []) + (local.get("additional_observations") or []):
             try:
                 record = evidence_inputs(observation)
                 if _inside(_pdb_points(Path(record["aligned"])), box):
-                    choices.append({"label": f"Input · {observation['ligand']}", "input": record})
+                    choices.append({"label": f"Input · {observation['ligand']}", "input": record,
+                                    "original_ligand": observation in (local.get("observations") or [])})
             except (OSError, ValueError):
                 continue
         for observation in (evidence.get("experimental_ligand_evidence") or {}).get("observations", []):
             identity = (observation.get("source_ligand_id") or "").split("/")
-            if len(identity) != 4 or is_supporting_component_observation(observation):
+            if (len(identity) != 4 or is_supporting_component_observation(observation)
+                    or (reference_panel and observation.get("chain_assignment_ambiguous"))):
                 continue
             aligned = Path(observation.get("aligned_ligand_pdb") or "").resolve()
             if aligned not in aligned_assets:
@@ -129,13 +141,15 @@ def _live_choices(state, box_digest, box):
             entry, ligand, chain, residue = identity
             chemistry = aligned.parent.parent / "ccd" / f"{ligand}_ideal.sdf"
             try:
-                if not _inside(_pdb_points(aligned), box):
+                if (not _inside(_pdb_points(aligned), box)
+                        or (contacts is not None and not contacts.touches_file(aligned))):
                     continue
                 choices.append({
                     "label": f"{entry} · {ligand} {chain}:{residue}", "identity": identity,
                     "aligned": {"path": str(aligned), "sha256": _verified(aligned, aligned_assets[aligned])},
                     "chemistry": {"path": str(chemistry), "sha256": _verified(chemistry)},
                     "evidence_basis": "retained aligned ligand inside the selected box",
+                    "evidence_class": observation.get("evidence_class"),
                     "ca_rmsd_angstrom": observation.get("ca_rmsd_angstrom"),
                 })
             except (OSError, ValueError):
@@ -143,7 +157,7 @@ def _live_choices(state, box_digest, box):
     return choices
 
 
-def make_plan(compound, analysis, pose_id, state=None):
+def make_plan(compound, analysis, pose_id, state=None, *, reference_panel=False):
     """Resolve the selected score, pocket, and exact ligand choices before launching."""
     compound, analysis = compound.resolve(), analysis.resolve()
     site = analysis.parent
@@ -174,9 +188,21 @@ def make_plan(compound, analysis, pose_id, state=None):
     cluster = _read(analysis / "clustering_manifest.json")
     if cluster["engine"] != manifest["engine"]:
         raise ValueError("The selected pose's engine differs from its screening manifest")
-    pose = next((record for record in read_pose_inventory(analysis) if record.pose_id == pose_id), None)
-    if pose is None or pose.energy_kcal_per_mol is None or not math.isfinite(pose.energy_kcal_per_mol):
+    inventory = [record for record in read_pose_inventory(analysis)
+                 if record.energy_kcal_per_mol is not None and math.isfinite(record.energy_kcal_per_mol)]
+    pose = next((record for record in inventory if record.pose_id == pose_id), None)
+    if not reference_panel and pose is None:
         raise ValueError("Select a pose with a docking-engine score in kcal/mol")
+    cluster_scores = []
+    if reference_panel:
+        for cluster_id in (1, 2):
+            representative = min((record for record in inventory if record.cluster_id == cluster_id),
+                                 key=lambda record: (record.energy_kcal_per_mol, record.pose_id), default=None)
+            cluster_scores.append(representative.to_dict() if representative else {"cluster_id": cluster_id})
+        if not inventory:
+            raise ValueError("This site has no retained docking-engine energies")
+        # The screening run retains one runtime manifest per seed.
+        pose = inventory[0]
     runtime = _runtime_record(site, pose.seed)
     box = parse_box_config(box_path)
     artifacts = {
@@ -184,13 +210,17 @@ def make_plan(compound, analysis, pose_id, state=None):
         for key in ("control_evidence", "protocol_evidence")
         for file in (protocol.get(key) or {}).get("artifacts", [])
     }
-    choices = _live_choices(state, region["box_sha256"], box) if state is not None else []
     from .ligand_receptor_contacts import receptor_contacts
+    contacts = receptor_contacts(receptor)
+    choices = _live_choices(
+        state, region["box_sha256"], box, reference_panel=reference_panel,
+        contacts=contacts if reference_panel else None,
+    ) if state is not None else []
     try:
-        choices.extend(_related_references(protocol_path, protocol, region, box, artifacts, receptor_contacts(receptor)))
+        choices.extend(_related_references(protocol_path, protocol, region, box, artifacts, contacts))
     except FileNotFoundError:
         pass  # A reopened older study may only retain evidence in its original workspace.
-    if not any("input" in option for option in choices):
+    if not any(option.get("original_ligand") for option in choices):
         retained = [path for path in artifacts if path.parent.name == "00_inputs"
                     and path.suffix.lower() == ".sdf"]
         if len(retained) == 1:
@@ -200,10 +230,17 @@ def make_plan(compound, analysis, pose_id, state=None):
             # containment on the typed coordinates before running anything.
             if region.get("site_source") == "input_bound_ligand" or len(regions) == 1:
                 choices.insert(0, {"label": f"Input · {source.stem.removesuffix('_experimental')}",
-                                   "typed": {"path": str(source), "sha256": digest}})
+                                   "typed": {"path": str(source), "sha256": digest}, "original_ligand": True})
+    if reference_panel:
+        choices = [option for option in choices if option.get("original_ligand") or "input" in option
+                   or option.get("evidence_class") in TARGET_MATCHES]
+        choices.sort(key=lambda option: (not option.get("original_ligand"), "input" not in option,
+                                       option.get("ca_rmsd_angstrom")
+                                       if option.get("ca_rmsd_angstrom") is not None else math.inf,
+                                       option["label"]))
     if not choices:
         raise ValueError("This site has no retained experimental ligand with verified coordinates and chemistry")
-    return {
+    plan = {
         "protocol": str(protocol_path), "protocol_sha256": protocol_digest,
         "site_number": site_number, "site_label": region.get("box_label") or f"Site {site_number}",
         "box": str(box_path), "box_sha256": region["box_sha256"],
@@ -214,7 +251,20 @@ def make_plan(compound, analysis, pose_id, state=None):
         "engine_version": runtime.get("engine_version"), "cpu": runtime.get("cpu"),
         "pose_ranking": manifest.get("pose_ranking", "engine"),
         "cluster_rmsd": cluster["cluster_rmsd_angstrom"],
-    }, list({option["label"]: option for option in choices}.values())
+    }
+    if reference_panel:
+        plan.update(mode="reference_panel", cluster_scores=cluster_scores,
+                    pose_inventory_sha256=_verified(analysis / "pose_inventory.csv"),
+                    screening_seeds=manifest.get("seeds"), ensemble_parameters=manifest.get("ensemble_parameters"),
+                    screening_runtime={str(seed): {key: value for key, value in _runtime_record(site, seed).items()
+                                                   if key in RUNTIME_SETTINGS}
+                                       for seed in manifest.get("seeds") or []})
+    if not reference_panel:
+        return plan, list({option["label"]: option for option in choices}.values())
+    unique_choices = {}
+    for option in choices:
+        unique_choices.setdefault(option["label"], option)
+    return plan, list(unique_choices.values())
 
 
 def _molecule(path, position=1):
@@ -300,15 +350,8 @@ def _reference_rmsd(docked, reference):
     return rdMolAlign.CalcRMS(mobile, target, maxMatches=100000), method
 
 
-def run_comparison(request, output, scripts):
-    """Repeat only the locked site and compare the same reference pose throughout."""
+def _dock_reference(request, output, scripts, reference):
     protocol, box_path, receptor = (Path(request[key]) for key in ("protocol", "box", "receptor"))
-    for key, path in (("protocol", protocol), ("box", box_path), ("receptor", receptor)):
-        _verified(path, request[f"{key}_sha256"])
-    current_sdf = Path(request["analysis"]) / "all_poses.sdf"
-    _verified(current_sdf, request["pose_source_sha256"])
-    current = _molecule(current_sdf, request["pose_id"])
-    reference = _reference(request["reference"], output)
     conformer = reference.GetConformer()
     points = [tuple(conformer.GetAtomPosition(atom.GetIdx())) for atom in reference.GetAtoms() if atom.GetAtomicNum() > 1]
     if not _inside(points, parse_box_config(box_path)):
@@ -319,6 +362,8 @@ def run_comparison(request, output, scripts):
     environment = os.environ.copy()
     if (request.get("cpu") or "").isdigit():
         environment["DOCKING_UNIVERSAL_CPU"] = request["cpu"]
+    elif request.get("cpu") == "engine_default":
+        environment.pop("DOCKING_UNIVERSAL_CPU", None)
     subprocess.run([
         sys.executable, str(scripts / "docking-universal-screen.py"),
         "--protocol", str(protocol), "--protocol-source-name", protocol.name,
@@ -328,20 +373,52 @@ def run_comparison(request, output, scripts):
         "--non-interactive", "--accept-exploratory-protocol",
     ], check=True, env=environment)
     _verified(receptor, request["receptor_sha256"])
+    return _read_reference_docking(request, docking)
+
+
+def _read_reference_docking(request, docking):
     screening = _read(docking / "screen_manifest.json")
     if screening["protocol_sha256"] != request["protocol_sha256"] or screening["engine"] != request["engine"]:
         raise ValueError("The reference run differs from the selected screening protocol")
+    for plan_key, actual_key in (("screening_seeds", "seeds"), ("ensemble_parameters", "ensemble_parameters")):
+        if request.get(plan_key) is not None and screening.get(actual_key) != request[plan_key]:
+            raise ValueError("The reference run differs from the selected screening settings")
+    for seed in screening["seeds"]:
+        expected = request.get("screening_runtime", {}).get(str(seed)) or {}
+        if request.get("engine_version") and "engine_version" not in expected:
+            expected = {**expected, "engine_version": request["engine_version"]}
+        actual = _runtime_record(docking, seed)
+        if any(actual.get(key) != value for key, value in expected.items()):
+            raise ValueError(f"The docking runtime settings differ from the original run for seed {seed}. "
+                             "The scores were saved in the run folder without a matched comparison.")
     analysis = docking / "pose_analysis"
-    reference_pose = min((pose for pose in read_pose_inventory(analysis)
-                          if pose.energy_kcal_per_mol is not None and math.isfinite(pose.energy_kcal_per_mol)),
-                         key=lambda pose: (pose.energy_kcal_per_mol, pose.pose_id), default=None)
-    if reference_pose is None:
+    poses = sorted((pose for pose in read_pose_inventory(analysis)
+                    if pose.energy_kcal_per_mol is not None and math.isfinite(pose.energy_kcal_per_mol)),
+                   key=lambda pose: (pose.energy_kcal_per_mol, pose.pose_id))
+    if not poses:
         raise ValueError("The reference docking produced no pose with a comparable score")
-    runtime = _runtime_record(docking, reference_pose.seed)
-    if request["engine_version"] and request["engine_version"] != runtime.get("engine_version"):
-        raise ValueError("The docking-engine version differs from the original run. "
-                         "The scores were saved in the run folder without a matched comparison.")
-    docked = _molecule(analysis / "all_poses.sdf", reference_pose.pose_id)
+    return analysis, poses
+
+
+def _verify_study_inputs(request):
+    for key in ("protocol", "box", "receptor"):
+        _verified(Path(request[key]), request[f"{key}_sha256"])
+    analysis = Path(request["analysis"])
+    _verified(analysis / "all_poses.sdf", request["pose_source_sha256"])
+    if request.get("pose_inventory_sha256"):
+        _verified(analysis / "pose_inventory.csv", request["pose_inventory_sha256"])
+    return analysis
+
+
+def run_comparison(request, output, scripts):
+    """Repeat only the locked site and compare the same reference pose throughout."""
+    analysis = _verify_study_inputs(request)
+    current = _molecule(analysis / "all_poses.sdf", request["pose_id"])
+    reference = _reference(request["reference"], output)
+    reference_analysis, poses = _dock_reference(request, output, scripts, reference)
+    reference_pose = poses[0]
+    receptor = Path(request["receptor"])
+    docked = _molecule(reference_analysis / "all_poses.sdf", reference_pose.pose_id)
     _write_sdf(output / "reference_docked.sdf", docked)
     _write_sdf(output / "screened_pose.sdf", current)
 
@@ -390,3 +467,147 @@ def run_comparison(request, output, scripts):
         *([f"\nRMSD details — {rmsd_error}"] if rmsd_error else []),
         *([f"\nPLIP details — {contact_error}"] if contact_error else []),
     ]) + "\n", encoding="utf-8")
+
+
+def _compare_recovery(analysis, poses, reference):
+    molecules = list(read_sdf(analysis / "all_poses.sdf", removeHs=False))
+    best_rmsd, best_error, top_rmsd = None, None, None
+    for rank, pose in enumerate(poses, 1):
+        try:
+            molecule = molecules[pose.pose_id - 1]
+            if molecule is None:
+                raise ValueError("The retained pose has no readable ligand chemistry")
+            rmsd, method = _reference_rmsd(molecule, reference)
+            if not math.isfinite(rmsd):
+                raise ValueError("Heavy-atom RMSD is nonfinite")
+        except (IndexError, RuntimeError, ValueError) as exc:
+            best_error = str(exc)
+            continue
+        if rank == 1:
+            top_rmsd = rmsd
+        best_rmsd = rmsd if best_rmsd is None else min(best_rmsd, rmsd)
+        if rmsd <= RECOVERY_RMSD_ANGSTROM:
+            return {"status": "Recovered" if rank == 1 else "Recovered below top score",
+                    "score": pose.energy_kcal_per_mol, "pose_id": pose.pose_id, "energy_rank": rank,
+                    "rmsd_angstrom": rmsd, "rmsd_method": method, "top_pose_rmsd_angstrom": top_rmsd}
+    return {"status": "Failed recovery" if best_rmsd is not None else "Recovery unverified",
+            "best_sampled_rmsd_angstrom": best_rmsd, "top_pose_rmsd_angstrom": top_rmsd, "detail": best_error}
+
+
+def _score_position(score, bounds):
+    if score is None:
+        return "Score unavailable"
+    if bounds is None:
+        return "No recovered reference scores"
+    if bounds["count"] == 1:
+        return f"{score - bounds['median']:+.2f} kcal/mol vs. reference"
+    if score < bounds["minimum"]:
+        return "More favorable than reference range"
+    if score > bounds["maximum"]:
+        return "Less favorable than reference range"
+    return "Within reference range"
+
+
+def _cell(value):
+    return str(value).replace("|", "\\|").replace("\n", " ").replace("\r", " ")
+
+
+def _measurement(value):
+    return f"{value:.2f}" if value is not None else "—"
+
+
+def run_reference_panel(request, output, scripts):
+    """Dock one example per exact ligand identity and compare recovered poses."""
+    from rdkit import Chem
+    from rdkit.Chem.MolStandardize import rdMolStandardize
+
+    _verify_study_inputs(request)
+    box = parse_box_config(Path(request["box"]))
+    # Different PDB component codes can describe the same molecule. Preserve
+    # stereochemistry while ignoring differences in formal protonation.
+    uncharger = rdMolStandardize.Uncharger()
+    references, seen = [], {}
+    for index, choice in enumerate(request["references"], 1):
+        directory = output / f"reference-{index:04d}"
+        directory.mkdir()
+        row = {"label": choice["label"], "original_ligand": bool(choice.get("original_ligand")),
+               "folder": directory.name, "aliases": []}
+        print(f"Reference {index}/{len(request['references'])}: {row['label']}", flush=True)
+        try:
+            reference = _reference(choice, directory)
+            conformer = reference.GetConformer()
+            points = [tuple(conformer.GetAtomPosition(atom.GetIdx())) for atom in reference.GetAtoms()
+                      if atom.GetAtomicNum() > 1]
+            if not _inside(points, box):
+                raise ValueError("The deposited heavy atoms extend outside the locked docking box")
+            identity = Chem.MolToSmiles(uncharger.uncharge(Chem.RemoveHs(reference)), isomericSmiles=True)
+            if identity in seen:
+                seen[identity]["aliases"].append(row["label"])
+                continue
+            seen[identity] = row
+            row["chemical_identity"] = identity
+        except (OSError, KeyError, ValueError, RuntimeError) as exc:
+            row.update(status="Reference preparation failed", detail=str(exc))
+        else:
+            try:
+                analysis, poses = _dock_reference(request, directory, scripts, reference)
+                row["lowest_sampled_score"] = poses[0].energy_kcal_per_mol
+                row.update(_compare_recovery(analysis, poses, reference))
+            except (OSError, KeyError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+                row.update(status="Reference docking failed", detail=str(exc))
+        references.append(row)
+
+    _verify_study_inputs(request)
+    values = [row["score"] for row in references if "score" in row]
+    bounds = ({"count": len(values), "minimum": min(values), "maximum": max(values), "median": median(values)}
+              if values else None)
+    clusters = [{**row, "position": _score_position(row.get("energy_kcal_per_mol"), bounds)}
+                for row in request["cluster_scores"]]
+    result = {**request, "schema_version": 1, "recovery_threshold_angstrom": RECOVERY_RMSD_ANGSTROM,
+              "reference_results": references, "reference_range": bounds, "cluster_scores": clusters}
+    (output / "comparison.json").write_text(json.dumps(result, indent=2, allow_nan=False) + "\n", encoding="utf-8")
+    if bounds and bounds["count"] > 1:
+        span = (f"Recovered reference scores span **{bounds['minimum']:.2f} to {bounds['maximum']:.2f} kcal/mol**"
+                f" (median {bounds['median']:.2f}, {bounds['count']} unique ligands).")
+    elif bounds:
+        span = f"One reference recovered at **{bounds['median']:.2f} kcal/mol**."
+    else:
+        span = "No experimentally observed pose was recovered with a comparable score."
+    lines = [
+        "# Pocket reference score comparison", "",
+        f"Pocket **{_cell(request['site_label'])}** · {_cell(request['scoring_function'])} docking scores.", "",
+        span, "", "| Study cluster | Best docking score (kcal/mol) | Position |",
+        "| --- | ---: | --- |",
+        *(f"| Cluster {row['cluster_id']} | {_measurement(row.get('energy_kcal_per_mol'))} | {row['position']} |"
+          for row in clusters),
+        "", "| Experimental reference | Recovery | RMSD (Å) | Recovered score (kcal/mol) | Lowest sampled score |",
+        "| --- | --- | ---: | ---: | ---: |",
+    ]
+    if values:
+        from ..figure_drawing import reference_score_plot
+
+        try:
+            reference_score_plot(output / "score-range.png", values, clusters, request["scoring_function"])
+            lines[6:6] = ["![Pocket reference scores](score-range.png)", ""]
+        except (ImportError, OSError, ValueError) as exc:
+            print(f"Pocket reference plot unavailable: {exc}", file=sys.stderr)
+    for row in references:
+        label = _cell(row["label"]) + (" (original ligand)" if row["original_ligand"] else "")
+        rmsd = _measurement(row.get("rmsd_angstrom", row.get("best_sampled_rmsd_angstrom")))
+        status = row["status"]
+        if row.get("energy_rank", 0) > 1:
+            status += f" (pose rank {row['energy_rank']})"
+        lines.append(f"| {label} | {status} | {rmsd} | {_measurement(row.get('score'))}"
+                     f" | {_measurement(row.get('lowest_sampled_score'))} |")
+    if not any(row["original_ligand"] for row in references):
+        lines.extend(("", "This pocket has no retained original ligand. The comparison uses related PDB ligands."))
+    lines.extend((
+        "", f"Recovery requires heavy-atom RMSD ≤ {RECOVERY_RMSD_ANGSTROM:g} Å in the receptor frame.",
+        "The reference range uses the lowest docking score that recovers each ligand's experimental pose.",
+        "The cluster scores use the docking engine's energy values. Pose confidence is a separate score.",
+        "Use the known-binder scores for context. Measuring a new ligand's binding still requires an assay.",
+    ))
+    details = [f"- {_cell(row['label'])} — {_cell(row['detail'])}" for row in references if row.get("detail")]
+    if details:
+        lines.extend(("", "## Recovery details", "", *details))
+    (output / "comparison.md").write_text("\n".join(lines) + "\n", encoding="utf-8")

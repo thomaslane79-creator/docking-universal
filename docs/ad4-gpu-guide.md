@@ -1,10 +1,9 @@
 # Learning guide: AutoDock-GPU and AD4
 
-AutoDock Vina remains the default. AutoDock-GPU is an **optional experimental
-engine**, not a faster switch for the same Vina calculation. The surrounding
-compound review, pose clustering, PLIP analysis, PyMOL review and portrait report
-pipeline is shared. The search method and estimated binding-energy formula are
-different and are recorded explicitly.
+AutoDock Vina remains the default. **AutoDock-GPU** runs a genetic search with
+local optimization and the AD4 scoring function. Docking Universal uses the
+validated Apple Silicon build on macOS 26.2 or later and records the search and
+scoring method alongside the results.
 
 ## Three concepts that are easy to confuse
 
@@ -32,7 +31,7 @@ a smaller RMSD to an experimental pose. See the
 ## Choosing and learning about the option in the GUI
 
 In **Finalize protocol → Docking program**, a locally accepted installation adds
-**AutoDock-GPU (AD4, experimental)**. A short warning appears beside the choice.
+**AutoDock-GPU (AD4)**. The guide beside the choice explains the runtime and scoring requirements.
 Use its **?** button or **Settings guide…** for the bundled, modeless learning
 guide. Reading it needs no internet and changes no approval or setting.
 

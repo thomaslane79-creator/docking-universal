@@ -427,7 +427,10 @@ class GuiFullJourneyTests(unittest.TestCase):
         self.assertTrue(Path(setup["structure_input_metadata"]).is_file())
         self.reopen()
         self.assertEqual(self.window.input_pdb.text(), setup["input_structure"])
-        self.assertIn("read-only", self.window.study_setup_panel.lock_notice.text())
+        self.assertFalse(self.window.study_setup_panel.lock_notice.isHidden())
+        self.assertFalse(self.window.input_pdb.isEnabled())
+        self.assertFalse(self.window.output_directory.isEnabled())
+        self.assertFalse(self.window.start_preparation_button.isEnabled())
         self.assertIn("1 annotated ligand/additive", self.window.study_setup_panel.deposited_evidence.text())
 
 

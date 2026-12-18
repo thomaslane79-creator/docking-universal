@@ -47,7 +47,7 @@ def main() -> int:
     parser.add_argument("--case-id", default="C1")
     parser.add_argument("--selected-pocket", action="append", help="Region ID; repeat to review multiple regions (default P1)")
     parser.add_argument("--control-ligand", help="Exact deposited instance as RESNAME:CHAIN:RESIDUE")
-    parser.add_argument("--engine", "--control-engine", choices=("vina", "qvinaw", "adgpu"), default="vina")
+    parser.add_argument("--engine", "--control-engine", choices=("vina", "qvinaw", "adgpu", "gnina"), default="vina")
     parser.add_argument("--control-tier", default="repeatability")
     parser.add_argument("--control-timeout", type=float, default=3600,
                         help="Seconds to wait for control docking, rendering and report registration")
@@ -62,6 +62,8 @@ def main() -> int:
     args = parser.parse_args()
     if args.ligand is None and not args.protocol_only:
         parser.error("--ligand is required unless --protocol-only is selected")
+    if args.engine == "gnina" and args.control_ligand:
+        parser.error("GNINA native search is available for exploratory screening")
     if args.control_timeout <= 0:
         parser.error("--control-timeout must be positive")
     if args.review_snapshot and not (args.resume and args.snapshots):
@@ -150,6 +152,8 @@ def main() -> int:
                 raise RuntimeError("No pose cluster is available for Results Review")
             window.cluster_comparison.selectRow(0)
             snapshot("results-review", number=5)
+            wait_for(app, window, store, study_id,
+                     lambda state: state.active_job is None, "result interactions", timeout=120)
 
         if args.review_snapshot:
             if store.load(study_id).workflow_data.get("latest_screening_status") != "completed":
@@ -322,6 +326,12 @@ def main() -> int:
         })
         evidence_artifact = next((a for a in state.artifacts if a.kind == "pocket_evidence"), None)
         evidence = json.loads(Path(evidence_artifact.path).read_text()) if evidence_artifact else {}
+        screening_report = next((
+            a.path for a in reversed(state.artifacts)
+            if a.kind == "screening_report" and screen_root in Path(a.path).resolve().parents
+        ), None)
+        if screening_report is None:
+            raise RuntimeError(f"Results opened, but no screening PDF was registered. Check the screening logs for {screen_root}.")
         summary = {
             "schema_name": "docking-universal-gui-acceptance-record",
             "schema_version": 1,
@@ -342,10 +352,7 @@ def main() -> int:
             "pose_renderer_policies": renderer_policies,
             "protocol_bundle": next(a.path for a in state.artifacts if a.kind == "protocol_bundle"),
             "final_report": next(a.path for a in state.artifacts if a.kind in {"final_report", "control_report"}),
-            "screening_report": next(
-                a.path for a in reversed(state.artifacts)
-                if a.kind == "screening_report" and screen_root in Path(a.path).resolve().parents
-            ),
+            "screening_report": screening_report,
         }
         (root / "validation_summary.json").write_text(json.dumps(summary, indent=2) + "\n")
         (root / "acceptance_record.json").write_text(json.dumps(summary, indent=2) + "\n")

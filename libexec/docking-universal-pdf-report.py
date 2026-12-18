@@ -736,6 +736,7 @@ SCIENTIFIC_VERSION_LABELS = {
     "CCTBX": "cctbx_base",
     "AutoDock Vina": "engine_version",
     "QuickVina-W": "engine_version",
+    engine_display_name("adgpu"): "engine_version",
     "AutoDock-GPU (AD4, experimental)": "engine_version",
 }
 
@@ -754,6 +755,7 @@ SCIENTIFIC_SOFTWARE_KEYS = {
     "PLIP": "plip",
     "AutoDock Vina": "engine_version",
     "QuickVina-W": "engine_version",
+    engine_display_name("adgpu"): "engine_version",
     "AutoDock-GPU (AD4, experimental)": "engine_version",
 }
 
@@ -3209,7 +3211,7 @@ def build_report(resources):
         story += [
             Paragraph("Pose ranking", styles["Heading2"]),
             Paragraph(escape(", ".join(labels)) + ". GNINA CNNscores are unitless. "
-                      "The docking energy tables and figures summarize the Vina search.", styles["SmallDU"]),
+                      "The docking energy tables summarize the configured docking search.", styles["SmallDU"]),
         ]
         show_gnina_affinity = any("cnnaffinity_pk" in next(iter(site.get("representatives", [])), {})
                                   for site in pose_rankings)
@@ -3231,7 +3233,7 @@ def build_report(resources):
                 label = POSE_RANKING_LABELS.get(site["method"], site["method"])
                 if site.get("status") == "fallback":
                     label += " fallback"
-                generator = {"vina": "Vina", "boltz2": "Boltz-2"}.get(lead.get("source"))
+                generator = {"vina": "Vina", "boltz2": "Boltz-2", "gnina": "GNINA"}.get(lead.get("source"))
                 pose = f"{generator} · {lead['pose']}" if generator else "—"
                 row = [site["compound"], region, label, pose, f"{lead['cnnscore']:.5f}" if lead else "—"]
                 if show_gnina_affinity:

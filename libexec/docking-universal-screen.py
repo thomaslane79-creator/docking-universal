@@ -35,7 +35,7 @@ from docking_universal_process import run_checked
 from docking_universal.screening_progress import write_screening_progress
 from docking_universal.services.boltz_consensus import find_boltz, rescore_consensus
 from docking_universal.services.gnina import (
-    POSE_RANKING_LABELS, add_pose_ranking_arguments, find_gnina, rescore, resolve_pose_ranking,
+    POSE_RANKING_LABELS, add_pose_ranking_arguments, find_gnina, read_native_search_scores, rescore, resolve_pose_ranking,
 )
 
 
@@ -79,7 +79,7 @@ def main():
     parser.add_argument("--mk-export", default="mk_export.py")
     parser.add_argument("--pymol", default="pymol")
     parser.add_argument("--plip-command", default="plip")
-    parser.add_argument("--engine", choices=("vina", "qvinaw", "adgpu"), help="docking engine; adgpu is an explicitly configured experimental AD4 method")
+    parser.add_argument("--engine", choices=("vina", "qvinaw", "adgpu", "gnina"), help="docking engine. adgpu requires a configured AutoDock-GPU runtime and uses AD4 scoring")
     parser.add_argument("--ad4-runs", type=int, default=20)
     parser.add_argument("--ad4-heuristic-cap", type=int, default=12_000_000)
     parser.add_argument("--seeds", type=int, default=5, help="exploratory independent seeds")
@@ -418,6 +418,22 @@ def main():
             "--out", analysis, "--cluster-rmsd", args.cluster_rmsd,
             "--representatives", args.representatives, "--mk-export", args.mk_export,
         ])
+        if engine == "gnina":
+            try:
+                ranking = read_native_search_scores(analysis)
+            except (OSError, ValueError, RuntimeError, KeyError) as error:
+                manifest["site_pose_rankings"].append({
+                    "site": site_number, "method": "gnina-native", "status": "failed", "message": str(error),
+                })
+                (out / "screen_manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+                raise SystemExit(f"GNINA score verification failed for site {site_number}: {error}") from None
+            manifest["site_pose_rankings"].append({
+                "site": site_number, "method": "gnina-native", "status": "completed",
+                "representatives": [{
+                    "rank": row["rank"], "cluster": row["cluster_id"], "pose": row["pose_id"],
+                    "source": "gnina", "cnnscore": row["cnnscore"], "cnnaffinity_pk": row["cnnaffinity_pk"],
+                } for row in ranking["clusters"][:args.representatives]],
+            })
         if ranking_method != "engine":
             feedback('gnina', f'Rescoring Vina poses with GNINA for site {site_progress}…')
             ranking = rescore(analysis, receptor, gnina)

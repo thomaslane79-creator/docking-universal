@@ -16,7 +16,7 @@ def main() -> int:
     parser.add_argument("--state-root", type=Path, required=True)
     parser.add_argument("--study-id", required=True)
     parser.add_argument("--output", type=Path, required=True)
-    parser.add_argument("--engine", choices=("vina", "qvinaw", "adgpu"), default="vina")
+    parser.add_argument("--engine", choices=("vina", "qvinaw", "adgpu", "gnina"), default="vina")
     parser.add_argument("--ad4-runs", type=int, default=20)
     parser.add_argument("--ad4-heuristic-cap", type=int, default=12_000_000)
     parser.add_argument("--ph", type=float, default=7.4)

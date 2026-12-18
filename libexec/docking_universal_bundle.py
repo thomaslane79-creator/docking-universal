@@ -78,7 +78,7 @@ def protocol_can_screen(record):
 def reconcile_protocol_engine(record, requested=None):
     """Return the locked engine, rejecting an explicit contradictory request."""
     locked = str((record or {}).get("engine", "")).strip().lower()
-    if locked not in {"vina", "qvinaw", "adgpu"}:
+    if locked not in {"vina", "qvinaw", "adgpu", "gnina"}:
         raise ValueError(f"protocol records an unsupported docking engine: {locked or 'missing'}")
     if requested and requested != locked:
         raise ValueError(

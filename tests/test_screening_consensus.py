@@ -17,6 +17,25 @@ from docking_universal.sdf_io import sdf_writer
 
 
 class ScreeningConsensusTests(unittest.TestCase):
+    def test_native_gnina_normalization_rejects_missing_atoms_and_preserves_score_identity(self):
+        from docking_universal.services.gnina import normalize_search_output
+
+        carbon = "ATOM      1  C   UNL     1       1.752 110.033 107.484  1.00  0.00     0.034 C "
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            template, source, output = (root / name for name in ("ligand.pdbqt", "raw.pdbqt", "out.pdbqt"))
+            template.write_text("REMARK SMILES C\n" + carbon + "\n")
+            source.write_text("MODEL 1\nREMARK minimizedAffinity -8\nREMARK CNNscore .9\n"
+                              "REMARK CNNaffinity 5\n" + carbon + "\nENDMDL\n")
+            normalize_search_output(template, source, output, energy_range=2)
+            self.assertIn("REMARK CNNscore 0.9", output.read_text())
+            self.assertIn("REMARK SMILES C", output.read_text())
+            output.unlink()
+            source.write_text(source.read_text().replace("0.034 C", "0.034 N"))
+            with self.assertRaisesRegex(ValueError, "does not match"):
+                normalize_search_output(template, source, output)
+            self.assertFalse(output.exists())
+
     def test_gnina_keeps_affinity_associated_with_the_scored_pose(self):
         from subprocess import CompletedProcess
         from docking_universal.services.gnina import _score_batch

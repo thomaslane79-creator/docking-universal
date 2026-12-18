@@ -78,6 +78,7 @@ encoder.outputFormatting = [.sortedKeys]
 let screen = String(decoding: try encoder.encode(request.screen), as: UTF8.self)
 let reference = String(decoding: try encoder.encode(request.reference), as: UTF8.self)
 let prior = String(decoding: try encoder.encode(request.previous), as: UTF8.self)
+let selections = request.screen.settings.map { "\($0.name): \($0.value)" }.joined(separator: "\n")
 let session = LanguageModelSession(model: model, instructions: """
     Docking Universal is the name of this desktop application.
     Answer questions about the app or general docking methodology from any workflow screen.
@@ -86,6 +87,11 @@ let session = LanguageModelSession(model: model, instructions: """
     user asks about their study, app settings, or how to do something in the app.
     Discuss a method's availability in the app only when asked about app support.
     If an app-specific fact is unknown, say so. Omit unrelated settings.
+    For a question about an active setting, start with the value for that exact
+    setting from the current selection list. Use the help for that same setting
+    to explain its effect. Pose ranking and Analysis are distinct controls.
+    A disabled selector may still display a value. Do not infer that it can run.
+    Pocket detection and public PDB evidence lookup are distinct operations.
     Give a direct, concise answer, with more detail when the question calls for it.
     Use plain text, with simple bullets when useful.
     For a follow-up analysis question, explain what the comparison would test and
@@ -114,7 +120,10 @@ let session = LanguageModelSession(model: model, instructions: """
     """)
 do {
     let prompt = """
-        Current screen snapshot:
+        Current selections (read these first for questions about my settings):
+        \(selections)
+
+        Current screen snapshot and per-setting help:
         \(screen)
 
         Docking methods, outputs, and app capability reference:

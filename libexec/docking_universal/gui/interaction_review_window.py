@@ -41,6 +41,13 @@ class InteractionReviewWindow(QtWidgets.QDialog):
              lambda: paired_export(view, viewer, self._export_contact_legend(), ray=True)),
         ])
         bar.addWidget(self.save_image)
+        if callable(getattr(parent, "open_ligand_qm", None)):
+            charges = QtWidgets.QPushButton("Calculate QM charges…")
+            charges.setToolTip("Calculate charges for the displayed ligand coordinates. This may take several minutes.")
+            charges.clicked.connect(lambda: parent.open_ligand_qm([{
+                "label": self.view.label, "pose_path": str(self.view.ligand),
+            }]))
+            bar.addWidget(charges)
         close = QtWidgets.QPushButton("Return to workspace")
         close.clicked.connect(self.close)
         bar.addWidget(close)

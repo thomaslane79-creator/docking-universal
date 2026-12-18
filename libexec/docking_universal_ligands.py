@@ -116,10 +116,10 @@ def _executable(path: Path | None) -> bool:
 
 
 def validate_and_resolve(options: LigandOptions, environment: Mapping[str, str]) -> None:
-    if options.target_engines not in ("vina", "qvinaw", "adgpu"):
-        raise LigandUsageError("ERROR: --target-engines must be vina, qvinaw or experimental adgpu")
+    if options.target_engines not in ("vina", "qvinaw", "adgpu", "gnina"):
+        raise LigandUsageError("ERROR: --target-engines must be vina, qvinaw, adgpu or gnina")
     if options.target_engines == 'adgpu' and options.backend not in ('auto','meeko'):
-        raise LigandUsageError('Experimental AD4 requires mapped Meeko ligand preparation')
+        raise LigandUsageError('AutoDock-GPU requires mapped Meeko ligand preparation')
     if options.geometry_mode not in ("optimize", "preserve"):
         raise LigandUsageError("ERROR: --geometry-mode must be optimize or preserve")
     if options.charge_model not in ("gasteiger", "espaloma", "zero"):
@@ -239,7 +239,7 @@ def prepare_ligands(
                     writer.close()
             if options.target_engines == 'adgpu':
                 if any(len(ring)>=8 for ring in molecule.GetRingInfo().AtomRings()):
-                    raise LigandUsageError('Experimental AD4 does not support macrocycles or unreadable chemistry; no rigid-ring conversion was performed')
+                    raise LigandUsageError('AutoDock-GPU requires readable ligand chemistry and a ligand without macrocycles.')
             smiles_run = subprocess.run(
                 [str(options.obabel), str(record), "-osmi"], text=True,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=dict(environment)
@@ -275,7 +275,7 @@ def prepare_ligands(
                     "--charge_model",
                     options.charge_model,
                 ]
-                if options.target_engines == "qvinaw":
+                if options.target_engines in {"qvinaw", "gnina"}:
                     command.append("--rigid_macrocycles")
                 if options.native_meeko_module:
                     command = [sys.executable, "-m", "meeko.cli.mk_prepare_ligand", *command[1:]]

@@ -31,7 +31,7 @@ receptor, docking box, ligand input, and output directory. Headless sessions ask
 for exact paths. An SDF ligand input is prepared automatically.
 
 Options:
-  --engine NAME            vina, qvinaw, or configured experimental adgpu (AD4)
+  --engine NAME            vina, qvinaw, gnina, or configured adgpu (AD4)
   --ad4-settings JSON      Explicit AD4 settings; never Vina search options
   --engine-command PATH    Explicit engine executable
   --engine-env NAME        Conda environment containing the engine
@@ -339,8 +339,8 @@ def validate_options(options: DockOptions, region_check: Path) -> None:
             "ERROR: prepared docking inputs are required. Run 'docking-universal prepare' first.\n"
             "Then prepare the compounds with 'docking-universal ligands' before running dock."
         )
-    if options.engine not in ("vina", "qvinaw", "adgpu"):
-        raise DockUsageError("ERROR: --engine must be vina, qvinaw or configured experimental adgpu")
+    if options.engine not in ("vina", "qvinaw", "adgpu", "gnina"):
+        raise DockUsageError("ERROR: --engine must be vina, qvinaw, gnina or configured adgpu")
     if options.engine != 'adgpu' and options.ad4_settings is not None:
         raise DockUsageError('ERROR: AD4 settings cannot be applied to a Vina-family engine')
     if not options.receptor.is_file():
@@ -397,7 +397,15 @@ def resolve_engine(options: DockOptions, environment: Mapping[str, str]) -> Engi
             raise DockRuntimeError('AD4 engine override differs from the configured tested build')
         if options.engine_env:
             raise DockUsageError('AD4 GPU uses its configured pinned executable, not a Vina Conda environment')
-        return EngineInvocation((configured['executable'],),'configured experimental AD4 GPU, patched 128-work-item build')
+        return EngineInvocation((configured['executable'],),'configured AutoDock-GPU (AD4), patched 128-work-item build')
+    if options.engine == 'gnina':
+        if options.engine_env:
+            raise DockUsageError('Use --engine-command to select an installed GNINA executable')
+        configured = options.engine_command or environment.get('DOCKING_UNIVERSAL_GNINA') or 'gnina'
+        executable = shutil.which(os.path.expanduser(str(configured)), path=environment.get('PATH'))
+        if executable is None:
+            raise DockRuntimeError('GNINA docking requires a local executable. Set DOCKING_UNIVERSAL_GNINA to its path.')
+        return EngineInvocation((executable,), 'local GNINA executable')
     explicit = options.engine_command
     if explicit is None:
         variable = (
@@ -522,12 +530,14 @@ def _engine_arguments(options: DockOptions, ligand: Path, output: Path) -> list[
     for flag, value in (
         ("--exhaustiveness", options.exhaustiveness),
         ("--num_modes", options.num_modes),
-        ("--energy_range", options.energy_range),
+        ("--energy_range", options.energy_range if options.engine != "gnina" else None),
         ("--seed", options.seed),
         ("--cpu", options.cpu),
     ):
         if value is not None:
             arguments.extend((flag, value))
+    if options.engine == 'gnina':
+        arguments.extend(('--no_gpu', '--scoring', 'vina', '--cnn_scoring', 'rescore'))
     return arguments
 
 
@@ -643,6 +653,8 @@ def run_docking(
                 print('Vina execution: CLI — ' + str(exc), file=stdout, flush=True)
     options.output_dir.mkdir(parents=True, exist_ok=True)
     from docking_universal.vina_cli import needs_native_transport, run_native_vina
+    if options.engine == 'gnina':
+        execution.update(search_scoring='vina', pose_ranking='GNINA CNNscore', accelerator='CPU')
     if os.name == 'nt' and selected is None:
         execution['cli_path_transport'] = ('windows-ascii-relative-staging-v1'
             if options.engine in {'vina', 'qvinaw'} and any(needs_native_transport(_engine_arguments(options, ligand,
@@ -675,7 +687,12 @@ def run_docking(
                         [*invocation.command, *arguments], stdout=log_stream,
                         stderr=subprocess.STDOUT, env=dict(environment))
                 returncode = completed.returncode
-            except OSError as error:
+                if options.engine == 'gnina' and returncode == 0:
+                    from docking_universal.services.gnina import normalize_search_output
+                    native_output = output.with_suffix('.native.pdbqt')
+                    output.replace(native_output)
+                    normalize_search_output(ligand, native_output, output, energy_range=options.energy_range)
+            except (OSError, ValueError) as error:
                 log_stream.write(f"{error}\n".encode())
                 returncode = 1
         if returncode != 0:

@@ -22,7 +22,7 @@ def main():
         'test_pdb_lookup_status', 'test_pocket_sites', 'test_active_study_session', 'test_desktop_workspace',
         'test_pocket_plot', 'test_pocket_evidence', 'test_study_viewer',
         'test_linked_pose_review', 'test_cluster_contacts',
-        'test_embedded_pymol_adapter', 'test_protocol_finalization',
+        'test_embedded_pymol_adapter', 'test_protocol_finalization', 'test_workflow_panels',
     )
     suite = unittest.defaultTestLoader.loadTestsFromNames(['tests.' + name for name in modules])
     result = unittest.TextTestRunner(verbosity=1).run(suite)

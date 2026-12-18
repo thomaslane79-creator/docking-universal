@@ -14,6 +14,14 @@ from .explanations import ExplanationWindow
 from .qt import QtCore, QtWidgets
 
 
+_ACTIVE_RANKING = r"(?:my |the )?(?:current|selected) pose ranking(?: choice| setting| method)?"
+_RANKING_QUESTION = re.compile(
+    rf"(?:how does {_ACTIVE_RANKING} (?:rank poses|work)(?:,? and does it add (?:any )?new poses)?|"
+    rf"(?:what is|explain) {_ACTIVE_RANKING}|does {_ACTIVE_RANKING} add (?:any )?new poses)[?.]?",
+    re.IGNORECASE,
+)
+
+
 def installed_helper():
     if sys.platform != "darwin" or platform.machine() != "arm64":
         return None
@@ -182,6 +190,15 @@ class MacAssistantDialog(QtWidgets.QDialog):
             completed[1:] if completed and completed[0] == analysis_selection else (None, None)
         )
         context = (screen, selection, results, analysis_selection, completed_action, analysis_summary)
+        if not include_results and _RANKING_QUESTION.fullmatch(question):
+            setting = next((item for item in screen["settings"] if item["name"] == "Pose ranking"), None)
+            if setting is not None:
+                answer = f'{setting["name"]} · {setting["value"]}\n\n{setting["help"]}'
+                self._clear_proposal()
+                self._pending = (question, context, b"")
+                self._timed_out = False
+                self._complete({"status": "answer", "answer": answer}, source="Docking Universal help")
+                return
         previous = self._previous if context == self._previous_context else None
         request = {"question": question, "screen": screen, "previous": previous, "reference": METHODS,
                    "results": results.interpretation if results else None,
@@ -258,7 +275,7 @@ class MacAssistantDialog(QtWidgets.QDialog):
             if temporary is not None:
                 temporary.unlink(missing_ok=True)
 
-    def _complete(self, reply):
+    def _complete(self, reply, *, source="Apple Intelligence"):
         self._timer.stop()
         request, self._pending = self._pending, None
         if request is None:
@@ -279,7 +296,7 @@ class MacAssistantDialog(QtWidgets.QDialog):
             self._previous_context = context
             self._previous = {"question": question, "answer": answer[:1800]}
             self.question.clear()
-            self.status.setText("Apple Intelligence")
+            self.status.setText(source)
             action = reply.get("action")
             if (isinstance(action, str) and action in self._analysis_actions and action != completed_action
                     and analysis_selection

@@ -24,14 +24,19 @@ class ReferenceWarningGuiTests(unittest.TestCase):
         self.assertEqual(dialog.result(), QtWidgets.QDialog.DialogCode.Rejected)
 
     def test_box_context_displays_warning_without_receptor_changes(self):
-        panel = PocketEvidencePanel(); self.addCleanup(panel.close)
+        panel = PocketEvidencePanel()
+        self.addCleanup(panel.close)
+        panel.show()
         panel.set_candidate({'id': 'B1', 'label': 'B1', 'evidence': {
             'reviewed_incomplete_reference': {'warning': 'Incomplete reference 5/23; no atoms filled in.'}}})
-        self.assertFalse(panel.preparation_issues.isHidden())
+        self.app.processEvents()
+        self.assertTrue(panel.preparation_issues.isVisible())
         self.assertIn('5/23', panel.preparation_issues.toPlainText())
         self.assertNotIn('Distances', panel.preparation_issues.toPlainText())
         panel.set_candidate(None)
-        self.assertTrue(panel.preparation_issues.isHidden())
+        self.app.processEvents()
+        self.assertFalse(panel.preparation_issues.isVisible())
+        self.assertEqual(panel.preparation_issues.toPlainText(), "")
 
 
 if __name__ == '__main__':

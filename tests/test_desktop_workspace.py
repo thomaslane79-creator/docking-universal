@@ -93,6 +93,25 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertIn("scientific Python host is unavailable", notice.call_args.args[2])
         self.assertFalse(self.window._assistant_analysis_directory.exists())
 
+    def test_pocket_reference_scores_uses_results_site_and_cancels_cleanly(self):
+        from types import SimpleNamespace
+        from docking_universal.gui.qt import QtWidgets
+
+        compound = self.root / "screened"
+        analysis = compound / "site_3" / "pose_analysis"
+        self.window.session.select_pose(compound, analysis, 8, 3)
+        plan = {"site_label": "P3", "mode": "reference_panel"}
+        options = [{"label": "Original"}, {"label": "Retained PDB ligand"}]
+        with patch.object(self.window, "host_client", SimpleNamespace(python_executable=sys.executable)), \
+                patch.object(self.window, "_selected_screening_compound", return_value=compound), \
+                patch("docking_universal.services.reference_dock.make_plan", return_value=(plan, options)) as make, \
+                patch.object(QtWidgets.QMessageBox, "question",
+                             return_value=QtWidgets.QMessageBox.StandardButton.No) as question:
+            self.window.results_review_panel.reference_scores_button.click()
+        make.assert_called_once_with(compound, analysis.resolve(), None, self.window.state, reference_panel=True)
+        self.assertIn("up to 2 retained ligands in P3", question.call_args.args[2])
+        self.assertFalse(self.window._assistant_analysis_directory.exists())
+
     @unittest.skipIf(sys.platform == "win32", "uses an executable test script")
     def test_assistant_proposes_analysis_without_running_and_discusses_completed_summary(self):
         from unittest.mock import Mock
@@ -217,6 +236,16 @@ class DesktopWorkspaceTests(unittest.TestCase):
             dialog.ask()
             self._wait_for_assistant(dialog)
             self.assertIn(response, dialog.transcript.toPlainText())
+
+        ranking = self.window.screening_setup_panel.pose_ranking
+        ranking.setCurrentIndex(ranking.findData("consensus"))
+        ranking.setEnabled(True)
+        dialog.question.setText("How does my current Pose ranking choice rank poses, and does it add any new poses?")
+        dialog.ask()
+        self.assertEqual(dialog.status.text(), "Docking Universal help")
+        self.assertIn("Vina + Boltz-2 + GNINA", dialog._previous["answer"])
+        self.assertIn("Boltz-2 predicts more poses", dialog._previous["answer"])
+        self.assertIsNone(dialog._pending)
         from docking_universal.gui.qt import QtCore, QtWidgets
 
         compound = self.root / "private-compound"
@@ -262,6 +291,26 @@ class DesktopWorkspaceTests(unittest.TestCase):
         dialog.close()
         self.assertEqual(dialog.transcript.toPlainText(), "")
         self.assertEqual(list(saved_directory.iterdir()), files)
+
+    def test_assistant_snapshot_uses_selected_screening_options(self):
+        panel = self.window.screening_setup_panel
+        self.window._workflow_target = "locked_protocol_screening_dock"
+        panel.cpu.setCurrentIndex(panel.cpu.findData("custom"))
+        panel.cpu_count.setValue(11)
+        panel.pose_ranking.setCurrentIndex(panel.pose_ranking.findData("consensus"))
+        panel.pose_ranking.setEnabled(True)
+        settings = {row["name"]: row for row in self.window._assistant_snapshot()["settings"]}
+        self.assertEqual(settings["Docking CPU threads"]["value"], "11 threads (custom)")
+        self.assertEqual(settings["Pose ranking"]["value"], "Vina + Boltz-2 + GNINA")
+        self.assertIn("Boltz-2 predicts more poses", settings["Pose ranking"]["help"])
+        self.assertNotIn("Engine-only comparisons", settings["Pose ranking"]["help"])
+        self.assertEqual(settings["Analysis"]["value"], "Representative poses + interactions")
+
+        panel.pose_ranking.setEnabled(False)
+        panel.set_engine("adgpu")
+        settings = {row["name"]: row for row in self.window._assistant_snapshot()["settings"]}
+        self.assertIn("disabled", settings["Pose ranking"]["help"])
+        self.assertIn("Disabled", settings["Docking CPU threads"]["value"])
 
     def test_assistant_failure_keeps_built_in_help_available(self):
         from docking_universal.gui.mac_assistant import MacAssistantDialog

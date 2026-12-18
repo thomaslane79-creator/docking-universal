@@ -20,6 +20,23 @@ class WorkflowPanelTests(unittest.TestCase):
             self.addCleanup(panel.close)
             self.assertEqual(panel.control_engine.findData('adgpu'), -1)
 
+    def test_gnina_search_requires_local_runtime_and_is_screening_only(self):
+        from pathlib import Path
+        from unittest.mock import patch
+
+        with patch("docking_universal.gui.docking_methods.find_gnina", return_value=Path("/fixture/gnina")):
+            protocol = ProtocolFinalizationPanel()
+            setup = StudySetupPanel()
+            self.addCleanup(protocol.close)
+            self.addCleanup(setup.close)
+            self.assertEqual(setup.control_engine.findData("gnina"), -1)
+            protocol.engine.setCurrentIndex(protocol.engine.findData("gnina"))
+            self.assertIn("independent ligand search", protocol.engine.note.summary_text)
+        with patch("docking_universal.gui.docking_methods.find_gnina", return_value=None):
+            missing = ProtocolFinalizationPanel()
+            self.addCleanup(missing.close)
+            self.assertEqual(missing.engine.findData("gnina"), -1)
+
     def test_explanation_link_is_keyboard_accessible_read_only_and_literal(self):
         from PyQt6.QtTest import QTest
         from docking_universal.gui.qt import QtCore
@@ -142,16 +159,60 @@ class WorkflowPanelTests(unittest.TestCase):
         self.assertLess(button.geometry().bottom(), panel.study_source.y())
 
     def test_native_quickvina_worker_limit_is_visible_without_changing_engine_identity(self):
-        from docking_universal.gui.workflow_panels import _quickvina_label
         from unittest.mock import patch
-        with patch('docking_universal.gui.workflow_panels.sys.platform', 'win32'):
-            self.assertIn('1 CPU worker', _quickvina_label())
-        with patch('docking_universal.gui.workflow_panels.sys.platform', 'darwin'):
-            self.assertEqual(_quickvina_label(), 'QuickVina-W')
-        setup, finalization = StudySetupPanel(), ProtocolFinalizationPanel()
-        for combo in (setup.control_engine, finalization.engine):
-            self.assertEqual(combo.itemText(combo.findData('qvinaw')), _quickvina_label())
-        setup.close(); finalization.close()
+
+        for platform, label in (
+            ('win32', 'QuickVina-W (native Windows: 1 CPU worker)'),
+            ('darwin', 'QuickVina-W'),
+        ):
+            with patch('docking_universal.gui.docking_methods.sys.platform', platform):
+                setup, finalization = StudySetupPanel(), ProtocolFinalizationPanel()
+                self.addCleanup(setup.close)
+                self.addCleanup(finalization.close)
+                for chooser in (setup.control_engine, finalization.engine):
+                    self.assertEqual(chooser.itemText(chooser.findData('qvinaw')), label)
+
+    def test_control_and_finalization_share_the_engine_breakdown(self):
+        from unittest.mock import patch
+
+        with patch('docking_universal.ad4_gpu.available', return_value=True):
+            setup, finalization = StudySetupPanel(), ProtocolFinalizationPanel()
+        self.addCleanup(setup.close)
+        self.addCleanup(finalization.close)
+        setup.pathway.setCurrentIndex(setup.pathway.findData('control'))
+        self.assertFalse(setup.control_engine.note.isHidden())
+        for key in ('vina', 'qvinaw', 'adgpu'):
+            for chooser in (setup.control_engine, finalization.engine):
+                chooser.setCurrentIndex(chooser.findData(key))
+                fields = chooser.note.summary_text.splitlines()
+                self.assertEqual([field.split(' · ')[0] for field in fields],
+                                 ['Search', 'Receptor', 'Scoring', 'Use for'])
+                self.assertEqual(chooser.note.summary_text, chooser.toolTip())
+            self.assertEqual(setup.control_engine.note.summary_text, finalization.engine.note.summary_text)
+        setup.set_locked(True)
+        setup.control_engine.note.linkActivated.emit('explain')
+        guide = setup.control_engine.note.explanation_window
+        self.addCleanup(guide.close)
+        self.assertTrue(guide.isVisible())
+        self.assertTrue(guide.content.isReadOnly())
+        for label in ('AutoDock Vina', 'QuickVina-W', 'AutoDock-GPU (AD4)'):
+            self.assertIn(label, guide.content.toPlainText())
+        self.assertEqual(setup.control_engine.currentData(), 'adgpu')
+
+    def test_ranking_guide_distinguishes_rescoring_and_receptor_prediction(self):
+        panel = ScreeningSetupPanel()
+        self.addCleanup(panel.close)
+        chooser = panel.pose_ranking
+        self.assertEqual(chooser.currentData(), 'gnina')
+        self.assertIn('reranks the saved coordinates', chooser.note.summary_text)
+        index = chooser.findData('consensus')
+        chooser.setCurrentIndex(index)
+        self.assertIn('Boltz-2 predicts its own structure', chooser.note.summary_text)
+        self.assertIn('CNNscore', chooser.note.summary_text)
+        chooser.model().item(index).setEnabled(False)
+        self.assertIn('Requires a supported runtime or protocol', chooser.note.summary_text)
+        self.assertIn('unavailable with the current runtime or protocol', chooser.note.details_text)
+        self.assertEqual(panel.preferred_pose_ranking, 'gnina')
 
     def test_quickvina_cpu_explanation_does_not_rewrite_an_explicit_selection(self):
         from unittest.mock import patch
@@ -291,8 +352,8 @@ class WorkflowPanelTests(unittest.TestCase):
         self.assertIn("one or more", panel.site_guidance_note.text())
         panel.site_guidance_note.show_explanation()
         guidance = panel.site_guidance_note.explanation_window.content.toPlainText()
-        self.assertIn("elsewhere", guidance)
-        self.assertIn("other structures", guidance)
+        self.assertIn("additional sites on the prepared receptor", guidance)
+        self.assertIn("Related PDB ligands can suggest sites", guidance)
         panel.site_guidance_note.explanation_window.close()
         self.assertFalse(panel.site_guidance_note.isHidden())
         panel.redock_ligand.setChecked(True)
@@ -350,11 +411,13 @@ class WorkflowPanelTests(unittest.TestCase):
         self.assertTrue(panel.exhaustiveness.isHidden())
         self.assertTrue(panel.modes.isHidden())
         self.assertTrue(panel.energy_range.isHidden())
-        self.assertIn('not GPU Vina', panel.inline_explanations['engine'].text().replace('—', ' '))
+        self.assertIn('Scoring · AD4', panel.engine.note.summary_text)
+        self.assertIn('Receptor · Fixed', panel.engine.note.summary_text)
         panel.show_settings_guide('engine')
         self.app.processEvents()
         text = panel._guide_text.toPlainText()
-        for phrase in ('not simply', 'desolvation', 'not evidence of stronger', 'Windows',
+        for phrase in ('Search · GPU genetic search', 'not simply', 'desolvation',
+                       'not evidence of stronger', 'Windows',
                        'Linux', 'one-work-item', 'experimental', 'offline', 'ADADELTA'):
             self.assertIn(phrase, text)
         self.assertFalse(panel.approval.isChecked())
