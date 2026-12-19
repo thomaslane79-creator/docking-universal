@@ -61,6 +61,8 @@ class FakeCommand:
         self.view = tuple(float(value) for value in range(18))
         self.restored_view = None
         self.auto_zoom = 1
+        self.background = "0x000000"
+        self.background_gradient = False
         self.loads = []
         self.disabled = []
         self.enabled = []
@@ -84,9 +86,24 @@ class FakeCommand:
     def get_setting_float(self, name):
         return 30.0
 
+    def get_setting_text(self, name):
+        assert name == "bg_rgb"
+        return self.background
+
+    def get_setting_boolean(self, name):
+        assert name == "bg_gradient"
+        return self.background_gradient
+
+    def bg_color(self, color):
+        self.background = color
+
     def set(self, name, value, *_args):
         if name == "auto_zoom":
             self.auto_zoom = int(value)
+        elif name == "bg_rgb":
+            self.background = value
+        elif name == "bg_gradient":
+            self.background_gradient = bool(value)
 
     def get_names(self, _kind, **_kwargs):
         return list(self.objects)
@@ -422,6 +439,27 @@ class EmbeddedEvidenceCameraTests(unittest.TestCase):
             self.assertEqual(command.enabled, original_names)
             self.assertEqual(command.get_view(), original_view)
             self.assertEqual(source.read_bytes(), original_bytes)
+
+    def test_compound_preview_uses_theme_background_before_launch(self):
+        from unittest.mock import Mock
+
+        widget = FakeWidget()
+        command = widget.cmd
+        command.count_atoms = Mock(return_value=3)
+        command.orient, command.zoom = Mock(), Mock()
+        command.read_molstr = Mock(side_effect=lambda _mol, name, **opts: command.load("", name, **opts))
+        command.background = "0x204060"
+        command.background_gradient = True
+        adapter = EmbeddedPymolAdapter(widget)
+
+        adapter.begin_compound_preview("ligand molblock")
+        self.assertFalse(adapter._launched)
+        self.assertEqual(command.background, "white")
+        self.assertFalse(command.background_gradient)
+
+        adapter.end_input_preview()
+        self.assertEqual(command.background, "0x204060")
+        self.assertTrue(command.background_gradient)
 
     def test_input_preview_restores_scene_after_a_failed_partial_load(self):
         from unittest.mock import Mock

@@ -395,10 +395,14 @@ class EmbeddedPymolAdapter:
         self._input_preview = {
             'name': name, 'view': self.cmd.get_view(),
             'enabled': list(self.cmd.get_names('objects', enabled_only=1)),
+            'background': self.cmd.get_setting_text('bg_rgb'),
+            'background_gradient': self.cmd.get_setting_boolean('bg_gradient'),
         }
         auto_zoom = self.cmd.get_setting_int('auto_zoom')
         try:
             self.cmd.set('auto_zoom', 0)
+            self.cmd.set('bg_gradient', 0)
+            self.cmd.bg_color(pymol_color(Common.background))
             load(name)
             for existing in self._input_preview['enabled']:
                 self.cmd.disable(existing)
@@ -532,6 +536,8 @@ class EmbeddedPymolAdapter:
             for name in preview['enabled']:
                 if name in names:
                     self.cmd.enable(name)
+            self.cmd.set('bg_rgb', preview['background'])
+            self.cmd.set('bg_gradient', preview['background_gradient'])
             self.cmd.set_view(preview['view'])
             self.widget.update()
 
