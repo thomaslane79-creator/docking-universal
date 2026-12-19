@@ -236,6 +236,11 @@ if QtWidgets is not None:
             self.reference_scores_button.setToolTip(
                 "Dock the original ligand and unique same-pocket PDB ligands with the current study settings."
             )
+            self.template_guidance_button = QtWidgets.QPushButton("Try template-guided placement…")
+            self.template_guidance_button.setObjectName("try_template_guidance_button")
+            self.template_guidance_button.setToolTip(
+                "Experimental. Fit the selected Vina ligand to a shared scaffold from a retained PDB ligand."
+            )
             buttons.addWidget(self.open_report_button, 0, 0)
             buttons.addWidget(self.dock_more_button, 2, 0, 1, 2)
             buttons.addWidget(self.choose_run_reports_button, 3, 0, 1, 2)
@@ -247,6 +252,7 @@ if QtWidgets is not None:
             self.qm_button.setToolTip("Calculate local quantum partial charges for the selected pose. This may take several minutes.")
             self.qm_button.setEnabled(False)
             buttons.addWidget(self.qm_button, 5, 0, 1, 2)
+            buttons.addWidget(self.template_guidance_button, 6, 0, 1, 2)
             self.qm_mount = QtWidgets.QWidget()
             QtWidgets.QVBoxLayout(self.qm_mount).setContentsMargins(0, 0, 0, 0)
             self.qm_mount.hide()

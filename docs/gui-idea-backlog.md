@@ -210,6 +210,13 @@ must not approve an independent redocking control. Algorithm/cutoff acceptance
 and validation remain implementation work; no schedule or simplicity claim is
 established by this queue entry. No template-guided calculation was added here.
 
+December 19 implementation on the experimental template-guidance branch.
+Results review now offers local Vina refinement using a user-selected,
+same-pocket ligand with a verified shared scaffold. The study analyses folder
+records eligibility, atom maps, accepted and rejected starts, and the two poses
+in the receptor frame. A matched temporal evaluation remains planned for
+template eligibility, ranking quality, and any later use in the consensus.
+
 ### Restore usable, auditable preparation fallbacks (2026-11-05)
 
 2026-11-07 interactive acceptance: the actual GUI walkthrough reproduced the

@@ -157,7 +157,7 @@ def _live_choices(state, box_digest, box, *, reference_panel=False, contacts=Non
     return choices
 
 
-def make_plan(compound, analysis, pose_id, state=None, *, reference_panel=False):
+def make_plan(compound, analysis, pose_id, state=None, *, reference_panel=False, template_guidance=False):
     """Resolve the selected score, pocket, and exact ligand choices before launching."""
     compound, analysis = compound.resolve(), analysis.resolve()
     site = analysis.parent
@@ -184,7 +184,10 @@ def make_plan(compound, analysis, pose_id, state=None, *, reference_panel=False)
     receptor = resolve_locked_path(protocol_path, locked["receptor_pdb"])
     receptor_digest = _verified(receptor, locked.get("receptor_pdb_sha256"))
     _verified(analysis / "receptor.pdb", receptor_digest)
-    _verified(Path(manifest["receptor"]), locked["receptor_sha256"])
+    receptor_pdbqt = Path(manifest["receptor"])
+    _verified(receptor_pdbqt, locked["receptor_sha256"])
+    if template_guidance and manifest["engine"] != "vina":
+        raise ValueError("Template-guided placement is currently available for studies docked with Vina.")
     cluster = _read(analysis / "clustering_manifest.json")
     if cluster["engine"] != manifest["engine"]:
         raise ValueError("The selected pose's engine differs from its screening manifest")
@@ -213,14 +216,14 @@ def make_plan(compound, analysis, pose_id, state=None, *, reference_panel=False)
     from .ligand_receptor_contacts import receptor_contacts
     contacts = receptor_contacts(receptor)
     choices = _live_choices(
-        state, region["box_sha256"], box, reference_panel=reference_panel,
-        contacts=contacts if reference_panel else None,
+        state, region["box_sha256"], box, reference_panel=reference_panel or template_guidance,
+        contacts=contacts if reference_panel or template_guidance else None,
     ) if state is not None else []
     try:
         choices.extend(_related_references(protocol_path, protocol, region, box, artifacts, contacts))
     except FileNotFoundError:
         pass  # A reopened older study may only retain evidence in its original workspace.
-    if not any(option.get("original_ligand") for option in choices):
+    if not template_guidance and not any(option.get("original_ligand") for option in choices):
         retained = [path for path in artifacts if path.parent.name == "00_inputs"
                     and path.suffix.lower() == ".sdf"]
         if len(retained) == 1:
@@ -238,6 +241,10 @@ def make_plan(compound, analysis, pose_id, state=None, *, reference_panel=False)
                                        option.get("ca_rmsd_angstrom")
                                        if option.get("ca_rmsd_angstrom") is not None else math.inf,
                                        option["label"]))
+    if template_guidance:
+        if contacts is None:
+            raise ValueError("The retained receptor contacts could not be verified.")
+        choices = [option for option in choices if "aligned" in option or "input" in option]
     if not choices:
         raise ValueError("This site has no retained experimental ligand with verified coordinates and chemistry")
     plan = {
@@ -259,6 +266,9 @@ def make_plan(compound, analysis, pose_id, state=None, *, reference_panel=False)
                     screening_runtime={str(seed): {key: value for key, value in _runtime_record(site, seed).items()
                                                    if key in RUNTIME_SETTINGS}
                                        for seed in manifest.get("seeds") or []})
+    if template_guidance:
+        plan.update(mode="template_scan", receptor_pdbqt=str(receptor_pdbqt),
+                    receptor_pdbqt_sha256=locked["receptor_sha256"])
     if not reference_panel:
         return plan, list({option["label"]: option for option in choices}.values())
     unique_choices = {}

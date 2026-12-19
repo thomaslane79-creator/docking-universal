@@ -147,6 +147,24 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertIn("up to 2 retained ligands in P3", question.call_args.args[2])
         self.assertFalse(self.window._assistant_analysis_directory.exists())
 
+    def test_template_picker_confirms_the_verified_scaffold_scan(self):
+        from hashlib import sha256
+        from docking_universal.gui.qt import QtWidgets
+
+        manifest = self.root / "templates.json"
+        manifest.write_text(json.dumps({"templates": [{
+            "id": "template-0007", "source": {"label": "9FZS · A1IHD", "ca_rmsd_angstrom": 0.45},
+            "core_atoms": 22, "query_fraction": 0.69, "template_fraction": 0.71,
+        }]}))
+        plan = {"site_label": "P1", "mode": "template_scan"}
+        with patch.object(QtWidgets.QInputDialog, "getItem",
+                          side_effect=lambda *_args, **_kw: (_args[3][0], True)) as dialog:
+            self.assertTrue(self.window._choose_guidance_template(self.window, "Template", self.root, plan))
+        self.assertIn("69% query / 71% template", dialog.call_args.args[3][0])
+        self.assertEqual(plan["mode"], "template_refine")
+        self.assertEqual(plan["template_id"], "template-0007")
+        self.assertEqual(plan["scan_sha256"], sha256(manifest.read_bytes()).hexdigest())
+
     @unittest.skipIf(sys.platform == "win32", "uses an executable test script")
     def test_assistant_proposes_analysis_without_running_and_discusses_completed_summary(self):
         from unittest.mock import Mock

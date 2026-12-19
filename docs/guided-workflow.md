@@ -403,6 +403,10 @@ New-ligand results include the three top energy-ranked cluster representatives. 
 
 In Results Review, select a cluster in the pocket you want to compare and choose **Compare pocket reference scores…**. This runs additional docking using the retained screen's receptor, box, seeds and settings. It starts with the original ligand when that ligand belongs to the pocket, then docks each unique retained PDB ligand confirmed in the same pocket on the same protein or an exact sequence match. The comparison plots the best docking scores for clusters 1 and 2 against the scores of recovered references. A reference contributes its lowest docking score within 2 Å heavy-atom RMSD of the experimental pose in the receptor frame. Failed recoveries and ligands recovered below their top-scoring pose are listed. The comparison is saved with the study's analyses, and its reference range describes docking scores for known binders in that pocket.
 
+**Try template-guided placement…** is an experimental analysis for a selected Vina pose. It looks for a chemically distinct deposited ligand already retained for the same pocket that contacts the study receptor and fits the approved box. The template picker ranks the fraction of both ligands covered by the shared scaffold. A candidate scaffold must contain at least 12 heavy atoms and cover at least 60% of each molecule. Atom identity, formal charge, bond order, complete rings and assigned stereochemistry constrain the match.
+
+Choose a template to generate eight query conformers fitted to the shared scaffold and refine them locally on the retained rigid receptor with Vina. The analysis checks box containment, protein proximity, severe overlaps, and scaffold displacement. It saves the best passing pose by local Vina energy, the selected independent pose, the template and the provenance record together in the study analyses folder.
+
 ### Reading the cluster plots and linked views
 
 The cluster plot shows the **top 20 clusters by lowest energy**, or all clusters

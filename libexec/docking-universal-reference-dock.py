@@ -14,8 +14,14 @@ def main():
     request = parser.parse_args().request
     try:
         plan = json.loads(request.read_text())
-        runner = run_reference_panel if plan.get("mode") == "reference_panel" else run_comparison
-        runner(plan, request.parent, Path(__file__).resolve().parent)
+        mode = plan.get("mode")
+        if mode in {"template_scan", "template_refine"}:
+            from docking_universal.services.template_guidance import run_template_guidance, scan_templates
+            runner = scan_templates if mode == "template_scan" else run_template_guidance
+            runner(plan, request.parent)
+        else:
+            runner = run_reference_panel if mode == "reference_panel" else run_comparison
+            runner(plan, request.parent, Path(__file__).resolve().parent)
     except Exception as exc:
         (request.parent / "error.txt").write_text(str(exc) + "\n", encoding="utf-8")
         raise

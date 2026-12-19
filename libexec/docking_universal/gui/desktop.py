@@ -1095,6 +1095,7 @@ if QtWidgets is not None:
             self.dock_more_button.clicked.connect(self._dock_more_compounds)
             self.choose_run_reports_button.clicked.connect(self.choose_run_reports)
             panel.reference_scores_button.clicked.connect(lambda: self._dock_reference_ligand(reference_panel=True))
+            panel.template_guidance_button.clicked.connect(lambda: self._dock_reference_ligand(template_guidance=True))
             self.open_pose_session_button.clicked.connect(self.open_selected_pose_session)
             self.sync_pose_button.clicked.connect(self.sync_selected_pose_to_pymol)
             self.open_interaction_diagram_button.clicked.connect(
@@ -1318,17 +1319,19 @@ if QtWidgets is not None:
                 for row in range(table.rowCount()) if (item := table.item(row, 0)) is not None
             )
 
-        def _dock_reference_ligand(self, parent=None, *, reference_panel=False) -> bool:
+        def _dock_reference_ligand(self, parent=None, *, reference_panel=False, template_guidance=False) -> bool:
             from ..services.reference_dock import make_plan
 
             parent = self if parent is None else parent
             title = "Compare pocket reference scores" if reference_panel else "Dock reference ligand (experimental)"
+            if template_guidance:
+                title = "Template-guided placement (experimental)"
             try:
                 if getattr(self.session, "reference_dock_process", None) is not None:
-                    raise ValueError("A reference-ligand comparison is already running for this study.")
+                    raise ValueError("A reference-ligand or template analysis is already running for this study.")
                 active = self.store.load(self.study_id).active_job
                 if (active and active.status.value == "running") or getattr(self, "_stage_submission_in_progress", False):
-                    raise ValueError("Wait for the active scientific job to finish before docking the reference.")
+                    raise ValueError("Wait for the active scientific job to finish before starting this analysis.")
                 compound = self._selected_screening_compound()
                 selection = self.session.selection
                 if not compound or selection.compound != str(compound.resolve()) or not selection.analysis_root:
@@ -1350,6 +1353,9 @@ if QtWidgets is not None:
                 if reference_panel:
                     plan, options = make_plan(compound, Path(selection.analysis_root), None, self.state,
                                               reference_panel=True)
+                elif template_guidance:
+                    plan, options = make_plan(compound, Path(selection.analysis_root), pose_id, self.state,
+                                              template_guidance=True)
                 else:
                     plan, options = make_plan(compound, Path(selection.analysis_root), pose_id, self.state)
                 python = getattr(self.host_client, "python_executable", None)
@@ -1359,7 +1365,9 @@ if QtWidgets is not None:
                 QtWidgets.QMessageBox.information(parent, title, str(exc))
                 return False
 
-            if reference_panel:
+            if template_guidance:
+                plan["references"] = options
+            elif reference_panel:
                 label = plan["site_label"]
                 accepted = QtWidgets.QMessageBox.question(
                     parent, title,
@@ -1383,6 +1391,8 @@ if QtWidgets is not None:
             try:
                 self._assistant_analysis_directory.mkdir(parents=True, exist_ok=True)
                 prefix = "pocket-reference-scores-" if reference_panel else "reference-dock-"
+                if template_guidance:
+                    prefix = "template-guidance-"
                 directory = Path(tempfile.mkdtemp(prefix=prefix, dir=self._assistant_analysis_directory))
                 request = directory / "request.json"
                 request.write_text(json.dumps(plan, indent=2) + "\n")
@@ -1395,21 +1405,37 @@ if QtWidgets is not None:
                 environment.insert(name, value)
             process.setProcessEnvironment(environment)
             process.setProcessChannelMode(QtCore.QProcess.ProcessChannelMode.MergedChannels)
-            process.setStandardOutputFile(str(directory / "worker.log"))
+            process.setStandardOutputFile(str(directory / "worker.log"), QtCore.QIODevice.OpenModeFlag.Append)
             self.session.reference_dock_process = process
-            subject = f"references in {label}" if reference_panel else f"reference ligand {label}"
-            self.statusBar().showMessage(f"Docking {subject}…")
+            if template_guidance:
+                self.statusBar().showMessage("Comparing retained ligands for shared scaffolds…")
+            else:
+                subject = f"references in {label}" if reference_panel else f"reference ligand {label}"
+                self.statusBar().showMessage(f"Docking {subject}…")
             if parent is self._mac_assistant:
                 parent.status.setText(f"Docking reference ligand {label}…")
 
             def finished(code):
                 if self.session.reference_dock_process is not process:
                     return
+                if code == 0 and plan.get("mode") == "template_scan":
+                    try:
+                        if self._choose_guidance_template(parent, title, directory, plan):
+                            request.write_text(json.dumps(plan, indent=2) + "\n")
+                            self.statusBar().showMessage("Refining template-guided ligand placements…")
+                            process.start(str(python), [str(worker), "--request", str(request)])
+                            return
+                    except (OSError, ValueError, KeyError, TypeError) as exc:
+                        QtWidgets.QMessageBox.warning(parent, title, str(exc))
+                    self.session.reference_dock_process = None
+                    process.deleteLater()
+                    return
                 self.session.reference_dock_process = None
                 process.deleteLater()
                 report = directory / "comparison.md"
                 if code == 0 and report.is_file():
-                    self.statusBar().showMessage("Reference ligand comparison saved", 15000)
+                    message = "Template-guided analysis saved" if template_guidance else "Reference ligand comparison saved"
+                    self.statusBar().showMessage(message, 15000)
                     if parent is self._mac_assistant and not reference_panel:
                         result = json.loads((directory / "comparison.json").read_text(encoding="utf-8"))
                         selected_energy = result["score"]["energy_kcal_per_mol"]
@@ -1441,9 +1467,9 @@ if QtWidgets is not None:
                     dialog.resize(850 if reference_panel else 560, 540 if reference_panel else 440)
                     dialog.show()
                 else:
-                    self.statusBar().showMessage("Reference ligand comparison could not complete", 15000)
+                    self.statusBar().showMessage(f"{title} could not complete", 15000)
                     error = directory / "error.txt"
-                    detail = error.read_text(encoding="utf-8").strip() if error.is_file() else "The reference calculation did not finish."
+                    detail = error.read_text(encoding="utf-8").strip() if error.is_file() else "The calculation did not finish."
                     QtWidgets.QMessageBox.warning(parent if parent.isVisible() else self, title,
                                                   f"{detail}\n\nDetails in {directory / 'worker.log'}")
 
@@ -1454,6 +1480,38 @@ if QtWidgets is not None:
             worker = Path(__file__).resolve().parents[2] / "docking-universal-reference-dock.py"
             process.start(str(python), [str(worker), "--request", str(request)])
             return True
+
+        def _choose_guidance_template(self, parent, title, directory, plan):
+            from hashlib import sha256
+
+            manifest = (directory / "templates.json").read_bytes()
+            choices = json.loads(manifest)["templates"]
+            if not choices:
+                self.statusBar().showMessage("No suitable scaffold in the retained ligand evidence", 15000)
+                QtWidgets.QMessageBox.information(
+                    parent, title, "No retained ligand in this pocket shares a compatible scaffold with the query. "
+                    f"The scan details are saved in {directory}."
+                )
+                return False
+            options = {}
+            for choice in choices:
+                source = choice["source"]
+                alignment = source.get("ca_rmsd_angstrom")
+                label = (f"{source['label']} · {choice['core_atoms']} heavy atoms · "
+                         f"{choice['query_fraction']:.0%} query / {choice['template_fraction']:.0%} template")
+                if alignment is not None:
+                    label += f" · Cα RMSD {alignment:.2f} Å"
+                options[label] = choice["id"]
+            label, accepted = QtWidgets.QInputDialog.getItem(
+                parent, title, f"Choose an analogue from {plan['site_label']} for local Vina refinement. "
+                "The results will be saved alongside the independent docking.",
+                list(options), editable=False,
+            )
+            if accepted:
+                plan.update(mode="template_refine", template_id=options[label], scan_sha256=sha256(manifest).hexdigest())
+            else:
+                self.statusBar().showMessage("Template scan saved", 15000)
+            return accepted
 
         def _open_screen_help(self) -> None:
             from .explanations import ExplanationWindow
