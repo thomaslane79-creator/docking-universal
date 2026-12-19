@@ -283,8 +283,18 @@ class ChargePreview(CompoundPreview):
     def __init__(self):
         super().__init__()
         self._result = None
+        self.setMouseTracking(True)
+        self.charge_readout = QtWidgets.QLabel(self)
+        self.charge_readout.setObjectName("qm_atom_charge_readout")
+        self.charge_readout.setAttribute(QtCore.Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.charge_readout.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+        self.charge_readout.setStyleSheet(
+            "QLabel { color: white; background: #17212b; border-radius: 5px; padding: 5px 8px; }"
+        )
+        self.charge_readout.hide()
 
     def set_result(self, result):
+        self.charge_readout.hide()
         self._result = None
         self.setPixmap(charge_preview(result))
         self._result = result
@@ -295,25 +305,44 @@ class ChargePreview(CompoundPreview):
         target = self._picture_target(self.rect().adjusted(10, 10, -10, -10))
         if not target.contains(point):
             return None
-        x = (point.x() - target.left()) * self.picture.width() / target.width()
-        y = (point.y() - target.top()) * self.picture.height() / target.height()
+        sx = target.width() / self.picture.width()
+        sy = target.height() / self.picture.height()
         drawing = self._result["drawing"]
+        nearest, closest = None, math.inf
         for atom, (px, py) in zip(self._result["atoms"], drawing["centers"]):
+            distance = math.hypot(point.x() - target.left() - px * sx,
+                                  point.y() - target.top() - py * sy)
             radius = drawing["atom_radius"] * (0.84 if atom["element"] == "H" else 1)
-            if math.hypot(x - px, y - py) <= radius:
-                return atom
-        return None
+            if distance <= max(6, radius * min(sx, sy)) and distance < closest:
+                nearest, closest = atom, distance
+        return nearest
 
-    def event(self, event):
-        if event.type() == QtCore.QEvent.Type.ToolTip:
-            atom = self._charge_at(event.pos())
-            if atom is None:
-                QtWidgets.QToolTip.hideText()
-                event.ignore()
-            else:
-                value = f"{atom['charge_e']:+.4f}".replace("-", "−")
-                QtWidgets.QToolTip.showText(event.globalPos(),
-                                           f"Atom {atom['index']} · {atom['element']}\nQM partial charge {value} e",
-                                           self)
-            return True
-        return super().event(event)
+    def mouseMoveEvent(self, event):
+        point = event.position().toPoint()
+        atom = self._charge_at(point)
+        if atom is None:
+            self.charge_readout.hide()
+        else:
+            value = f"{atom['charge_e']:+.4f}".replace("-", "−")
+            text = f"Atom {atom['index']} · {atom['element']}\nQM partial charge {value} e"
+            if self.charge_readout.text() != text:
+                self.charge_readout.setText(text)
+                self.charge_readout.adjustSize()
+            width, height = self.charge_readout.width(), self.charge_readout.height()
+            x, y = point.x() + 12, point.y() + 12
+            if x + width > self.width() - 8:
+                x = point.x() - width - 12
+            if y + height > self.height() - 8:
+                y = point.y() - height - 12
+            self.charge_readout.move(max(8, x), max(8, y))
+            self.charge_readout.show()
+            self.charge_readout.raise_()
+        super().mouseMoveEvent(event)
+
+    def leaveEvent(self, event):
+        self.charge_readout.hide()
+        super().leaveEvent(event)
+
+    def hideEvent(self, event):
+        self.charge_readout.hide()
+        super().hideEvent(event)

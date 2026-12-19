@@ -14,7 +14,7 @@ from PyQt6.QtTest import QTest
 from docking_universal.application import StudyController
 from docking_universal.gui.desktop import StudyWindow
 from docking_universal.gui.ligand_charges import LigandChargesPanel
-from docking_universal.gui.qt import QtCore, QtGui, QtWidgets
+from docking_universal.gui.qt import QtCore, QtWidgets
 from docking_universal.state import JsonStudyStore
 from docking_universal.services.ligand_qm import charge_drawing, write_ligand_potential_grid
 
@@ -94,15 +94,21 @@ class LigandChargesGuiTests(unittest.TestCase):
         self.assertNotEqual(panel.time.text(), "0:00")
         self.assertIs(inspector.picture_stack.currentWidget(), inspector.qm_picture)
         preview = inspector.qm_picture
+        QTest.qWait(100)
+        self.assertTrue(preview.isVisible())
         self.assertFalse(preview.picture.isNull())
         x, y = result["drawing"]["centers"][2]
         target = preview._picture_target(preview.rect().adjusted(10, 10, -10, -10))
         atom = target.topLeft() + QtCore.QPoint(round(x * target.width() / preview.picture.width()),
                                                  round(y * target.height() / preview.picture.height()))
-        event = QtGui.QHelpEvent(QtCore.QEvent.Type.ToolTip, atom, preview.mapToGlobal(atom))
-        application.sendEvent(preview, event)
-        self.assertEqual(QtWidgets.QToolTip.text(), "Atom 3 · O\nQM partial charge −0.4000 e")
-        QtWidgets.QToolTip.hideText()
+        handle = window.windowHandle()
+        blank = preview.mapTo(window, QtCore.QPoint(4, 4))
+        QTest.mouseMove(handle, blank, 25)
+        QTest.mouseMove(handle, preview.mapTo(window, atom), 25)
+        wait_until(preview.charge_readout.isVisible)
+        self.assertEqual(preview.charge_readout.text(), "Atom 3 · O\nQM partial charge −0.4000 e")
+        QTest.mouseMove(handle, blank, 25)
+        wait_until(lambda: not preview.charge_readout.isVisible())
         self.assertEqual(json.loads(panel.receipt.read_text())["results"][0]["atoms"], result["atoms"])
         panel.details.click()
         self.assertIn("-0.4000", panel.output.toPlainText())
