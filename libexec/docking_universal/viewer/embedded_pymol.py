@@ -1054,7 +1054,7 @@ class EmbeddedPymolAdapter:
             enabled = self.cmd.get_names('objects', enabled_only=1)
             targets = {
                 LIGAND_SURFACE_PREFIX + name: name for name in enabled
-                if (name == 'ligand_site_representative'
+                if (name in ('ligand_site_representative', 'du_review_pose')
                     or name.startswith(('du_evidence_', 'ligand_site_representative_')))
                 and self.cmd.get_type(name) == 'object:molecule'
             }
@@ -1076,10 +1076,13 @@ class EmbeddedPymolAdapter:
     def _set_receptor_surface_transparency(self, ligand_visible):
         from ..figure_theme import Surface
 
-        transparency = Surface.receptor_transparency_with_ligand if ligand_visible else 0
+        signature = getattr(self, "_receptor_surface_signature", None)
+        transparency = Surface.receptor_transparency_in_pose_review if signature and signature[2] else 0
+        if ligand_visible:
+            transparency = Surface.receptor_transparency_with_ligand
         self.cmd.set('transparency', transparency, RECEPTOR_SURFACE)
 
-    def show_receptor_surface(self, manifest, *, mode, geometry=None):
+    def show_receptor_surface(self, manifest, *, mode, geometry=None, linked=False):
         """Overlay the verified molecular surface without moving the view."""
         from ..figure_drawing import rgb
         from ..figure_theme import Surface
@@ -1087,10 +1090,17 @@ class EmbeddedPymolAdapter:
 
         if mode not in {'potential', 'combined'}:
             raise ValueError("Unknown receptor surface mode.")
-        if self.structure_context != manifest['receptor_sha256']:
+        identity = getattr(self, "_linked_receptor_hash", None) if linked else self.structure_context
+        if identity != manifest['receptor_sha256']:
             raise ValueError("The live structure does not match this receptor map.")
+        if linked:
+            low, high = self.cmd.get_extent('du_review_pose and not hydro')
+            geometry = {}
+            for axis, a, b in zip('xyz', low, high):
+                geometry[f'center_{axis}'] = (a + b) * .5
+                geometry[f'size_{axis}'] = max(12.0, b - a + 8.0)
         camera = self.cmd.get_view()
-        signature = manifest['pqr_sha256'], manifest['grid_sha256']
+        signature = manifest['pqr_sha256'], manifest['grid_sha256'], linked
         try:
             objects = self.cmd.get_names('objects')
             if (getattr(self, '_receptor_surface_signature', None) != signature
@@ -1100,7 +1110,8 @@ class EmbeddedPymolAdapter:
                 self.cmd.load(manifest['pqr'], RECEPTOR_SURFACE, zoom=0)
                 self.cmd.hide('everything', RECEPTOR_SURFACE)
                 self.cmd.remove(f'{RECEPTOR_SURFACE} and hydro')
-                shown = f'enabled and polymer and not {RECEPTOR_SURFACE} and name CA'
+                molecule = 'du_linked_receptor' if linked else f'enabled and polymer and not {RECEPTOR_SURFACE}'
+                shown = f'{molecule} and name CA'
                 prepared = f'{RECEPTOR_SURFACE} and name CA'
 
                 def alpha_carbons(selection):
@@ -1220,6 +1231,8 @@ class EmbeddedPymolAdapter:
                     "review_pose": self.review_pose,
                     "obstruction": copy.deepcopy(self._obstruction_highlight),
                     "float_labels": self.cmd.get_setting_int('float_labels'),
+                    "surface_signature": getattr(self, "_receptor_surface_signature", None),
+                    "ligand_surface_visible": self._ligand_surface_visible,
                     "interaction_input": getattr(self.widget, '_du_interaction_review', False)}
         snapshot['contacts'] = {name: copy.deepcopy(getattr(self, name)) for name in (
             '_contact_highlights', '_review_labels', '_review_label_anchors',
@@ -1335,6 +1348,8 @@ class EmbeddedPymolAdapter:
         self.cmd.set_view(snapshot["view"])
         self._linked_receptor_hash = snapshot["linked_hash"]
         self.review_pose = snapshot["review_pose"]
+        self._receptor_surface_signature = snapshot.get("surface_signature")
+        self._ligand_surface_visible = snapshot.get("ligand_surface_visible", False)
         self._obstruction_highlight = snapshot["obstruction"]
         self._contact_highlights = {}
         self._review_atoms = snapshot.get('review_atoms')

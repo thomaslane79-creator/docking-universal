@@ -1888,6 +1888,11 @@ if QtWidgets is not None:
             origin_panel = getattr(getattr(self, '_detached_structure_window', None), 'study_panel', None)
             origin_tab = (origin_panel.tabs.currentIndex() if origin_panel is not None
                           else getattr(existing, '_return_to_full_pymol_tab', None))
+            surface_mode, ligand_surface = "off", False
+            previous_surface = getattr(existing, "surface", None)
+            if previous_surface is not None and existing.view.receptor == view.receptor:
+                surface_mode = previous_surface.mode.currentData()
+                ligand_surface = previous_surface.ligand_surface.isChecked()
             self._close_interaction_review()
             self.receptor_surface_control.reset()
             self._return_detached_structure()
@@ -1975,6 +1980,9 @@ if QtWidgets is not None:
 
                 window.finished.connect(restore)
                 window.showMaximized()
+                if window.surface is not None:
+                    window.surface.ligand_surface.setChecked(ligand_surface)
+                    window.surface.mode.setCurrentIndex(window.surface.mode.findData(surface_mode))
                 panel.show()
                 self.viewer_widget.show()
                 QtCore.QTimer.singleShot(0, panel._fit)

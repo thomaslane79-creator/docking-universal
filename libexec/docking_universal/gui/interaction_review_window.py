@@ -7,6 +7,7 @@ from .explanations import ExplanationLabel
 from .cluster_contacts import ContactTypeControls
 from .ligand_charges import charge_preview
 from .ligand_library_panel import CompoundPreview
+from .receptor_surface import ReceptorSurfaceControl
 
 
 class InteractionReviewWindow(QtWidgets.QDialog):
@@ -158,6 +159,13 @@ class InteractionReviewWindow(QtWidgets.QDialog):
         buttons_layout.setContentsMargins(4, 2, 4, 2)
         self.status = QtWidgets.QLabel()
         self.status.setWordWrap(True)
+        self.surface = None
+        if (getattr(parent, "receptor_surface_control", None) is not None
+                and callable(getattr(adapter, "show_receptor_surface", None))):
+            self.surface = ReceptorSurfaceControl(parent, pose_receptor=view.receptor)
+            self.surface.error.connect(self.status.setText)
+            right_layout.addWidget(self.surface)
+            self.surface.refresh_context(ligand_review=True)
         try:
             residues = contact_residues(view)
         except (OSError, ET.ParseError, ValueError) as exc:
@@ -450,6 +458,9 @@ class InteractionReviewWindow(QtWidgets.QDialog):
             self.status.setText(f"Could not display the 3D QM labels. {exc}")
 
     def dispose(self):
+        if self.surface is not None:
+            self.surface.stop()
+            self.surface.reset()
         release = getattr(self.parent(), "release_ligand_qm", None)
         if callable(release):
             release(self.qm_mount)

@@ -375,6 +375,11 @@ uniform green surface. The protein surface becomes more translucent while
 both are visible. The saved QM/report projections are specific to their
 prepared geometry and remain a separate electrostatic analysis.
 
+Docked-pose 2D/3D review offers the same opt-in surface controls. Its map is
+verified against the receptor loaded for that pose, including predicted
+receptors. The display is focused around the ligand and retains the surface
+choices when moving between poses on the same receptor.
+
 ### Compact GUI explanations (authorized 2026-11-04)
 
 The user reports excessive text throughout the interface and explicitly requests

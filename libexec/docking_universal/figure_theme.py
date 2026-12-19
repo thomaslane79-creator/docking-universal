@@ -198,6 +198,7 @@ class Surface:
     hydrophobic = "#ffffff"
     ligand_color = Common.evidence
     ligand_transparency = .46
+    receptor_transparency_in_pose_review = .40
     receptor_transparency_with_ligand = .68
     panel_pixels = 3200
     dpi = 600

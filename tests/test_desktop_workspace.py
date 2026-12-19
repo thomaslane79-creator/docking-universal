@@ -55,6 +55,41 @@ class DesktopWorkspaceTests(unittest.TestCase):
             self.assertEqual(control.mode.currentData(), "off")
             self.assertTrue(control.key.isHidden())
 
+    def test_paired_surface_uses_the_docked_pose_receptor(self):
+        from hashlib import sha256
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from docking_universal.gui.receptor_surface import ReceptorSurfaceControl
+
+        window = self.window
+        adapter = Mock()
+        window.viewer_coordinator = SimpleNamespace(adapter=adapter, connected=True)
+        window._linked_pose_active = True
+        observed = self.root / "observed.pdb"
+        observed.write_text("study receptor")
+        docked = self.root / "docked.pdb"
+        docked.write_text("distinct receptor")
+        window.state.artifacts = [SimpleNamespace(
+            kind="prepared_receptor_structure", path=str(observed),
+            sha256=sha256(observed.read_bytes()).hexdigest())]
+        digest = sha256(docked.read_bytes()).hexdigest()
+        control = ReceptorSurfaceControl(window, pose_receptor=docked)
+        control.refresh_context(ligand_review=True)
+        self.assertFalse(control.isHidden())
+        self.assertTrue(control.ligand_surface.isEnabled())
+        manifest = {"receptor_sha256": digest, "pdb2pqr": "3.6.2",
+                    "apbs": "3.4.1", "terminal_oxygens": []}
+        with patch("docking_universal.gui.receptor_surface.retained_receptor_map", return_value=manifest) as cache:
+            control.mode.setCurrentIndex(control.mode.findData("potential"))
+            cache.assert_called_once()
+            self.assertEqual(cache.call_args.args[1], digest)
+            adapter.show_receptor_surface.assert_called_once_with(manifest, mode="potential", linked=True)
+        control.ligand_surface.click()
+        adapter.set_ligand_surface_visible.assert_called_once_with(True)
+        control.reset()
+        adapter.hide_receptor_surface.assert_called_once()
+        adapter.set_ligand_surface_visible.assert_called_with(False)
+
     def test_ligand_surface_is_independent_of_receptor_map_availability(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
@@ -2174,6 +2209,7 @@ class DesktopWorkspaceTests(unittest.TestCase):
             def __init__(self, view, panel, viewer, adapter, parent, *, animation_control):
                 super().__init__(parent)
                 self.view = view
+                self.surface = None
                 self.button = QtWidgets.QPushButton('Return to workspace', self)
             def dispose(self):
                 pass

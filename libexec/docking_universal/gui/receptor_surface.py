@@ -4,19 +4,24 @@ from pathlib import Path
 import re
 
 from ..figure_theme import Surface
+from ..protocol_finalization import sha256
 from ..receptor_surfaces import MAP_VERSION, retained_receptor_map
 from .qt import QtCore, QtGui, QtWidgets
 
 
 class ReceptorSurfaceControl(QtWidgets.QWidget):
-    def __init__(self, owner):
+    error = QtCore.pyqtSignal(str)
+
+    def __init__(self, owner, *, pose_receptor=None):
         super().__init__(owner)
         self.owner = owner
+        self._pose_receptor = pose_receptor
         self._process = None
         self._context = None
         self._map = None
         self._ligand_review = False
-        layout = QtWidgets.QHBoxLayout(self)
+        layout = (QtWidgets.QHBoxLayout(self) if pose_receptor is None
+                  else QtWidgets.QGridLayout(self))
         layout.setContentsMargins(0, 0, 0, 0)
         self.mode = QtWidgets.QComboBox()
         self.mode.setObjectName("receptor_surface_mode")
@@ -29,11 +34,9 @@ class ReceptorSurfaceControl(QtWidgets.QWidget):
             "White marks residues with positive Kyte–Doolittle hydropathy in the combined view. "
             "The map is for inspection. Docking uses the retained receptor and scoring settings."
         )
-        layout.addWidget(self.mode)
         self.key = QtWidgets.QLabel()
         self.key.setTextFormat(QtCore.Qt.TextFormat.RichText)
         self.key.hide()
-        layout.addWidget(self.key)
         self.mode.currentIndexChanged.connect(self._mode_changed)
         self.ligand_surface = QtWidgets.QCheckBox("Ligand surface")
         self.ligand_surface.setObjectName("ligand_surface_toggle")
@@ -45,10 +48,21 @@ class ReceptorSurfaceControl(QtWidgets.QWidget):
             "The protein surface becomes more transparent while both surfaces are visible."
         )
         self.ligand_surface.toggled.connect(self._set_ligand_surface)
-        layout.addWidget(self.ligand_surface)
+        if pose_receptor is None:
+            layout.addWidget(self.mode)
+            layout.addWidget(self.key)
+            layout.addWidget(self.ligand_surface)
+        else:
+            layout.addWidget(self.mode, 0, 0)
+            layout.addWidget(self.ligand_surface, 0, 1)
+            layout.setColumnStretch(2, 1)
+            self.key.setWordWrap(True)
+            layout.addWidget(self.key, 1, 0, 1, 3)
         self.hide()
 
     def _review_adapter(self):
+        if self._pose_receptor is not None:
+            return getattr(self.owner.viewer_coordinator, "adapter", None)
         if (getattr(self.owner, "_workflow_target", None) != "central"
                 or getattr(self.owner, "_linked_pose_active", False)
                 or getattr(self.owner, "_paired_interaction_window", None) is not None):
@@ -58,6 +72,13 @@ class ReceptorSurfaceControl(QtWidgets.QWidget):
     def _review_source(self):
         if not callable(getattr(self._review_adapter(), "show_receptor_surface", None)):
             return None
+        cache = self.owner.store.path_for(self.owner.study_id).parent / "receptor_surface_maps"
+        if self._pose_receptor is not None:
+            try:
+                digest = sha256(self._pose_receptor)
+            except OSError:
+                return None
+            return self._pose_receptor, digest, cache / f"{MAP_VERSION}-{digest}"
         artifacts = self.owner.state.artifacts
         receptor = next((item for item in artifacts if item.kind == "prepared_receptor_structure"), None)
         if receptor is None:
@@ -65,7 +86,6 @@ class ReceptorSurfaceControl(QtWidgets.QWidget):
         if (not receptor or not re.fullmatch(r"[a-f0-9]{64}", receptor.sha256 or "")
                 or not Path(receptor.path).is_file()):
             return None
-        cache = self.owner.store.path_for(self.owner.study_id).parent / "receptor_surface_maps"
         return Path(receptor.path), receptor.sha256, cache / f"{MAP_VERSION}-{receptor.sha256}"
 
     def refresh_context(self, *, ligand_review=None):
@@ -97,7 +117,7 @@ class ReceptorSurfaceControl(QtWidgets.QWidget):
             except (OSError, RuntimeError, ValueError) as exc:
                 with QtCore.QSignalBlocker(self.ligand_surface):
                     self.ligand_surface.setChecked(False)
-                self.owner.statusBar().showMessage(f"Ligand surface unavailable. {exc}", 20000)
+                self._notify(f"Ligand surface unavailable. {exc}")
 
     def reset(self):
         self._reset_receptor()
@@ -129,7 +149,7 @@ class ReceptorSurfaceControl(QtWidgets.QWidget):
     def _mode_changed(self, _index):
         if self.mode.currentData() == "off":
             self._reset_receptor()
-            self.owner._layout_pocket_controls()
+            self._update_layout()
             return
         if not self._context or not self.owner.viewer_coordinator.connected:
             self._reset_receptor()
@@ -169,7 +189,7 @@ class ReceptorSurfaceControl(QtWidgets.QWidget):
         self.mode.setEnabled(False)
         self.key.setText("Calculating surface…")
         self.key.show()
-        self.owner._layout_pocket_controls()
+        self._update_layout()
         worker = Path(__file__).resolve().parents[2] / "docking-universal-receptor-surface.py"
         process.start(str(python), [str(worker), str(receptor), digest, str(cache)])
 
@@ -199,12 +219,13 @@ class ReceptorSurfaceControl(QtWidgets.QWidget):
         if (self._map is None or mode == "off" or not coordinator.connected
                 or self._context != self._review_source()):
             return
-        candidates = self.owner._selected_candidates()
-        geometry = (candidates[0].get("evidence") or {}).get("geometry") if len(candidates) == 1 else None
         try:
-            coordinator.adapter.show_receptor_surface(
-                self._map, mode=mode, geometry=geometry,
-            )
+            if self._pose_receptor is not None:
+                coordinator.adapter.show_receptor_surface(self._map, mode=mode, linked=True)
+            else:
+                candidates = self.owner._selected_candidates()
+                geometry = (candidates[0].get("evidence") or {}).get("geometry") if len(candidates) == 1 else None
+                coordinator.adapter.show_receptor_surface(self._map, mode=mode, geometry=geometry)
         except (OSError, RuntimeError, ValueError) as exc:
             self._show_error(exc)
             return
@@ -220,9 +241,21 @@ class ReceptorSurfaceControl(QtWidgets.QWidget):
             detail.append("Terminal oxygen added for mapping at " + ", ".join(added))
         self.key.setToolTip("\n".join(detail))
         self.key.show()
-        self.owner._layout_pocket_controls()
+        self._update_layout()
 
     def _show_error(self, detail):
         self._reset_receptor()
-        self.owner.statusBar().showMessage(f"Receptor surface unavailable. {detail}", 20000)
-        self.owner._layout_pocket_controls()
+        self._notify(f"Receptor surface unavailable. {detail}")
+        self._update_layout()
+
+    def _notify(self, text):
+        if self._pose_receptor is None:
+            self.owner.statusBar().showMessage(text, 20000)
+        else:
+            self.error.emit(text)
+
+    def _update_layout(self):
+        if self._pose_receptor is None:
+            self.owner._layout_pocket_controls()
+        else:
+            self.updateGeometry()
