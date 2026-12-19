@@ -35,6 +35,47 @@ def charge_drawing(molecule):
     }
 
 
+def write_ligand_potential_grid(atoms, path):
+    """Write the vacuum potential of the QM partial point charges in volts."""
+    import numpy as np
+
+    points = np.asarray([atom["xyz"] for atom in atoms], dtype=float)
+    charges = np.asarray([atom["charge_e"] for atom in atoms], dtype=float)
+    if points.shape != (len(charges), 3) or not len(charges) or not (
+            np.isfinite(points).all() and np.isfinite(charges).all()):
+        raise ValueError("The QM charges have invalid coordinates or values.")
+
+    origin = points.min(axis=0) - 5.0
+    span = points.max(axis=0) + 5.0 - origin
+    step = max(0.35, float(span.max()) / 75)
+    counts = np.ceil(span / step).astype(int) + 1
+    x, y, z = np.ix_(*(start + np.arange(size) * step for start, size in zip(origin, counts)))
+    potential = np.zeros(tuple(counts))
+    for (a, b, c), charge in zip(points, charges):
+        distance2 = (x - a)**2 + (y - b)**2 + (z - c)**2
+        # Regularize grid points inside atoms. The displayed surface is farther out.
+        potential += (14.399645 * charge) / np.sqrt(np.maximum(distance2, 0.25**2))
+
+    size = " ".join(map(str, counts))
+    start = " ".join(f"{value:.9g}" for value in origin)
+    with Path(path).open("w", encoding="ascii") as stream:
+        stream.write(
+            f"object 1 class gridpositions counts {size}\n"
+            f"origin {start}\n"
+            f"delta {step:.9g} 0 0\ndelta 0 {step:.9g} 0\ndelta 0 0 {step:.9g}\n"
+            f"object 2 class gridconnections counts {size}\n"
+            f"object 3 class array type double rank 0 items {potential.size} data follows\n"
+        )
+        np.savetxt(stream, potential.reshape(-1), fmt="%.7g")
+        stream.write(
+            'attribute "dep" string "positions"\n'
+            'object "ligand potential" class field\n'
+            'component "positions" value 1\n'
+            'component "connections" value 2\n'
+            'component "data" value 3\n'
+        )
+
+
 def calculate(request):
     from rdkit import Chem
     from rdkit.Chem import AllChem

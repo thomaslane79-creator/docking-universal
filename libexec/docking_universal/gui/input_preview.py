@@ -5,7 +5,7 @@ import base64
 from .qt import QtCore, QtGui, QtWidgets
 from .ligand_library_panel import CompoundPreview, LibraryReadTask
 from .explanations import ExplanationLabel
-from .ligand_charges import charge_preview
+from .ligand_charges import ChargePreview, qm_surface_key
 from ..services.molecule_inspection import (
     input_molecules, inspection_preview, library_molecules, verify_input,
 )
@@ -91,7 +91,7 @@ class MoleculeInspectorPanel(QtWidgets.QWidget):
         self.picture.setText('Choose an individual molecule from the list for its 2D chemical structure.')
         self.picture_stack = QtWidgets.QStackedWidget()
         self.picture_stack.addWidget(self.picture)
-        self.qm_picture = CompoundPreview()
+        self.qm_picture = ChargePreview()
         self.picture_stack.addWidget(self.qm_picture)
         self.views.addWidget(self.picture_stack)
         self._qm_results = {}
@@ -113,12 +113,14 @@ class MoleculeInspectorPanel(QtWidgets.QWidget):
         self.three_d_basis = QtWidgets.QLabel('')
         self.three_d_basis.setWordWrap(True)
         self._three_d_layout.addWidget(self.three_d_basis)
-        self.qm_3d = QtWidgets.QCheckBox("Show QM charges in 3D")
+        self.qm_3d = QtWidgets.QCheckBox("QM charge surface")
         self.qm_3d.setObjectName("inspector_show_qm_charges_3d")
-        self.qm_3d.setToolTip("Show the conformer used for the calculation and label its heavy atoms.")
+        self.qm_3d.setToolTip("Color the ligand surface by the electrostatic potential of its QM point charges.")
         self.qm_3d.toggled.connect(self._show_current)
         self.qm_3d.hide()
         self._three_d_layout.addWidget(self.qm_3d)
+        self.qm_3d_key = qm_surface_key()
+        self._three_d_layout.addWidget(self.qm_3d_key)
         self.three_d_message = QtWidgets.QLabel('Select a molecule to inspect its supplied 3D coordinates.')
         self.three_d_message.setWordWrap(True)
         self.three_d_message.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
@@ -377,7 +379,7 @@ class MoleculeInspectorPanel(QtWidgets.QWidget):
             return
         result = self._qm_results[self.entry_key(self.choices.currentData())]
         try:
-            self.qm_picture.setPixmap(charge_preview(result))
+            self.qm_picture.set_result(result)
         except (ValueError, RuntimeError, KeyError, ImportError) as exc:
             self.qm_picture.setText(f"Could not draw the QM charges. {exc}")
         self.picture_stack.setCurrentWidget(self.qm_picture)
@@ -385,7 +387,7 @@ class MoleculeInspectorPanel(QtWidgets.QWidget):
     def _can_show_qm_3d(self, entry):
         return (self._paired and self.entry_key(entry) in self._qm_results
                 and entry.get("origin") != "input"
-                and callable(getattr(self._adapter, "set_preview_qm_labels", None)))
+                and callable(getattr(self._adapter, "set_preview_qm_surface", None)))
 
     def _show_current(self, *_args):
         entry = self.choices.currentData()
@@ -397,6 +399,7 @@ class MoleculeInspectorPanel(QtWidgets.QWidget):
                 self.qm_3d.setChecked(False)
         self.qm_display.setVisible(key in self._qm_results)
         self.qm_3d.setVisible(self._can_show_qm_3d(entry))
+        self.qm_3d_key.hide()
         self.qm_button.setVisible(bool(entry and entry.get("kind") != "whole"))
         inspection_help = ('Inspect compounds from the selected screening library. The 2D drawing comes from the local input. '
                            '3D uses supplied coordinates or a generated, minimized preview. '
@@ -435,6 +438,8 @@ class MoleculeInspectorPanel(QtWidgets.QWidget):
             self._show_3d(entry)
         except Exception as exc:
             self._release_viewer()
+            with QtCore.QSignalBlocker(self.qm_3d):
+                self.qm_3d.setChecked(False)
             self.three_d_message.setText(str(exc))
             self.three_d_message.show()
 
@@ -485,7 +490,7 @@ class MoleculeInspectorPanel(QtWidgets.QWidget):
             else:
                 result = self._adapter.begin_compound_preview(block)
                 if charges is not None:
-                    self._adapter.set_preview_qm_labels(charges["atoms"])
+                    self._adapter.set_preview_qm_surface(charges["atoms"])
             self._preview_object_name = result.get('object_name') if isinstance(result, dict) else None
             self._preview_key = key
             enable_picking = getattr(self._adapter, 'enable_input_preview_picking', None)
@@ -498,6 +503,7 @@ class MoleculeInspectorPanel(QtWidgets.QWidget):
                                               visible_components=[self.choices.itemData(i) for i in range(self.choices.count())
                                                                   if self.choices.itemData(i).get('origin') == 'input'
                                                                   and self.choices.itemData(i).get('kind') == 'component'])
+        self.qm_3d_key.setVisible(charges is not None)
         self.three_d_message.hide()
         self._viewer.show()
 

@@ -37,6 +37,12 @@ class CompoundPreview(QtWidgets.QWidget):
         self.picture, self.message = pixmap, ""
         self.update()
 
+    def _picture_target(self, area):
+        size = self.picture.size().scaled(area.size(), QtCore.Qt.AspectRatioMode.KeepAspectRatio)
+        target = QtCore.QRect(QtCore.QPoint(), size)
+        target.moveCenter(area.center())
+        return target
+
     def paintEvent(self, event):
         painter = QtGui.QPainter(self)
         painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
@@ -48,9 +54,7 @@ class CompoundPreview(QtWidgets.QWidget):
         painter.setClipPath(outline)
         area = self.rect().adjusted(10, 10, -10, -10)
         if self.picture is not None and not self.picture.isNull():
-            size = self.picture.size().scaled(area.size(), QtCore.Qt.AspectRatioMode.KeepAspectRatio)
-            target = QtCore.QRect(QtCore.QPoint(), size)
-            target.moveCenter(area.center())
+            target = self._picture_target(area)
             painter.setRenderHint(QtGui.QPainter.RenderHint.SmoothPixmapTransform)
             painter.drawPixmap(target, self.picture, self.picture.rect())
         else:

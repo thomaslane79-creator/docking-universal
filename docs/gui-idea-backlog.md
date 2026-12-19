@@ -380,6 +380,11 @@ verified against the receptor loaded for that pose, including predicted
 receptors. The display is focused around the ligand and retains the surface
 choices when moving between poses on the same receptor.
 
+The ligand QM view colors its 3D molecular surface by the vacuum
+electrostatic potential of the calculated partial point charges. The 2D
+charge map shows an atom index and charge on hover. Both displays use the
+retained calculation and its documented ligand conformation.
+
 ### Compact GUI explanations (authorized 2026-11-04)
 
 The user reports excessive text throughout the interface and explicitly requests

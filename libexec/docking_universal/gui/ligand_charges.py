@@ -8,7 +8,9 @@ import sys
 from uuid import uuid4
 
 from .qt import QtCore, QtGui, QtWidgets
+from .ligand_library_panel import CompoundPreview
 from ..job_timing import duration_text
+from ..figure_theme import Surface
 
 
 class LigandChargesPanel(QtWidgets.QWidget):
@@ -201,8 +203,16 @@ class LigandChargesPanel(QtWidgets.QWidget):
             self.process.kill()
 
 
-# Match the manuscript's diverging point-charge scale.
-_CHARGE_COLORS = ("#9a1634", "#df5043", "#f6ad82", "#f7f7f4", "#97c9e6", "#347cb2", "#173674")
+def qm_surface_key():
+    limit = Surface.ligand_qm_limit
+    colors = Surface.ligand_qm_colors
+    stops = zip((colors[0], colors[len(colors) // 2], colors[-1]), (f"−{limit:g}", "0", f"+{limit:g}"))
+    legend = " &nbsp; ".join(f'<span style="color:{color}">■</span> {value}' for color, value in stops)
+    key = QtWidgets.QLabel("Ligand point-charge potential (V) &nbsp; " + legend)
+    key.setWordWrap(True)
+    key.setToolTip("Electrostatic potential calculated from the QM partial point charges in vacuum.")
+    key.hide()
+    return key
 
 
 def charge_preview(result):
@@ -215,7 +225,7 @@ def charge_preview(result):
         raise ValueError("The calculated charges do not match the ligand drawing.")
     charges = [row["charge_e"] for row in atoms]
     limit = max(0.1, math.ceil(max(map(abs, charges)) * 10) / 10)
-    palette = [QtGui.QColor(color) for color in _CHARGE_COLORS]
+    palette = [QtGui.QColor(color) for color in Surface.ligand_qm_colors]
     stops = len(palette) - 1
     colors = []
     for charge in charges:
@@ -267,3 +277,43 @@ def charge_preview(result):
         painter.drawText(QtCore.QRect(x - 62, 541, 124, 36), center, label)
     painter.end()
     return preview
+
+
+class ChargePreview(CompoundPreview):
+    def __init__(self):
+        super().__init__()
+        self._result = None
+
+    def set_result(self, result):
+        self._result = None
+        self.setPixmap(charge_preview(result))
+        self._result = result
+
+    def _charge_at(self, point):
+        if self._result is None or self.picture is None:
+            return None
+        target = self._picture_target(self.rect().adjusted(10, 10, -10, -10))
+        if not target.contains(point):
+            return None
+        x = (point.x() - target.left()) * self.picture.width() / target.width()
+        y = (point.y() - target.top()) * self.picture.height() / target.height()
+        drawing = self._result["drawing"]
+        for atom, (px, py) in zip(self._result["atoms"], drawing["centers"]):
+            radius = drawing["atom_radius"] * (0.84 if atom["element"] == "H" else 1)
+            if math.hypot(x - px, y - py) <= radius:
+                return atom
+        return None
+
+    def event(self, event):
+        if event.type() == QtCore.QEvent.Type.ToolTip:
+            atom = self._charge_at(event.pos())
+            if atom is None:
+                QtWidgets.QToolTip.hideText()
+                event.ignore()
+            else:
+                value = f"{atom['charge_e']:+.4f}".replace("-", "−")
+                QtWidgets.QToolTip.showText(event.globalPos(),
+                                           f"Atom {atom['index']} · {atom['element']}\nQM partial charge {value} e",
+                                           self)
+            return True
+        return super().event(event)

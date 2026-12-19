@@ -47,6 +47,9 @@ class ReceptorSurfaceControl(QtWidgets.QWidget):
             "Show the shape of each visible ligand in green. "
             "The protein surface becomes more transparent while both surfaces are visible."
         )
+        if pose_receptor is not None:
+            self.ligand_surface.setToolTip(
+                "Show the ligand shape in green. The QM charge surface takes precedence while it is on.")
         self.ligand_surface.toggled.connect(self._set_ligand_surface)
         if pose_receptor is None:
             layout.addWidget(self.mode)

@@ -38,6 +38,9 @@ RECEPTOR_FIELD = 'du_receptor_surface_field'
 RECEPTOR_RAMP = 'du_receptor_surface_ramp'
 RECEPTOR_SURFACE_ANCHORS = 'du_receptor_surface_anchors'
 LIGAND_SURFACE_PREFIX = 'du_ligand_surface_'
+QM_LIGAND_SURFACE = 'du_qm_ligand_surface'
+QM_LIGAND_FIELD = 'du_qm_ligand_field'
+QM_LIGAND_RAMP = 'du_qm_ligand_ramp'
 ROTAMER_COLORS = {'study': (0.05, 0.55, 0.78), 'boltz': (0.90, 0.41, 0.08),
                   'modeled': (0.58, 0.27, 0.78)}
 
@@ -332,6 +335,7 @@ class EmbeddedPymolAdapter:
         self._hidden_redundant_boxes: list[str] = []
         self._visible_associated_object_names: set[str] = set()
         self._ligand_surface_visible = False
+        self._ligand_qm_source = None
         self._input_preview = None
 
     def begin_input_preview(self, path: Path | str) -> dict[str, Any]:
@@ -520,6 +524,8 @@ class EmbeddedPymolAdapter:
                 self.widget._du_interaction_review = preview['interaction_input']
                 self.cmd.button('single_left', 'none', 'pk1' if preview['interaction_input'] else 'cent')
                 self.widget._du_blocked_gesture = False
+            if self._ligand_qm_source == preview['name']:
+                self._clear_ligand_qm_surface()
             self.cmd.delete(preview['name'])
         finally:
             names = set(self.cmd.get_names('objects'))
@@ -1056,6 +1062,7 @@ class EmbeddedPymolAdapter:
                 LIGAND_SURFACE_PREFIX + name: name for name in enabled
                 if (name in ('ligand_site_representative', 'du_review_pose')
                     or name.startswith(('du_evidence_', 'ligand_site_representative_')))
+                and name != self._ligand_qm_source
                 and self.cmd.get_type(name) == 'object:molecule'
             }
         for obsolete in surfaces - targets.keys():
@@ -1071,7 +1078,7 @@ class EmbeddedPymolAdapter:
             self.cmd.set('surface_quality', 2, name)
             self.cmd.show('surface', name)
         if RECEPTOR_SURFACE in objects:
-            self._set_receptor_surface_transparency(bool(targets))
+            self._set_receptor_surface_transparency(bool(targets) or self._ligand_qm_source == "du_review_pose")
 
     def _set_receptor_surface_transparency(self, ligand_visible):
         from ..figure_theme import Surface
@@ -1138,7 +1145,8 @@ class EmbeddedPymolAdapter:
                 self.cmd.set('surface_color', RECEPTOR_RAMP, RECEPTOR_SURFACE)
             self._focus_receptor_surface(geometry)
             self._set_receptor_surface_transparency(any(
-                name.startswith(LIGAND_SURFACE_PREFIX) for name in self.cmd.get_names('objects', enabled_only=1)
+                name == QM_LIGAND_SURFACE or name.startswith(LIGAND_SURFACE_PREFIX)
+                for name in self.cmd.get_names('objects', enabled_only=1)
             ))
             self.cmd.show('surface', RECEPTOR_SURFACE)
             self.cmd.rebuild(RECEPTOR_SURFACE)
@@ -1233,6 +1241,7 @@ class EmbeddedPymolAdapter:
                     "float_labels": self.cmd.get_setting_int('float_labels'),
                     "surface_signature": getattr(self, "_receptor_surface_signature", None),
                     "ligand_surface_visible": self._ligand_surface_visible,
+                    "ligand_qm_source": self._ligand_qm_source,
                     "interaction_input": getattr(self.widget, '_du_interaction_review', False)}
         snapshot['contacts'] = {name: copy.deepcopy(getattr(self, name)) for name in (
             '_contact_highlights', '_review_labels', '_review_label_anchors',
@@ -1350,6 +1359,7 @@ class EmbeddedPymolAdapter:
         self.review_pose = snapshot["review_pose"]
         self._receptor_surface_signature = snapshot.get("surface_signature")
         self._ligand_surface_visible = snapshot.get("ligand_surface_visible", False)
+        self._ligand_qm_source = snapshot.get("ligand_qm_source")
         self._obstruction_highlight = snapshot["obstruction"]
         self._contact_highlights = {}
         self._review_atoms = snapshot.get('review_atoms')
@@ -1629,43 +1639,77 @@ class EmbeddedPymolAdapter:
             self.widget.update()
         return self.has_review_residue_labels()
 
-    def set_review_qm_labels(self, ligand, digest, charges):
+    def set_review_qm_surface(self, ligand, digest, charges):
         if charges is not None and (
             self.review_pose != ligand.resolve() or hashlib.sha256(ligand.read_bytes()).hexdigest() != digest
         ):
             raise ValueError("The calculated charges belong to different ligand coordinates.")
-        self._set_ligand_qm_labels("du_review_pose", charges)
+        self._set_ligand_qm_surface("du_review_pose", charges)
 
-    def set_preview_qm_labels(self, charges):
+    def set_preview_qm_surface(self, charges):
         if self._input_preview is None:
             raise ValueError("No ligand preview is open.")
-        self._set_ligand_qm_labels(self._input_preview["name"], charges)
+        self._set_ligand_qm_surface(self._input_preview["name"], charges)
 
-    def _set_ligand_qm_labels(self, selection, charges):
+    def _clear_ligand_qm_surface(self):
+        source = self._ligand_qm_source
+        self._ligand_qm_source = None
+        for name in (QM_LIGAND_SURFACE, QM_LIGAND_RAMP, QM_LIGAND_FIELD):
+            self.cmd.delete(name)
+        if source == "du_review_pose":
+            self._sync_ligand_surfaces()
+
+    def _set_ligand_qm_surface(self, selection, charges):
+        from tempfile import TemporaryDirectory
+        from ..figure_drawing import rgb
+        from ..figure_theme import Surface
+        from ..services.ligand_qm import write_ligand_potential_grid
+
         if charges is None:
-            self.cmd.label(selection, '""')
-            self.cmd.hide("labels", selection)
+            self._clear_ligand_qm_surface()
             self.widget.update()
             return
         visible = self.cmd.get_model(f"{selection} and not elem H").atom
-        labels = {}
+        matched = set()
         for row in charges:
             if row["element"] == "H":
                 continue
-            matches = [a.index for a in visible if a.symbol == row["element"]
-                       and math.dist(a.coord, row["xyz"]) < 0.002]
-            if len(matches) != 1 or matches[0] in labels:
-                raise ValueError("A charge could not be mapped to a unique atom in the 3D ligand.")
-            labels[matches[0]] = row["charge_e"]
-        if len(labels) != len(visible):
-            raise ValueError("The 3D ligand and calculated charges have different atom lists.")
-        self.cmd.set("label_color", pymol_color(Common.ink), selection)
-        self.cmd.set("label_outline_color", pymol_color(Common.background), selection)
-        self.cmd.set("label_size", font_size(18), selection)
-        for index, charge in labels.items():
-            self.cmd.label(f"{selection} and index {int(index)}", repr(f"{charge:+.2f}"))
-        self.cmd.show("labels", selection)
-        self.widget.update()
+            indices = [atom.index for atom in visible if atom.symbol == row["element"]
+                       and math.dist(atom.coord, row["xyz"]) < 0.002]
+            if len(indices) != 1 or indices[0] in matched:
+                raise ValueError("The QM charges could not be matched to the displayed ligand.")
+            matched.add(indices[0])
+        if not visible or len(matched) != len(visible):
+            raise ValueError("The displayed ligand and calculated charges have different heavy atoms.")
+
+        camera = self.cmd.get_view()
+        try:
+            self._ligand_qm_source = selection
+            with TemporaryDirectory(prefix="du-ligand-potential-") as folder:
+                grid = Path(folder) / "potential.dx"
+                write_ligand_potential_grid(charges, grid)
+                self.cmd.load(str(grid), QM_LIGAND_FIELD, zoom=0)
+            colors = [list(rgb(color)) for color in Surface.ligand_qm_colors]
+            limit = Surface.ligand_qm_limit
+            levels = [-limit + 2 * limit * index / (len(colors) - 1) for index in range(len(colors))]
+            self.cmd.ramp_new(QM_LIGAND_RAMP, QM_LIGAND_FIELD, levels, colors)
+            self.cmd.disable(QM_LIGAND_FIELD)
+            self.cmd.disable(QM_LIGAND_RAMP)
+            self.cmd.create(QM_LIGAND_SURFACE, selection, zoom=0)
+            self.cmd.hide("everything", QM_LIGAND_SURFACE)
+            self.cmd.set("pickable", 0, QM_LIGAND_SURFACE)
+            self.cmd.set("surface_color", QM_LIGAND_RAMP, QM_LIGAND_SURFACE)
+            self.cmd.set("surface_quality", 2, QM_LIGAND_SURFACE)
+            self.cmd.set("transparency", Surface.ligand_qm_transparency, QM_LIGAND_SURFACE)
+            self.cmd.show("surface", QM_LIGAND_SURFACE)
+            if selection == "du_review_pose":
+                self._sync_ligand_surfaces()
+        except Exception as exc:
+            self._clear_ligand_qm_surface()
+            raise ValueError(str(exc)) from exc
+        finally:
+            self.cmd.set_view(camera)
+            self.widget.update()
 
     def set_review_residue_label(self, residue, visible):
         if residue.get('object', 'du_linked_receptor') != 'du_linked_receptor':

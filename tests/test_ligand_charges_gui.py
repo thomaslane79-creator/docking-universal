@@ -14,9 +14,9 @@ from PyQt6.QtTest import QTest
 from docking_universal.application import StudyController
 from docking_universal.gui.desktop import StudyWindow
 from docking_universal.gui.ligand_charges import LigandChargesPanel
-from docking_universal.gui.qt import QtCore, QtWidgets
+from docking_universal.gui.qt import QtCore, QtGui, QtWidgets
 from docking_universal.state import JsonStudyStore
-from docking_universal.services.ligand_qm import charge_drawing
+from docking_universal.services.ligand_qm import charge_drawing, write_ligand_potential_grid
 
 try:
     from rdkit import Chem
@@ -26,6 +26,22 @@ except ImportError:
 
 @unittest.skipUnless(Chem, "compound preview requires RDKit")
 class LigandChargesGuiTests(unittest.TestCase):
+    def test_point_charge_grid_preserves_sign_and_xyz_order(self):
+        import numpy as np
+
+        path = Path(self.enterContext(tempfile.TemporaryDirectory())) / "potential.dx"
+        atoms = [{"xyz": [-1.0, 0.0, 0.0], "charge_e": -0.5},
+                 {"xyz": [1.0, 0.0, 0.0], "charge_e": 0.5}]
+        write_ligand_potential_grid(atoms, path)
+        lines = path.read_text().splitlines()
+        counts = tuple(map(int, lines[0].split()[-3:]))
+        origin = np.array([float(value) for value in lines[1].split()[1:]])
+        spacing = float(lines[2].split()[1])
+        grid = np.array(lines[7:7 + np.prod(counts)], dtype=float).reshape(counts)
+        for x, sign in ((-2.0, -1), (2.0, 1)):
+            i = tuple(np.rint((np.array([x, 0.0, 0.0]) - origin) / spacing).astype(int))
+            self.assertGreater(sign * grid[i], 1)
+
     def test_loaded_sdf_shows_progress_and_reuses_the_2d_preview(self):
         application = QtWidgets.QApplication.instance() or QtWidgets.QApplication([])
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -77,7 +93,16 @@ class LigandChargesGuiTests(unittest.TestCase):
         self.assertTrue(panel.progress.isHidden())
         self.assertNotEqual(panel.time.text(), "0:00")
         self.assertIs(inspector.picture_stack.currentWidget(), inspector.qm_picture)
-        self.assertFalse(inspector.qm_picture.picture.isNull())
+        preview = inspector.qm_picture
+        self.assertFalse(preview.picture.isNull())
+        x, y = result["drawing"]["centers"][2]
+        target = preview._picture_target(preview.rect().adjusted(10, 10, -10, -10))
+        atom = target.topLeft() + QtCore.QPoint(round(x * target.width() / preview.picture.width()),
+                                                 round(y * target.height() / preview.picture.height()))
+        event = QtGui.QHelpEvent(QtCore.QEvent.Type.ToolTip, atom, preview.mapToGlobal(atom))
+        application.sendEvent(preview, event)
+        self.assertEqual(QtWidgets.QToolTip.text(), "Atom 3 · O\nQM partial charge −0.4000 e")
+        QtWidgets.QToolTip.hideText()
         self.assertEqual(json.loads(panel.receipt.read_text())["results"][0]["atoms"], result["atoms"])
         panel.details.click()
         self.assertIn("-0.4000", panel.output.toPlainText())

@@ -5,8 +5,7 @@ import xml.etree.ElementTree as ET
 from .image_export import save_image_button, diagram_export, pymol_export, paired_export
 from .explanations import ExplanationLabel
 from .cluster_contacts import ContactTypeControls
-from .ligand_charges import charge_preview
-from .ligand_library_panel import CompoundPreview
+from .ligand_charges import ChargePreview, qm_surface_key
 from .receptor_surface import ReceptorSurfaceControl
 
 
@@ -97,7 +96,7 @@ class InteractionReviewWindow(QtWidgets.QDialog):
         left_layout.setContentsMargins(0, 0, 0, 0)
         self.qm_stack = QtWidgets.QStackedWidget()
         self.qm_stack.addWidget(diagram_panel)
-        self.qm_picture = CompoundPreview()
+        self.qm_picture = ChargePreview()
         self.qm_stack.addWidget(self.qm_picture)
         left_layout.addWidget(self.qm_stack, 1)
         self.qm_2d = QtWidgets.QCheckBox("Show QM charges in 2D")
@@ -142,12 +141,14 @@ class InteractionReviewWindow(QtWidgets.QDialog):
             self.rotamer_toggle.toggled.connect(self.toggle_rotamers)
             options.addWidget(self.rotamer_toggle)
         options.addStretch()
-        self.qm_3d = QtWidgets.QCheckBox("Show QM charges in 3D")
+        self.qm_3d = QtWidgets.QCheckBox("QM charge surface")
         self.qm_3d.setObjectName("paired_show_qm_charges_3d")
-        self.qm_3d.setToolTip("Label heavy atoms with their partial charges in units of e.")
+        self.qm_3d.setToolTip("Color the ligand surface by the electrostatic potential of its QM point charges.")
         self.qm_3d.toggled.connect(self._toggle_qm_3d)
         self.qm_3d.hide()
         right_layout.addWidget(self.qm_3d)
+        self.qm_3d_key = qm_surface_key()
+        right_layout.addWidget(self.qm_3d_key)
         self._viewer_tooltip = viewer.toolTip()
         viewer.setToolTip("Click a 3D residue to center on it. Double-click it to show or hide its label.")
         scroll = QtWidgets.QScrollArea()
@@ -434,12 +435,12 @@ class InteractionReviewWindow(QtWidgets.QDialog):
             return
         self._qm_result = result
         try:
-            self.qm_picture.setPixmap(charge_preview(result))
+            self.qm_picture.set_result(result)
         except (ValueError, RuntimeError, KeyError, ImportError) as exc:
             self.qm_picture.setText(f"Could not draw the QM charges. {exc}")
         self.qm_2d.show()
         self.qm_2d.setChecked(True)
-        self.qm_3d.setVisible(callable(getattr(self.adapter, "set_review_qm_labels", None)))
+        self.qm_3d.setVisible(callable(getattr(self.adapter, "set_review_qm_surface", None)))
 
     def _toggle_qm_2d(self, visible):
         self.qm_stack.setCurrentWidget(self.qm_picture if visible else self.diagram_panel)
@@ -449,13 +450,15 @@ class InteractionReviewWindow(QtWidgets.QDialog):
     def _toggle_qm_3d(self, visible):
         try:
             result = self._qm_result
-            self.adapter.set_review_qm_labels(
+            self.adapter.set_review_qm_surface(
                 self.view.ligand, result.get("pose_sha256"),
                 result["atoms"] if visible else None)
         except (ValueError, OSError, RuntimeError, KeyError, ImportError) as exc:
             with QtCore.QSignalBlocker(self.qm_3d):
                 self.qm_3d.setChecked(False)
-            self.status.setText(f"Could not display the 3D QM labels. {exc}")
+            self.status.setText(f"Could not display the QM charge surface. {exc}")
+            visible = False
+        self.qm_3d_key.setVisible(visible)
 
     def dispose(self):
         if self.surface is not None:
