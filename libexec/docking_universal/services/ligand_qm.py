@@ -1,10 +1,38 @@
 """Optional local, single-point quantum charge analysis for an inspected ligand."""
 
+import base64
 from hashlib import sha256
 import json
+import math
 import os
 from pathlib import Path
 import sys
+
+
+def charge_drawing(molecule):
+    """Prepare the 2D bond drawing and atom positions in the scientific runtime."""
+    from rdkit import Chem
+    from rdkit.Chem import rdDepictor
+    from rdkit.Chem.Draw import rdMolDraw2D
+
+    molecule = Chem.Mol(molecule)
+    rdDepictor.Compute2DCoords(molecule)
+    drawer = rdMolDraw2D.MolDraw2DCairo(820, 493)
+    options = drawer.drawOptions()
+    options.noAtomLabels = True
+    options.padding = 0.12
+    options.useBWAtomPalette()
+    drawer.DrawMolecule(molecule)
+    drawer.FinishDrawing()
+    centers = [drawer.GetDrawCoords(atom.GetIdx()) for atom in molecule.GetAtoms()]
+    bond_lengths = [math.hypot(centers[bond.GetBeginAtomIdx()].x - centers[bond.GetEndAtomIdx()].x,
+                               centers[bond.GetBeginAtomIdx()].y - centers[bond.GetEndAtomIdx()].y)
+                    for bond in molecule.GetBonds()]
+    return {
+        "png": base64.b64encode(drawer.GetDrawingText()).decode("ascii"),
+        "centers": [[pos.x, pos.y] for pos in centers],
+        "atom_radius": min(34, min(bond_lengths, default=100) * 0.34),
+    }
 
 
 def calculate(request):
@@ -15,9 +43,15 @@ def calculate(request):
     from ..ligand_parent import docking_parent
     from ..sdf_io import read_sdf
 
+    pose_digest = None
     if request.get("pose_path"):
         path = Path(request["pose_path"])
+        pose_digest = sha256(path.read_bytes()).hexdigest()
+        if request.get("expected_pose_sha256", pose_digest) != pose_digest:
+            raise ValueError("The selected pose changed before the calculation started.")
         molecules = list(read_sdf(path, removeHs=False))
+        if sha256(path.read_bytes()).hexdigest() != pose_digest:
+            raise ValueError("The selected pose changed while the calculation was setting up.")
         if len(molecules) != 1 or molecules[0] is None:
             raise ValueError("The selected pose could not be read as one molecule.")
         molecule, geometry = molecules[0], "Retained ligand coordinates"
@@ -96,15 +130,24 @@ def calculate(request):
     _, charges = lo.iao.fast_iao_mullikan_pop(system, hf.make_rdm1(), iaos, verbose=0)
     if not np.isfinite(charges).all() or abs(charges.sum() - net_charge) > 1e-6:
         raise RuntimeError("The computed charges did not sum to the molecule's formal charge.")
+    mol_block = Chem.MolToMolBlock(molecule)
+    try:
+        drawing = charge_drawing(molecule)
+    except (RuntimeError, ValueError, ImportError) as exc:
+        drawing = {"error": str(exc)}
     return {
+        "drawing": drawing,
         "method": "DF-RHF/6-31G* with IAO population analysis",
         "pyscf_version": pyscf.__version__,
         "geometry": geometry,
-        "geometry_sha256": sha256(Chem.MolToMolBlock(molecule).encode()).hexdigest(),
+        "geometry_sha256": sha256(mol_block.encode()).hexdigest(),
+        "mol_block": mol_block,
+        "pose_sha256": pose_digest,
         "smiles": Chem.MolToSmiles(Chem.RemoveHs(molecule), isomericSmiles=True),
         "formal_charge_e": net_charge,
         "atoms": [
-            {"index": atom.GetIdx() + 1, "element": atom.GetSymbol(), "charge_e": float(charges[atom.GetIdx()])}
+            {"index": atom.GetIdx() + 1, "element": atom.GetSymbol(),
+             "xyz": xyz[atom.GetIdx()].tolist(), "charge_e": float(charges[atom.GetIdx()])}
             for atom in molecule.GetAtoms()
         ],
     }

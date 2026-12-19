@@ -5,6 +5,8 @@ import xml.etree.ElementTree as ET
 from .image_export import save_image_button, diagram_export, pymol_export, paired_export
 from .explanations import ExplanationLabel
 from .cluster_contacts import ContactTypeControls
+from .ligand_charges import charge_preview
+from .ligand_library_panel import CompoundPreview
 
 
 class InteractionReviewWindow(QtWidgets.QDialog):
@@ -41,12 +43,16 @@ class InteractionReviewWindow(QtWidgets.QDialog):
              lambda: paired_export(view, viewer, self._export_contact_legend(), ray=True)),
         ])
         bar.addWidget(self.save_image)
+        self._qm_result = None
+        self.qm_mount = QtWidgets.QWidget()
+        QtWidgets.QVBoxLayout(self.qm_mount).setContentsMargins(0, 0, 0, 0)
+        self.qm_mount.hide()
         if callable(getattr(parent, "open_ligand_qm", None)):
             charges = QtWidgets.QPushButton("Calculate QM charges…")
             charges.setToolTip("Calculate charges for the displayed ligand coordinates. This may take several minutes.")
             charges.clicked.connect(lambda: parent.open_ligand_qm([{
                 "label": self.view.label, "pose_path": str(self.view.ligand),
-            }]))
+            }], self.qm_mount, self._show_qm_result))
             bar.addWidget(charges)
         close = QtWidgets.QPushButton("Return to workspace")
         close.clicked.connect(self.close)
@@ -85,7 +91,21 @@ class InteractionReviewWindow(QtWidgets.QDialog):
         layout.addWidget(self.basis)
         self.splitter = QtWidgets.QSplitter(QtCore.Qt.Orientation.Horizontal)
         self.splitter.setChildrenCollapsible(False)
-        self.splitter.addWidget(diagram_panel)
+        left = QtWidgets.QWidget()
+        left_layout = QtWidgets.QVBoxLayout(left)
+        left_layout.setContentsMargins(0, 0, 0, 0)
+        self.qm_stack = QtWidgets.QStackedWidget()
+        self.qm_stack.addWidget(diagram_panel)
+        self.qm_picture = CompoundPreview()
+        self.qm_stack.addWidget(self.qm_picture)
+        left_layout.addWidget(self.qm_stack, 1)
+        self.qm_2d = QtWidgets.QCheckBox("Show QM charges in 2D")
+        self.qm_2d.setObjectName("paired_show_qm_charges_2d")
+        self.qm_2d.toggled.connect(self._toggle_qm_2d)
+        self.qm_2d.hide()
+        left_layout.addWidget(self.qm_2d)
+        left_layout.addWidget(self.qm_mount)
+        self.splitter.addWidget(left)
         right = QtWidgets.QWidget()
         right_layout = QtWidgets.QVBoxLayout(right)
         right_layout.setContentsMargins(0, 0, 0, 0)
@@ -121,6 +141,12 @@ class InteractionReviewWindow(QtWidgets.QDialog):
             self.rotamer_toggle.toggled.connect(self.toggle_rotamers)
             options.addWidget(self.rotamer_toggle)
         options.addStretch()
+        self.qm_3d = QtWidgets.QCheckBox("Show QM charges in 3D")
+        self.qm_3d.setObjectName("paired_show_qm_charges_3d")
+        self.qm_3d.setToolTip("Label heavy atoms with their partial charges in units of e.")
+        self.qm_3d.toggled.connect(self._toggle_qm_3d)
+        self.qm_3d.hide()
+        right_layout.addWidget(self.qm_3d)
         self._viewer_tooltip = viewer.toolTip()
         viewer.setToolTip("Click a 3D residue to center on it. Double-click it to show or hide its label.")
         scroll = QtWidgets.QScrollArea()
@@ -395,7 +421,38 @@ class InteractionReviewWindow(QtWidgets.QDialog):
         if hasattr(self, 'contact_key'):
             self.contact_key.setEnabled(visible)
 
+    def _show_qm_result(self, request, result):
+        if result["status"] != "completed" or request.get("pose_path") != str(self.view.ligand):
+            return
+        self._qm_result = result
+        try:
+            self.qm_picture.setPixmap(charge_preview(result))
+        except (ValueError, RuntimeError, KeyError, ImportError) as exc:
+            self.qm_picture.setText(f"Could not draw the QM charges. {exc}")
+        self.qm_2d.show()
+        self.qm_2d.setChecked(True)
+        self.qm_3d.setVisible(callable(getattr(self.adapter, "set_review_qm_labels", None)))
+
+    def _toggle_qm_2d(self, visible):
+        self.qm_stack.setCurrentWidget(self.qm_picture if visible else self.diagram_panel)
+        if not visible:
+            self.diagram_panel._fit()
+
+    def _toggle_qm_3d(self, visible):
+        try:
+            result = self._qm_result
+            self.adapter.set_review_qm_labels(
+                self.view.ligand, result.get("pose_sha256"),
+                result["atoms"] if visible else None)
+        except (ValueError, OSError, RuntimeError, KeyError, ImportError) as exc:
+            with QtCore.QSignalBlocker(self.qm_3d):
+                self.qm_3d.setChecked(False)
+            self.status.setText(f"Could not display the 3D QM labels. {exc}")
+
     def dispose(self):
+        release = getattr(self.parent(), "release_ligand_qm", None)
+        if callable(release):
+            release(self.qm_mount)
         self.viewer.setToolTip(self._viewer_tooltip)
         if hasattr(self.viewer, 'residuePicked'):
             self.viewer.residuePicked.disconnect(self.clicked_3d_residue)

@@ -247,6 +247,10 @@ if QtWidgets is not None:
             self.qm_button.setToolTip("Calculate local quantum partial charges for the selected pose. This may take several minutes.")
             self.qm_button.setEnabled(False)
             buttons.addWidget(self.qm_button, 5, 0, 1, 2)
+            self.qm_mount = QtWidgets.QWidget()
+            QtWidgets.QVBoxLayout(self.qm_mount).setContentsMargins(0, 0, 0, 0)
+            self.qm_mount.hide()
+            buttons.addWidget(self.qm_mount, 6, 0, 1, 2)
 
             layout.addLayout(session_row)
             layout.addWidget(warning)

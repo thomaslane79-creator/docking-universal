@@ -1205,20 +1205,59 @@ if QtWidgets is not None:
                 lambda: self._open_path(self._assistant_analysis_directory)
             )
 
-        def open_ligand_qm(self, requests):
-            from .ligand_charges import LigandChargesDialog
+        def open_ligand_qm(self, requests, mount, on_result=None):
+            from .ligand_charges import LigandChargesPanel
+            from ..protocol_finalization import sha256
 
-            current = getattr(self, "_ligand_qm_dialog", None)
-            if current is not None:
-                current.show()
-                current.raise_()
+            try:
+                requests = tuple(
+                    dict(request, expected_pose_sha256=sha256(request["pose_path"]))
+                    if request.get("pose_path") else request for request in requests
+                )
+            except OSError as exc:
+                QtWidgets.QMessageBox.warning(mount, "QM input unavailable", str(exc))
                 return
+            current = getattr(self, "_ligand_qm_panel", None)
+            if current is not None and current.requests != requests and current.busy:
+                self.statusBar().showMessage(current.status.text(), 8000)
+                if mount.window() is not self:
+                    QtWidgets.QMessageBox.information(mount, "QM calculation running", current.status.text())
+                return
+            if current is not None and current.requests == requests and (
+                    current.busy or all(row["status"] == "completed" for row in current.results)):
+                if current.parentWidget() is mount:
+                    return
+                self.release_ligand_qm(current.parentWidget())
+                mount.layout().addWidget(current)
+                mount.show()
+                current.show()
+                if on_result is not None:
+                    current.result_ready.connect(on_result)
+                    for request, result in zip(current.requests, current.results):
+                        on_result(request, result)
+                return
+            if current is not None:
+                self.release_ligand_qm(current.parentWidget())
+                current.deleteLater()
+
             python = getattr(self.host_client, "python_executable", None)
             receipt_dir = self.store.path_for(self.study_id).parent / "qm-charges"
-            dialog = LigandChargesDialog(self, python, receipt_dir, requests)
-            self._ligand_qm_dialog = dialog
-            dialog.destroyed.connect(lambda: setattr(self, "_ligand_qm_dialog", None))
-            dialog.show()
+            panel = LigandChargesPanel(mount, python, receipt_dir, requests)
+            self._ligand_qm_panel = panel
+            if on_result is not None:
+                panel.result_ready.connect(on_result)
+            mount.layout().addWidget(panel)
+            mount.show()
+            panel.start()
+
+        def release_ligand_qm(self, mount):
+            panel = getattr(self, "_ligand_qm_panel", None)
+            if panel is None or mount is self or panel.parentWidget() is not mount:
+                return
+            mount.layout().removeWidget(panel)
+            panel.hide()
+            panel.setParent(self)
+            mount.hide()
 
         def _calculate_result_qm(self):
             selection = self.session.selection
@@ -1232,7 +1271,7 @@ if QtWidgets is not None:
                 request["pose_path"] = str(pose)
             else:
                 request.update(analysis_path=str(root), pose_id=selection.pose_id)
-            self.open_ligand_qm([request])
+            self.open_ligand_qm([request], self.results_review_panel.qm_mount)
 
         def _assistant_snapshot(self):
             from .assistant_context import screen_snapshot

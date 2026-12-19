@@ -5,6 +5,7 @@ import base64
 from .qt import QtCore, QtGui, QtWidgets
 from .ligand_library_panel import CompoundPreview, LibraryReadTask
 from .explanations import ExplanationLabel
+from .ligand_charges import charge_preview
 from ..services.molecule_inspection import (
     input_molecules, inspection_preview, library_molecules, verify_input,
 )
@@ -88,7 +89,13 @@ class MoleculeInspectorPanel(QtWidgets.QWidget):
         self.views.setChildrenCollapsible(False)
         self.picture = CompoundPreview()
         self.picture.setText('Choose an individual molecule from the list for its 2D chemical structure.')
-        self.views.addWidget(self.picture)
+        self.picture_stack = QtWidgets.QStackedWidget()
+        self.picture_stack.addWidget(self.picture)
+        self.qm_picture = CompoundPreview()
+        self.picture_stack.addWidget(self.qm_picture)
+        self.views.addWidget(self.picture_stack)
+        self._qm_results = {}
+        self._qm_selected_key = None
         self.three_d_page = QtWidgets.QWidget()
         self._three_d_layout = QtWidgets.QVBoxLayout(self.three_d_page)
         self._three_d_layout.setContentsMargins(0, 0, 0, 0)
@@ -106,6 +113,12 @@ class MoleculeInspectorPanel(QtWidgets.QWidget):
         self.three_d_basis = QtWidgets.QLabel('')
         self.three_d_basis.setWordWrap(True)
         self._three_d_layout.addWidget(self.three_d_basis)
+        self.qm_3d = QtWidgets.QCheckBox("Show QM charges in 3D")
+        self.qm_3d.setObjectName("inspector_show_qm_charges_3d")
+        self.qm_3d.setToolTip("Show the conformer used for the calculation and label its heavy atoms.")
+        self.qm_3d.toggled.connect(self._show_current)
+        self.qm_3d.hide()
+        self._three_d_layout.addWidget(self.qm_3d)
         self.three_d_message = QtWidgets.QLabel('Select a molecule to inspect its supplied 3D coordinates.')
         self.three_d_message.setWordWrap(True)
         self.three_d_message.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
@@ -143,6 +156,13 @@ class MoleculeInspectorPanel(QtWidgets.QWidget):
         self.qm_button.clicked.connect(self._calculate_qm)
         self.qm_button.hide()
         actions.addWidget(self.qm_button)
+        self.qm_display = QtWidgets.QCheckBox("Show QM charges in 2D")
+        self.qm_display.setObjectName("inspector_show_qm_charges")
+        self.qm_display.toggled.connect(self._show_qm_drawing)
+        self.qm_display.hide()
+        self.qm_mount = QtWidgets.QWidget()
+        QtWidgets.QVBoxLayout(self.qm_mount).setContentsMargins(0, 0, 0, 0)
+        self.qm_mount.hide()
         self.choices.currentIndexChanged.connect(self._show_current)
         if self._viewer is not None and hasattr(self._viewer, 'inputMoleculePicked'):
             self._viewer.inputMoleculePicked.connect(self._picked_molecule)
@@ -153,9 +173,9 @@ class MoleculeInspectorPanel(QtWidgets.QWidget):
     def _arrange(self, paired):
         layout = self.layout()
         for widget in (self.title, self.choices, self.source_bar, self.source_options,
-                       self.view_frame, self.origin, self.action_bar):
+                       self.view_frame, self.origin, self.action_bar, self.qm_display, self.qm_mount):
             layout.removeWidget(widget)
-        for row in range(8):
+        for row in range(9):
             layout.setRowStretch(row, 0)
         layout.setColumnStretch(0, 1)
         layout.setColumnStretch(1, 0)
@@ -163,14 +183,14 @@ class MoleculeInspectorPanel(QtWidgets.QWidget):
         if paired:
             self.setMaximumWidth(16777215)
             self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Expanding, QtWidgets.QSizePolicy.Policy.Expanding)
-            self.view_frame.layout().removeWidget(self.picture)
-            self.views.insertWidget(0, self.picture)
+            self.view_frame.layout().removeWidget(self.picture_stack)
+            self.views.insertWidget(0, self.picture_stack)
             self.view_frame.layout().addWidget(self.views)
             self.views.show()
             self.view_frame.setMinimumSize(0, 300)
             self.view_frame.setMaximumSize(16777215, 16777215)
             for row, widget in enumerate((self.title, self.choices, self.source_bar,
-                                          self.source_options, self.view_frame, self.origin, self.action_bar)):
+                                          self.source_options, self.view_frame, self.origin, self.action_bar, self.qm_display, self.qm_mount)):
                 layout.addWidget(widget, row, 0)
             layout.setRowStretch(4, 1)
         else:
@@ -178,13 +198,15 @@ class MoleculeInspectorPanel(QtWidgets.QWidget):
             self.setSizePolicy(QtWidgets.QSizePolicy.Policy.Maximum, QtWidgets.QSizePolicy.Policy.Preferred)
             self.view_frame.layout().removeWidget(self.views)
             self.views.hide()
-            self.view_frame.layout().addWidget(self.picture)
+            self.view_frame.layout().addWidget(self.picture_stack)
             self.view_frame.setFixedSize(280, 190)
             for row, widget in enumerate((self.title, self.choices, self.action_bar,
                                           self.source_bar, self.origin)):
                 layout.addWidget(widget, row, 0)
             layout.addWidget(self.view_frame, 0, 1, 5, 1)
             layout.addWidget(self.source_options, 5, 0, 1, 2)
+            layout.addWidget(self.qm_display, 6, 0, 1, 2)
+            layout.addWidget(self.qm_mount, 7, 0, 1, 2)
 
     @staticmethod
     def entry_key(entry):
@@ -324,19 +346,57 @@ class MoleculeInspectorPanel(QtWidgets.QWidget):
         batch = [{"label": row["label"], "entry": row} for row in self._entries
                  if row.get("origin") == "library" and row.get("record_id") in ids]
         if len(batch) < 2:
-            self._window.open_ligand_qm([request])
+            self._window.open_ligand_qm([request], self.qm_mount, self._qm_result)
             return
         menu = QtWidgets.QMenu(self)
         individual = menu.addAction("This compound")
         selected = menu.addAction(f"{len(batch)} selected compounds")
         choice = menu.exec(self.qm_button.mapToGlobal(self.qm_button.rect().bottomLeft()))
         if choice == individual:
-            self._window.open_ligand_qm([request])
+            self._window.open_ligand_qm([request], self.qm_mount, self._qm_result)
         elif choice == selected:
-            self._window.open_ligand_qm(batch)
+            self._window.open_ligand_qm(batch, self.qm_mount, self._qm_result)
+
+    def _qm_result(self, request, result):
+        if result["status"] != "completed":
+            return
+        entry = request["entry"]
+        key = self.entry_key(entry)
+        self._qm_results[key] = result
+        if key == self.entry_key(self.choices.currentData()):
+            self.qm_display.show()
+            self.qm_3d.setVisible(self._can_show_qm_3d(entry))
+            if self.qm_display.isChecked():
+                self._show_qm_drawing(True)
+            else:
+                self.qm_display.setChecked(True)
+
+    def _show_qm_drawing(self, visible):
+        if not visible:
+            self.picture_stack.setCurrentWidget(self.picture)
+            return
+        result = self._qm_results[self.entry_key(self.choices.currentData())]
+        try:
+            self.qm_picture.setPixmap(charge_preview(result))
+        except (ValueError, RuntimeError, KeyError, ImportError) as exc:
+            self.qm_picture.setText(f"Could not draw the QM charges. {exc}")
+        self.picture_stack.setCurrentWidget(self.qm_picture)
+
+    def _can_show_qm_3d(self, entry):
+        return (self._paired and self.entry_key(entry) in self._qm_results
+                and entry.get("origin") != "input"
+                and callable(getattr(self._adapter, "set_preview_qm_labels", None)))
 
     def _show_current(self, *_args):
         entry = self.choices.currentData()
+        key = self.entry_key(entry)
+        if key != self._qm_selected_key:
+            self._qm_selected_key = key
+            self.qm_display.setChecked(False)
+            with QtCore.QSignalBlocker(self.qm_3d):
+                self.qm_3d.setChecked(False)
+        self.qm_display.setVisible(key in self._qm_results)
+        self.qm_3d.setVisible(self._can_show_qm_3d(entry))
         self.qm_button.setVisible(bool(entry and entry.get("kind") != "whole"))
         inspection_help = ('Inspect compounds from the selected screening library. The 2D drawing comes from the local input. '
                            '3D uses supplied coordinates or a generated, minimized preview. '
@@ -379,6 +439,7 @@ class MoleculeInspectorPanel(QtWidgets.QWidget):
             self.three_d_message.show()
 
     def _show_3d(self, entry):
+        self.three_d_basis.clear()
         if self._viewer is None or not callable(getattr(self._adapter, 'begin_input_preview', None)):
             raise ValueError('3D inspection requires the embedded PyMOL viewer. The 2D view remains available.')
         if self._window._detached_structure_window is not None or self._window._paired_interaction_window is not None:
@@ -386,10 +447,16 @@ class MoleculeInspectorPanel(QtWidgets.QWidget):
         state = getattr(self._window, 'state', None)
         if state and state.active_job:
             raise ValueError('Wait for the active scientific stage to finish before borrowing its 3D viewer.')
+        charges = None
         if entry['origin'] == 'input':
             path = verify_input(entry)
             key = ('input', str(path), entry['sha256'])
             block = None
+        elif self.qm_3d.isChecked():
+            charges = self._qm_results[self.entry_key(entry)]
+            key = ("qm", charges["geometry_sha256"])
+            block = charges["mol_block"]
+            self.three_d_basis.setText("QM conformer · " + charges["geometry"])
         else:
             identity = self.preview_identity(entry)
             key = ('compound', identity)
@@ -417,6 +484,8 @@ class MoleculeInspectorPanel(QtWidgets.QWidget):
                 result = self._adapter.begin_input_preview(path)
             else:
                 result = self._adapter.begin_compound_preview(block)
+                if charges is not None:
+                    self._adapter.set_preview_qm_labels(charges["atoms"])
             self._preview_object_name = result.get('object_name') if isinstance(result, dict) else None
             self._preview_key = key
             enable_picking = getattr(self._adapter, 'enable_input_preview_picking', None)

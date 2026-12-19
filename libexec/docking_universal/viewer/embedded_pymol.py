@@ -1614,6 +1614,44 @@ class EmbeddedPymolAdapter:
             self.widget.update()
         return self.has_review_residue_labels()
 
+    def set_review_qm_labels(self, ligand, digest, charges):
+        if charges is not None and (
+            self.review_pose != ligand.resolve() or hashlib.sha256(ligand.read_bytes()).hexdigest() != digest
+        ):
+            raise ValueError("The calculated charges belong to different ligand coordinates.")
+        self._set_ligand_qm_labels("du_review_pose", charges)
+
+    def set_preview_qm_labels(self, charges):
+        if self._input_preview is None:
+            raise ValueError("No ligand preview is open.")
+        self._set_ligand_qm_labels(self._input_preview["name"], charges)
+
+    def _set_ligand_qm_labels(self, selection, charges):
+        if charges is None:
+            self.cmd.label(selection, '""')
+            self.cmd.hide("labels", selection)
+            self.widget.update()
+            return
+        visible = self.cmd.get_model(f"{selection} and not elem H").atom
+        labels = {}
+        for row in charges:
+            if row["element"] == "H":
+                continue
+            matches = [a.index for a in visible if a.symbol == row["element"]
+                       and math.dist(a.coord, row["xyz"]) < 0.002]
+            if len(matches) != 1 or matches[0] in labels:
+                raise ValueError("A charge could not be mapped to a unique atom in the 3D ligand.")
+            labels[matches[0]] = row["charge_e"]
+        if len(labels) != len(visible):
+            raise ValueError("The 3D ligand and calculated charges have different atom lists.")
+        self.cmd.set("label_color", pymol_color(Common.ink), selection)
+        self.cmd.set("label_outline_color", pymol_color(Common.background), selection)
+        self.cmd.set("label_size", font_size(18), selection)
+        for index, charge in labels.items():
+            self.cmd.label(f"{selection} and index {int(index)}", repr(f"{charge:+.2f}"))
+        self.cmd.show("labels", selection)
+        self.widget.update()
+
     def set_review_residue_label(self, residue, visible):
         if residue.get('object', 'du_linked_receptor') != 'du_linked_receptor':
             return None

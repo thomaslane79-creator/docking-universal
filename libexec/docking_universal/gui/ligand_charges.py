@@ -1,19 +1,22 @@
 """Explicit, sequential quantum charge calculations for inspected compounds."""
 
+import base64
 import json
+import math
 from pathlib import Path
 import sys
 from uuid import uuid4
 
-from .qt import QtCore, QtWidgets
+from .qt import QtCore, QtGui, QtWidgets
+from ..job_timing import duration_text
 
 
-class LigandChargesDialog(QtWidgets.QDialog):
+class LigandChargesPanel(QtWidgets.QWidget):
+    result_ready = QtCore.pyqtSignal(dict, dict)
+
     def __init__(self, owner, python, receipt_dir, requests):
         super().__init__(owner)
-        self.setWindowTitle("QM charges")
-        self.setAttribute(QtCore.Qt.WidgetAttribute.WA_DeleteOnClose)
-        self.resize(610, 460)
+        self.setObjectName("ligand_qm_panel")
         self.requests = tuple(requests)
         self.results = []
         self.receipt_dir = receipt_dir
@@ -33,33 +36,78 @@ class LigandChargesDialog(QtWidgets.QDialog):
         self.timer.timeout.connect(self._timeout)
         self._timed_out = False
         self._cancelled = False
+        self.busy = False
         self._running = False
+        self.elapsed = QtCore.QElapsedTimer()
+        self.clock = QtCore.QTimer(self)
+        self.clock.setInterval(1000)
+        self.clock.timeout.connect(self._update_elapsed)
 
         layout = QtWidgets.QVBoxLayout(self)
-        self.status = QtWidgets.QLabel("QM calculations can take several minutes per compound.")
+        layout.setContentsMargins(0, 0, 0, 0)
+        self.status = QtWidgets.QLabel()
+        self.status.setTextFormat(QtCore.Qt.TextFormat.PlainText)
         self.status.setWordWrap(True)
         layout.addWidget(self.status)
+        row = QtWidgets.QHBoxLayout()
+        self.progress = QtWidgets.QProgressBar()
+        self.progress.setRange(0, 0)
+        self.progress.setTextVisible(False)
+        self.progress.setAccessibleName("QM calculation in progress")
+        row.addWidget(self.progress, 1)
+        self.time = QtWidgets.QLabel()
+        row.addWidget(self.time)
+        self.cancel = QtWidgets.QPushButton("Stop" if len(self.requests) == 1 else "Stop batch")
+        self.cancel.clicked.connect(self._cancel)
+        row.addWidget(self.cancel)
+        layout.addLayout(row)
+        details_row = QtWidgets.QHBoxLayout()
         self.choices = QtWidgets.QComboBox()
         self.choices.currentIndexChanged.connect(self._show_result)
-        layout.addWidget(self.choices)
+        details_row.addWidget(self.choices, 1)
+        self.choices.setVisible(False)
+        self.details = QtWidgets.QPushButton("Atom charges and details")
+        self.details.setCheckable(True)
+        self.details.setVisible(False)
+        details_row.addWidget(self.details)
+        layout.addLayout(details_row)
         self.output = QtWidgets.QPlainTextEdit()
         self.output.setReadOnly(True)
-        layout.addWidget(self.output, 1)
-        self.cancel = QtWidgets.QPushButton("Stop batch")
-        self.cancel.clicked.connect(self._cancel)
-        layout.addWidget(self.cancel)
+        self.output.setFixedHeight(125)
+        self.output.hide()
+        self.details.toggled.connect(self.output.setVisible)
+        layout.addWidget(self.output)
+
+    def start(self):
+        self.busy = True
+        self.elapsed.start()
+        self._update_elapsed()
+        self.clock.start()
         self._next()
+
+    def _update_elapsed(self):
+        self.time.setText(duration_text(self.elapsed.elapsed() // 1000))
+
 
     def _next(self):
         if self._cancelled or len(self.results) >= len(self.requests):
             failures = sum(row["status"] == "failed" for row in self.results)
             completed = sum(row["status"] == "completed" for row in self.results)
             prefix = "Stopped. " if self._cancelled else ""
-            self.status.setText(
-                f"{prefix}{completed} completed · {failures} failed · "
-                f"{len(self.requests) - completed - failures} stopped or pending."
-            )
-            self.cancel.setText("Close")
+            self.busy = False
+            self.clock.stop()
+            self._update_elapsed()
+            self.progress.hide()
+            self.cancel.hide()
+            if len(self.requests) == 1:
+                result = self.results[0] if self.results else {}
+                message = ("QM charges calculated." if completed else
+                           result.get("message", "QM calculation stopped."))
+            else:
+                message = f"{prefix}QM charges · {completed}/{len(self.requests)} completed"
+                if failures:
+                    message += f" · {failures} failed"
+            self.status.setText(message)
             return
         label = self.requests[len(self.results)]["label"]
         self.status.setText(f"Calculating QM charges for {label} ({len(self.results) + 1}/{len(self.requests)})…")
@@ -107,15 +155,16 @@ class LigandChargesDialog(QtWidgets.QDialog):
             return
         self._running = False
         self.timer.stop()
-        result["label"] = self.requests[len(self.results)]["label"]
+        request = self.requests[len(self.results)]
+        result["label"] = request["label"]
         self.results.append(result)
-        self.choices.addItem(result["label"] + " · " + result["status"])
-        self.choices.setCurrentIndex(self.choices.count() - 1)
-        QtCore.QTimer.singleShot(0, self._advance)
-
-    def _advance(self):
-        self._next()
         self._save()
+        self.choices.addItem(result["label"] + " · " + result["status"])
+        self.choices.setVisible(len(self.requests) > 1)
+        self.details.show()
+        self.choices.setCurrentIndex(self.choices.count() - 1)
+        self.result_ready.emit(request, result)
+        QtCore.QTimer.singleShot(0, self._next)
 
     def _save(self):
         try:
@@ -145,15 +194,76 @@ class LigandChargesDialog(QtWidgets.QDialog):
         )))
 
     def _cancel(self):
-        if not self._running:
-            self.close()
-        else:
-            self._cancelled = True
+        self._cancelled = True
+        self.cancel.setEnabled(False)
+        if self._running:
+            self.status.setText("Stopping the QM calculation…")
             self.process.kill()
 
-    def closeEvent(self, event):
-        if self._running:
-            self._cancel()
-            event.ignore()
-        else:
-            super().closeEvent(event)
+
+# Match the manuscript's diverging point-charge scale.
+_CHARGE_COLORS = ("#9a1634", "#df5043", "#f6ad82", "#f7f7f4", "#97c9e6", "#347cb2", "#173674")
+
+
+def charge_preview(result):
+    """Place manuscript-style charge markers on the prepared 2D ligand drawing."""
+    atoms = result["atoms"]
+    drawing = result["drawing"]
+    if "error" in drawing:
+        raise ValueError(drawing["error"])
+    if len(drawing["centers"]) != len(atoms) or not atoms:
+        raise ValueError("The calculated charges do not match the ligand drawing.")
+    charges = [row["charge_e"] for row in atoms]
+    limit = max(0.1, math.ceil(max(map(abs, charges)) * 10) / 10)
+    palette = [QtGui.QColor(color) for color in _CHARGE_COLORS]
+    stops = len(palette) - 1
+    colors = []
+    for charge in charges:
+        position = (charge / limit + 1) * stops / 2
+        lower = min(int(position), stops - 1)
+        fraction = position - lower
+        lo, hi = palette[lower], palette[lower + 1]
+        colors.append(QtGui.QColor.fromRgbF(*(a + fraction * (b - a)
+                                              for a, b in zip(lo.getRgbF()[:3], hi.getRgbF()[:3]))))
+
+    structure = QtGui.QPixmap()
+    if not structure.loadFromData(base64.b64decode(drawing["png"], validate=True)):
+        raise ValueError("The 2D charge drawing could not be displayed.")
+
+    preview = QtGui.QPixmap(820, 588)
+    preview.fill(QtGui.QColor("white"))
+    painter = QtGui.QPainter(preview)
+    painter.drawPixmap(0, 0, structure)
+    painter.setRenderHint(QtGui.QPainter.RenderHint.Antialiasing)
+    atom_radius = drawing["atom_radius"]
+    center = QtCore.Qt.AlignmentFlag.AlignCenter
+    font = painter.font()
+    font.setBold(True)
+    for atom, (x, y), color in zip(atoms, drawing["centers"], colors):
+        element = atom["element"]
+        radius = atom_radius * (0.84 if element == "H" else 1)
+        bounds = QtCore.QRectF(x - radius, y - radius, 2 * radius, 2 * radius)
+        painter.setPen(QtGui.QPen(QtGui.QColor("#536472"), 1))
+        painter.setBrush(color)
+        painter.drawEllipse(bounds)
+        red, green, blue, _ = color.getRgbF()
+        ink = "white" if 0.21 * red + 0.72 * green + 0.07 * blue < 0.5 else "#212b33"
+        painter.setPen(QtGui.QColor(ink))
+        font.setPixelSize(max(1, int(radius * (0.93 if len(element) == 1 else 0.79))))
+        painter.setFont(font)
+        painter.drawText(bounds, center, element)
+
+    left, right, y = 187, 633, 523
+    scale = QtGui.QLinearGradient(left, y, right, y)
+    for index, color in enumerate(palette):
+        scale.setColorAt(index / stops, color)
+    painter.fillRect(QtCore.QRect(left, y, right - left, 14), QtGui.QBrush(scale))
+    font.setBold(False)
+    font.setPixelSize(25)
+    painter.setFont(font)
+    painter.setPen(QtGui.QColor("#212b33"))
+    painter.drawText(QtCore.QRect(0, 487, 820, 33), center, "QM partial charge (e)")
+    for x, label in ((left, f"−{limit:.2f}"), (410, "0"), (right, f"+{limit:.2f}")):
+        painter.drawText(QtCore.QRect(x - 62, 541, 124, 36), center, label)
+    painter.end()
+    return preview
