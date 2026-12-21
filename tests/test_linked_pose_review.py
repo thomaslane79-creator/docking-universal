@@ -376,24 +376,31 @@ class LinkedIdentityTests(unittest.TestCase):
             view = PoseView(sdf, xml, image, xml, 'Docked pose 3')
             panel.set_pose(view)
             window = InteractionReviewWindow(view, panel, QtWidgets.QWidget(), adapter)
-            window.show()
-            app.processEvents()
-            before = panel.query_image.pixmap().size()
-            self.assertIn('PYR', panel.heading.text())
-            self.assertEqual(panel.heading.accessibleName(), 'PYR · 2D interactions')
-            self.assertIn(panel.heading.accessibleName(), panel.heading.toolTip())
-            # Exercise the drawn diagram's actual mouse route.
-            from docking_universal.gui.qt import QtCore
-            from PyQt6.QtTest import QTest
-            adapter.center_review_ligand.reset_mock()
-            QTest.mouseClick(panel.query_image, QtCore.Qt.MouseButton.LeftButton,
-                             pos=panel.query_image.rect().center())
-            adapter.center_review_ligand.assert_called_once_with(animate=False)
-            adapter.set_contact_residue_visible.assert_not_called()
-            self.assertEqual(panel.query_image.pixmap().size(), before)
-            self.assertFalse('experimental-source' in window.basis.text().lower())
-            window.dispose()
-            window.close()
+            try:
+                window.show()
+                app.processEvents()
+                # Exercise the full label with room for it. Narrow panes use
+                # an abbreviated heading and retain the accessible name.
+                window.splitter.setSizes([640, 440])
+                app.processEvents()
+                panel.fit_diagram()
+                before = panel.query_image.pixmap().size()
+                self.assertIn('PYR', panel.heading.text())
+                self.assertEqual(panel.heading.accessibleName(), 'PYR · 2D interactions')
+                self.assertIn(panel.heading.accessibleName(), panel.heading.toolTip())
+                # Exercise the drawn diagram's actual mouse route.
+                from docking_universal.gui.qt import QtCore
+                from PyQt6.QtTest import QTest
+                adapter.center_review_ligand.reset_mock()
+                QTest.mouseClick(panel.query_image, QtCore.Qt.MouseButton.LeftButton,
+                                 pos=panel.query_image.rect().center())
+                adapter.center_review_ligand.assert_called_once_with(animate=False)
+                adapter.set_contact_residue_visible.assert_not_called()
+                self.assertEqual(panel.query_image.pixmap().size(), before)
+                self.assertFalse('experimental-source' in window.basis.text().lower())
+            finally:
+                window.dispose()
+                window.close()
 
     def test_small_window_zoom_scrolls_without_cropping_source(self):
         from docking_universal.gui.qt import QtWidgets, QtGui

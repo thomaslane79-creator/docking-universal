@@ -43,7 +43,7 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
           DOCKING_UNIVERSAL_TEST_EVIDENCE_BROWSER: '1'
-        run: python -u validation/gui_regression.py --report "${{ runner.temp }}/gui-click-through.json"
+        run: python -X faulthandler -u validation/gui_regression.py --report "${{ runner.temp }}/gui-click-through.json"
       - name: Retain action-level test results
         if: ${{ always() }}
         uses: actions/upload-artifact@v4
