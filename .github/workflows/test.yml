@@ -90,6 +90,40 @@ jobs:
           path: |
             ${{ runner.temp }}/du-native-bootstrap/summary.json
 
+  native-windows-scientific-installer-smoke:
+    name: Native Windows full scientific installer and launch
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+      - name: Install the full app with private dependencies and launch it
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $out = Join-Path $env:RUNNER_TEMP 'du-full-installer'
+          $destination = Join-Path $out 'Clean Windows installation'
+          $env:DOCKING_UNIVERSAL_DESKTOP_DIR = Join-Path $out 'Desktop'
+          New-Item -ItemType Directory -Path $out | Out-Null
+          New-Item -ItemType Directory -Path $env:DOCKING_UNIVERSAL_DESKTOP_DIR | Out-Null
+          $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot\System32\WindowsPowerShell\v1.0"
+          if (Get-Command python,python3,conda -ErrorAction SilentlyContinue) { throw 'The installer inherited Python or Conda.' }
+          & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -ExecutionPolicy Bypass -File .\install-windows.ps1 -Destination $destination -AcceptDevelopmentPreview -PrivateBrowser
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $receipt = Get-Content -LiteralPath (Join-Path $destination 'bootstrap-status.json') -Raw | ConvertFrom-Json
+          if ($receipt.status -ne 'scientific_dependencies_installed' -or $receipt.package_manager.mode -ne 'application_owned') {
+            throw 'The full scientific install did not record private dependencies.'
+          }
+          if (!(Test-Path -LiteralPath (Join-Path $env:DOCKING_UNIVERSAL_DESKTOP_DIR 'Docking Universal.lnk'))) {
+            throw 'The installer did not create the desktop shortcut.'
+          }
+          $app = Join-Path $destination 'app/docking-universal-native.py'
+          $python = Join-Path $destination 'runtimes/host/python.exe'
+          $screenshot = Join-Path $out 'workspace.png'
+          & $python $app desktop --study 'installer-smoke' --create-name 'Fresh Windows scientific install' --screenshot $screenshot
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if ((Get-Item -LiteralPath $screenshot).Length -lt 10000) { throw 'The installed workspace did not render.' }
+          Write-Host 'The full native Windows scientific installation, desktop shortcut and installed application launch passed.'
+
   older-macos-gpu-host-build:
     name: Older macOS candidate host build (not GPU acceptance)
     runs-on: macos-15

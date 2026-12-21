@@ -379,15 +379,22 @@ class LinkedIdentityTests(unittest.TestCase):
             try:
                 window.show()
                 app.processEvents()
-                # Exercise the full label with room for it. Narrow panes use
-                # an abbreviated heading and retain the accessible name.
-                window.splitter.setSizes([640, 440])
+                # Test both heading widths explicitly. Window and splitter
+                # sizes alone do not guarantee the label's width across Qt styles.
+                heading = panel.heading
+                full = 'PYR · 2D interactions'
+                metrics = heading.fontMetrics()
+                heading.setFixedWidth(metrics.horizontalAdvance('2D'))
+                panel.fit_diagram()
+                self.assertEqual(heading.text(), '2D')
+                self.assertEqual(heading.accessibleName(), full)
+                heading.setFixedWidth(metrics.horizontalAdvance(full) + 8)
                 app.processEvents()
                 panel.fit_diagram()
                 before = panel.query_image.pixmap().size()
-                self.assertIn('PYR', panel.heading.text())
-                self.assertEqual(panel.heading.accessibleName(), 'PYR · 2D interactions')
-                self.assertIn(panel.heading.accessibleName(), panel.heading.toolTip())
+                self.assertEqual(heading.text(), full)
+                self.assertEqual(heading.accessibleName(), full)
+                self.assertIn(full, heading.toolTip())
                 # Exercise the drawn diagram's actual mouse route.
                 from docking_universal.gui.qt import QtCore
                 from PyQt6.QtTest import QTest
