@@ -1140,6 +1140,17 @@ def relative_to_study(path, study):
 def receptor_preparation_summary(study):
     """Summarize the observed or protocol-carried receptor preparation path."""
     from docking_universal.services.receptor_model_history import recorded_backend_summary
+    # The GUI control can use a prepared receptor from outside its report root.
+    # Its own protocol identifies the receptor that was actually scored.
+    for path in sorted(study.glob("control/04_redocking/*/*/protocol.json")):
+        protocol = read_json(path)
+        if not isinstance(protocol, dict) or protocol.get("schema_name") != "docking-universal-protocol":
+            continue
+        preparation = protocol.get("receptor_preparation")
+        if isinstance(preparation, dict):
+            recorded = preparation.get("path")
+            if isinstance(recorded, str) and recorded.strip():
+                return recorded
     for receptor in sorted(study.glob("preparation/**/receptor")):
         recorded_backend = recorded_backend_summary(receptor / "ccd_modification_audit.json")
         if recorded_backend:
@@ -1272,6 +1283,7 @@ def write_run_details(study, manifest, compounds, report_dir):
 
 def write_reports(study, manifest, compounds):
     """Write machine-readable and human-readable summaries from retained files."""
+    from docking_universal.services import ligand_similarity
     selected_protocol_type = manifest.get("protocol_type")
     exploratory_protocol_label = {
         LIGAND_GUIDED_EXPLORATORY: "Ligand-guided exploratory protocol; pose-recovery performance was not evaluated",
@@ -1279,6 +1291,8 @@ def write_reports(study, manifest, compounds):
     }.get(selected_protocol_type, "Exploratory study; pose-recovery performance was not evaluated")
     rows = []
     pose_rankings = []
+    docking_score_guides = []
+    from docking_universal import affinity_reference, recovery_report, score_guidance
     protocol = read_json(Path(str(manifest.get('approved_protocol',''))).expanduser()) or {}
     related_control = protocol.get('related_site_control') or manifest.get('related_site_control') or {}
     if related_control:
@@ -1297,6 +1311,8 @@ def write_reports(study, manifest, compounds):
             try: return float(row.get('best_energy_kcal_per_mol','inf'))
             except (ValueError,TypeError): return float('inf')
         best = min(clusters,key=energy_key) if clusters else {}
+        if best.get("best_energy_kcal_per_mol") not in ("", None):
+            docking_score_guides.append(score_guidance.energy_guide(retained_screen_manifest.get("engine") or engine))
         failure = compound_dir / "failure.json"
         if compound.get("run_status"):
             status = compound["run_status"]
@@ -1317,6 +1333,7 @@ def write_reports(study, manifest, compounds):
             "top_cluster_id": best.get('cluster_id',''),
             "scoring_function": scoring_function_label(retained_screen_manifest.get('engine') or engine),
             "warning": warning,
+            "ligand_warning": ligand_similarity.warning_text(retained_screen_manifest.get("ligand_similarity")),
         })
     report_dir = study / "report"
     report_dir.mkdir(exist_ok=True)
@@ -1334,8 +1351,17 @@ def write_reports(study, manifest, compounds):
     execution_context = retained_runtime_context(manifest.get('scientific_software'))
     report = {**manifest, "execution_context": execution_context, "receptor_preparation": preparation_summary,
               "receptor_modification_warning": removal_warning, "compounds": rows}
+    from docking_universal.services import pose_recovery
     if pose_rankings:
         report["site_pose_rankings"] = pose_rankings
+    confidence = pose_recovery.report_rows(report, study)
+    confidence_note = recovery_report.introduction(report, confidence)
+    if confidence:
+        report["pose_recovery"] = {
+            "version": pose_recovery.VERSION, "interpretation": confidence_note,
+            "by_site": [{k: v for k, v in row.items() if k not in ("version", "pairs", "families")}
+                        for row in confidence],
+        }
     (report_dir / "study_summary.json").write_text(json.dumps(report, indent=2) + "\n")
 
     lines = [
@@ -1347,6 +1373,11 @@ def write_reports(study, manifest, compounds):
         "## Receptor preparation", "",
         f"{preparation_summary}. PDBFixer is used only after strict Meeko rejects the filtered receptor.", "",
     ]
+    if confidence_note:
+        lines += ["## " + pose_recovery.CONTEXT_TITLE, "", confidence_note, ""]
+        calibration_sources = pose_recovery.calibration_references(pose_recovery.panels_for(confidence))
+        if calibration_sources:
+            lines += [" · ".join(f"[{title}]({url})" for title, url in calibration_sources), ""]
     if removal_warning:
         lines += [f"> **Receptor-model warning:** {removal_warning}", ""]
     measured_control = related_control.get('result_summary') or {}
@@ -1383,21 +1414,70 @@ def write_reports(study, manifest, compounds):
         link = f"../compounds/{row['compound_id']}/pose_analysis/representative_browser.pse"
         display = f"[{row['compound_name']}]({link})" if row["status"] == "COMPLETED" else row["compound_name"]
         lines.append(markdown_row([display,*display_row[1:]]))
+    similarity_rows = ligand_similarity.report_rows(rows)
+    similarity_html = ""
+    if similarity_rows:
+        lines += ["", "## " + ligand_similarity.HEADING, "", ligand_similarity.GUIDANCE,
+                  "", "| Compound | Experimental ligand |", "| --- | --- |"]
+        lines.extend(markdown_row(row) for row in similarity_rows)
+        similarity_html = (f"<h2>{ligand_similarity.HEADING}</h2><p>{ligand_similarity.GUIDANCE}</p><ul>"
+                           + "".join(f"<li><strong>{html.escape(name)}</strong> · {html.escape(note)}</li>"
+                                     for name, note in similarity_rows) + "</ul>")
     ranking_table = []
+    affinity_html = ""
     if pose_rankings:
         ranking_header = ["Compound", "Site", "Ranking method", "Rank", "Pose", "Source", "GNINA CNNscore"]
+        gnina_affinity, boltz_affinity = affinity_reference.available_predictions(pose_rankings)
+        if gnina_affinity:
+            ranking_header.append("GNINA predicted pK")
+        if boltz_affinity:
+            ranking_header.append("Boltz-2 predicted pIC50 (site)")
         for group in pose_rankings:
             label = POSE_RANKING_LABELS.get(group["method"], group["method"])
             if group.get("status") == "fallback":
                 label += " fallback"
             for pose in group.get("representatives") or [{}]:
-                ranking_table.append([
+                row = [
                     group["compound"], group["site"], label, pose.get("rank", "—"), pose.get("pose", "—"),
                     {"boltz2": "Boltz-2", "vina": "Vina", "gnina": "GNINA"}.get(pose.get("source"), "—"),
                     f"{pose['cnnscore']:.5f}" if "cnnscore" in pose else "—",
-                ])
-        lines += ["", "## Pose ranking", "", markdown_row(ranking_header), "| --- | ---: | --- | ---: | ---: | --- | ---: |"]
+                ]
+                if gnina_affinity:
+                    pk = pose.get("cnnaffinity_pk")
+                    row.append(f"{pk:.2f}" if pk is not None else "—")
+                if boltz_affinity:
+                    pic50 = affinity_reference.boltz_pic50(group)
+                    row.append(f"{pic50:.2f}" if pic50 is not None and pose.get("rank") == 1 else "—")
+                ranking_table.append(row)
+        lines += ["", "## Pose ranking", "", markdown_row(ranking_header), markdown_row(["---"] * len(ranking_header))]
         lines.extend(markdown_row(row) for row in ranking_table)
+        if gnina_affinity or boltz_affinity:
+            notes = [note for available, note in ((gnina_affinity, affinity_reference.GNINA_NOTE),
+                                                  (boltz_affinity, affinity_reference.BOLTZ_NOTE)) if available]
+            lines += ["", *notes, "", affinity_reference.PILOT_NOTES, "",
+                      f"[{affinity_reference.PUBLICATION}]({affinity_reference.PUBLICATION_URL})"]
+            affinity_html = "".join(f"<p>{html.escape(note)}</p>" for note in notes)
+            affinity_html += f"<p>{affinity_reference.pilot_markup()}</p>"
+    if confidence:
+        lines += ["", "## " + pose_recovery.HEADING, "", markdown_row(pose_recovery.HEADERS),
+                  "| --- | --- | --- | --- | --- |"]
+        lines.extend(markdown_row(pose_recovery.columns(row)) for row in confidence)
+    detector = (manifest.get("pocket_detection") or protocol.get("pocket_detection") or {}).get("engine")
+    guides = [detector, *score_guidance.ranking_guides(pose_rankings)]
+    if similarity_rows:
+        guides.append("similarity")
+    if measured_control.get("lowest_energy_kcal_per_mol") is not None:
+        guides.append(score_guidance.energy_guide(measured_control.get("engine") or engine))
+    guides.extend(docking_score_guides)
+    score_notes = [score_guidance.GUIDES[key] for key in dict.fromkeys(guides) if key in score_guidance.GUIDES]
+    score_notes_html = ""
+    score_link_html = ""
+    if score_notes:
+        lines += ["", "## Score interpretation and sources", "",
+                  "\n\n".join(note.markdown() for note in score_notes), ""]
+        score_notes_html = '<h2 id="score-sources">Score interpretation and sources</h2>' + "".join(
+            f"<p>{note.markup()}</p>" for note in score_notes)
+        score_link_html = '<p><a href="#score-sources">Explain reported scores</a></p>'
     lines += ["", "## Interpretation", "", "Docking scores are ranking outputs, not measured binding free energies. Cluster and seed support describe convergence of the configured search. They do not establish biological activity or prospective pose correctness.", ""]
     markdown = "\n".join(lines)
     (report_dir / "study_report.md").write_text(markdown)
@@ -1429,13 +1509,16 @@ def write_reports(study, manifest, compounds):
             + ' kcal/mol; RMSD of that pose: ' + html.escape(str(measured_control.get('lowest_energy_pose_rmsd_angstrom', 'not recorded')))
             + ' Å; closest RMSD: ' + html.escape(str(measured_control.get('lowest_rmsd_angstrom', 'not recorded')))
             + ' Å.' + (' Other selected sites or receptor states remain exploratory.' if related_control.get('untested_box_labels') or related_control.get('untested_receptor_states') else '') + '</p>')
+    confidence_intro = (f"<h2>{pose_recovery.CONTEXT_TITLE}</h2><p>{html.escape(confidence_note)}"
+                        f"{recovery_report.calibration_links(pose_recovery.panels_for(confidence))}</p>"
+                        if confidence_note else "")
     document = f"""<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width">
 <title>{html.escape(manifest['study_name'])}</title><style>body{{font:16px system-ui;max-width:1100px;margin:3rem auto;padding:0 1rem;color:#18202a}}table{{border-collapse:collapse;width:100%}}th,td{{border:1px solid #ccd3da;padding:.55rem;text-align:left}}th{{background:#eef3f6}}code{{background:#eef3f6;padding:.15rem .3rem}}.note{{border-left:4px solid #b87900;padding:.8rem;background:#fff6df}}</style></head>
 <body><h1>{html.escape(manifest['study_name'])}</h1><p>Scientific status: <code>{manifest['study_status']}</code><br>Completion status: <code>{manifest.get('completion_status','UNKNOWN')}</code></p>
 <div class="note">{warning_html or 'Target-specific protocol gate passed. This remains computational evidence, not experimental validation.'}</div>
-<h2>Receptor preparation</h2><p>{html.escape(preparation_summary)}. PDBFixer is used only after strict Meeko rejects the filtered receptor.</p>
+{confidence_intro}<h2>Receptor preparation</h2><p>{html.escape(preparation_summary)}. PDBFixer is used only after strict Meeko rejects the filtered receptor.</p>
 <h2>Reproducibility across systems</h2><p>{html.escape(DOCKING_REPRODUCIBILITY_NOTICE)}</p><p>{html.escape(format_runtime_context(execution_context))}</p>
-{configured_html}{control_html}<h2>Compound summary</h2><table><thead><tr>{''.join(f'<th>{html.escape(field)}</th>' for field in overview[0])}</tr></thead><tbody>{html_rows}</tbody></table>{ranking_html}
+{configured_html}{control_html}<h2>Compound summary</h2>{score_link_html}<table><thead><tr>{''.join(f'<th>{html.escape(field)}</th>' for field in overview[0])}</tr></thead><tbody>{html_rows}</tbody></table>{similarity_html}{ranking_html}{affinity_html}{recovery_report.html_table(confidence)}{score_notes_html}
 <h2>Scientific limits</h2><p>Scores are ranking outputs. Pose clustering and seed support describe search convergence and require structural and experimental interpretation.</p></body></html>"""
     (report_dir / "index.html").write_text(document)
     write_run_details(study, manifest, compounds, report_dir)

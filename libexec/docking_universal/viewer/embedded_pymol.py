@@ -334,6 +334,8 @@ class EmbeddedPymolAdapter:
         self._hidden_source_box: str | None = None
         self._hidden_redundant_boxes: list[str] = []
         self._visible_associated_object_names: set[str] = set()
+        self._receptor_surface_signature = None
+        self._receptor_surface_view = None
         self._ligand_surface_visible = False
         self._ligand_qm_source = None
         self._input_preview = None
@@ -819,6 +821,8 @@ class EmbeddedPymolAdapter:
         if self._obstruction_highlight:
             self.clear_obstruction_highlight()
         self.cmd.load(str(session), partial=0)
+        self._receptor_surface_signature = None
+        self._receptor_surface_view = None
         # A saved PyMOL session can restore its own mouse bindings, including
         # atom selection. Reapply the embedded viewer's deliberate picking mode.
         self.cmd.button('single_left', 'none',
@@ -1093,7 +1097,9 @@ class EmbeddedPymolAdapter:
         transparency = Surface.receptor_transparency_in_pose_review if signature and signature[2] else 0
         if ligand_visible:
             transparency = Surface.receptor_transparency_with_ligand
-        self.cmd.set('transparency', transparency, RECEPTOR_SURFACE)
+        if not math.isclose(self.cmd.get_setting_float('transparency', RECEPTOR_SURFACE),
+                            transparency, abs_tol=1e-6):
+            self.cmd.set('transparency', transparency, RECEPTOR_SURFACE)
 
     def show_receptor_surface(self, manifest, *, mode, geometry=None, linked=False):
         """Overlay the verified molecular surface without moving the view."""
@@ -1114,10 +1120,13 @@ class EmbeddedPymolAdapter:
                 geometry[f'size_{axis}'] = max(12.0, b - a + 8.0)
         camera = self.cmd.get_view()
         signature = manifest['pqr_sha256'], manifest['grid_sha256'], linked
+        focus = tuple(float(geometry[f'{field}_{axis}']) for field in ('center', 'size') for axis in 'xyz') if geometry else None
         try:
             objects = self.cmd.get_names('objects')
-            if (getattr(self, '_receptor_surface_signature', None) != signature
-                    or any(name not in objects for name in (RECEPTOR_SURFACE, RECEPTOR_FIELD, RECEPTOR_RAMP))):
+            new_surface = (self._receptor_surface_signature != signature
+                           or any(name not in objects for name in (RECEPTOR_SURFACE, RECEPTOR_FIELD, RECEPTOR_RAMP)))
+            if new_surface:
+                self._receptor_surface_signature = self._receptor_surface_view = None
                 for name in (RECEPTOR_SURFACE, RECEPTOR_FIELD, RECEPTOR_RAMP, RECEPTOR_SURFACE_ANCHORS):
                     self.cmd.delete(name)
                 self.cmd.load(manifest['pqr'], RECEPTOR_SURFACE, zoom=0)
@@ -1141,35 +1150,42 @@ class EmbeddedPymolAdapter:
                 self.cmd.disable(RECEPTOR_RAMP)
                 self.cmd.disable(RECEPTOR_FIELD)
                 self.cmd.set('surface_quality', 2, RECEPTOR_SURFACE)
-                self._receptor_surface_signature = signature
-            if mode == 'combined':
-                self.cmd.set('surface_color', -1, RECEPTOR_SURFACE)
+                self.cmd.set('surface_carve_cutoff', 3.0, RECEPTOR_SURFACE)
+                # The combined view uses atom colors. The potential view
+                # overrides them with the ramp, without changing the mesh.
                 self.cmd.color(RECEPTOR_RAMP, RECEPTOR_SURFACE)
                 self.cmd.color(pymol_color(Surface.hydrophobic),
                                f'{RECEPTOR_SURFACE} and resn {HYDROPHOBIC_RESIDUES}')
-            else:
-                self.cmd.set('surface_color', RECEPTOR_RAMP, RECEPTOR_SURFACE)
-            self._focus_receptor_surface(geometry)
+                self._receptor_surface_signature = signature
+            previous = self._receptor_surface_view
+            if previous is None or previous[0] != focus:
+                self._focus_receptor_surface(focus)
+            if previous is None or previous[1] != mode:
+                self.cmd.set('surface_color', -1 if mode == 'combined' else RECEPTOR_RAMP, RECEPTOR_SURFACE)
             self._set_receptor_surface_transparency(any(
                 name == QM_LIGAND_SURFACE or name.startswith(LIGAND_SURFACE_PREFIX)
                 for name in self.cmd.get_names('objects', enabled_only=1)
             ))
-            self.cmd.show('surface', RECEPTOR_SURFACE)
-            self.cmd.rebuild(RECEPTOR_SURFACE)
+            if new_surface:
+                self.cmd.show('surface', RECEPTOR_SURFACE)
+            if previous is None or previous[0] != focus:
+                self.cmd.rebuild(RECEPTOR_SURFACE)
             self.cmd.enable(RECEPTOR_SURFACE)
+            self._receptor_surface_view = (focus, mode)
         except Exception as exc:
+            self._receptor_surface_signature = self._receptor_surface_view = None
             self.hide_receptor_surface()
             raise ValueError(str(exc)) from exc
         finally:
             self.cmd.set_view(camera)
             self.widget.update()
 
-    def _focus_receptor_surface(self, geometry):
+    def _focus_receptor_surface(self, focus):
         self.cmd.delete(RECEPTOR_SURFACE_ANCHORS)
         selection = ''
-        if geometry:
-            center = [float(geometry[f'center_{axis}']) for axis in 'xyz']
-            radius = [float(geometry[f'size_{axis}']) * .5 for axis in 'xyz']
+        if focus:
+            center = focus[:3]
+            radius = [size * .5 for size in focus[3:]]
             atoms = self.cmd.get_model(RECEPTOR_SURFACE).atom
             indices = [atom.index for atom in atoms if all(
                 abs(position - origin) <= width + 2.0 for position, origin, width in zip(atom.coord, center, radius)
@@ -1179,7 +1195,6 @@ class EmbeddedPymolAdapter:
                 self.cmd.disable(RECEPTOR_SURFACE_ANCHORS)
                 selection = RECEPTOR_SURFACE_ANCHORS
         self.cmd.set('surface_carve_selection', selection, RECEPTOR_SURFACE)
-        self.cmd.set('surface_carve_cutoff', 3.0, RECEPTOR_SURFACE)
 
     def hide_receptor_surface(self):
         if RECEPTOR_SURFACE in self.cmd.get_names('objects'):
@@ -1364,6 +1379,7 @@ class EmbeddedPymolAdapter:
         self._linked_receptor_hash = snapshot["linked_hash"]
         self.review_pose = snapshot["review_pose"]
         self._receptor_surface_signature = snapshot.get("surface_signature")
+        self._receptor_surface_view = None
         self._ligand_surface_visible = snapshot.get("ligand_surface_visible", False)
         self._ligand_qm_source = snapshot.get("ligand_qm_source")
         self._obstruction_highlight = snapshot["obstruction"]

@@ -74,6 +74,15 @@ performed by this review step. See [tested behavior and limits](preparation-revi
 docking location. During review you can select one or more regions, including
 sites elsewhere supported by related structures or optional pocket prediction.
 
+When distinct regions have experimental ligand evidence, the desktop
+suggests them together and identifies an example ligand for each. It ranks
+input or matching-protein observations ahead of homolog evidence, then shows
+the best retained protein alignment within an evidence level. Choose
+**Dock both** to approve both regions, or **Review sites** to inspect and
+adjust the selection. **Select all experimental sites** restores the suggested
+set before approval. The method and engine settings apply to each approved
+site. In Results Review, **Best pose per site** shows each site's leading pose.
+
 Choose **Selected bound ligand** for its experimental site. Optionally enable
 **Also run P2Rank to look for other pockets?** and leave the detector
 at **P2Rank** to explore alternatives on the prepared receptor with the ligand
@@ -405,7 +414,61 @@ In Results Review, select a cluster in the pocket you want to compare and choose
 
 **Try template-guided placement…** is an experimental analysis for a selected Vina pose. It looks for a chemically distinct deposited ligand already retained for the same pocket that contacts the study receptor and fits the approved box. The template picker ranks the fraction of both ligands covered by the shared scaffold. A candidate scaffold must contain at least 12 heavy atoms and cover at least 60% of each molecule. Atom identity, formal charge, bond order, complete rings and assigned stereochemistry constrain the match.
 
+The picker identifies excluded **exact matches** to the prepared ligand. A different stereochemical or charge state with the same normalized connectivity gets a separate exclusion label. **Very high similarity** means the shared scaffold covers at least 90% of each ligand or their Morgan fingerprint Tanimoto score reaches 0.80 (radius 2, 2,048 bits, neutralized parent without stereochemistry). Identical heavy-atom connections with different bond orders also receive a warning. These flags highlight when a known pose may strongly influence the result. They do not change template ranking or establish binding.
+
 Choose a template to generate eight query conformers fitted to the shared scaffold and refine them locally on the retained rigid receptor with Vina. The analysis checks box containment, protein proximity, severe overlaps, and scaffold displacement. It saves the best passing pose by local Vina energy, the selected independent pose, the template and the provenance record together in the study analyses folder.
+
+### Screen a compound library against several receptors
+
+Open **Study → Batch screening queue**. Check one or more receptor studies,
+then choose a protocol for each. Select a row to see its structure, chains,
+recorded receptor changes, and saved protocol details. **Set up a new protocol**
+opens a separate study using the retained source coordinates or the prepared
+coordinates if those are the only ones saved. The batch draft stays available
+while you review and approve the new study.
+
+Use **Related saved receptors** to narrow the local list, or **Search public
+PDB…** to look up related entries by protein sequence. The public search asks
+before sending the sequence. Choosing a PDB result opens a new study for
+normal review.
+
+Read the shared ligand library, select compounds, choose a results folder,
+and preview the batch. Approve exploratory screening if the preview includes
+exploratory protocols. Queueing creates one job per selected receptor and compound.
+
+The queue runs one job at a time by default and shows each job's progress and
+outcome. In the Queue tab, **Run two CPU docking jobs at a time** lets Vina jobs
+from different receptor studies overlap. Each job uses one CPU thread and any
+GNINA rescoring also runs on the CPU. Jobs from the same study and other
+engines run one at a time.
+Each job uses that receptor's finalized protocol and writes its results into a
+separate subfolder. Select a completed job and choose **Open results** to review
+its poses and contacts in the receptor study.
+**Stop selected job** removes a waiting job from execution or cancels the active
+job while retaining available outputs. Select a stopped or failed job and click
+**Retry** to queue another attempt with the same approved protocol, compound and
+ranking method. Each attempt has its own row and output folder. If the original
+approval is no longer valid, review the protocol before submitting a new job.
+**Pause after running jobs** lets active jobs finish and keeps the other
+entries waiting. When Docking Universal
+reopens, use **Resume queue** to start the remaining entries.
+
+### Recognizing known ligands in a virtual screen
+
+When the selected protocol contains experimental ligand chemistry, screening
+checks each submitted docking parent after salt removal. It compares the input
+reference and retained PDB ligands with direct evidence in the screened boxes.
+The check runs locally, independently of the engine or template placement.
+The marked status in Results Review and the experimental ligand table in
+screening and full-study reports identify the reference and matching criterion.
+The same thresholds apply as in the template picker. Exact identity uses the
+recorded charge, bond orders and stereochemistry. Close analogues may share a
+binding mode but can have very different affinities.
+
+Warnings never remove compounds or change their scores. An unmarked compound
+could have no suitable reference data. The screen manifest records the checked
+references, matching evidence and any comparison issues. Older screens without
+these checks cannot establish novelty.
 
 ### Reading the cluster plots and linked views
 
@@ -470,6 +533,27 @@ For multi-record SDF libraries, compound labels always come from each individual
 Each compound section also includes a compact 3D snapshot figure for up to the three lowest-energy distinct cluster representatives. The snapshots are labeled by energy rank, cluster ID, and the selected engine's score, with red/blue/gold borders matching the A/B cluster figure. They supplement rather than replace the overlaid A/B comparison and the chemically typed 2D interaction diagrams. When only one cluster exists, only its lowest-energy representative is shown at a readable size.
 
 Report pagination is content-driven rather than one-artifact-per-page. Compound snapshot figures, compact interaction diagrams, and ranked tables flow into available page space while each figure/caption unit remains intact. This reduces avoidable blank space without shrinking tables below the approved readable typography or violating standard margins.
+
+### Reading pose confidence
+
+In **Results review**, choose a screened compound. The first estimate is for
+the leading pose. The second is the chance that at least one of the listed
+poses matches, including the first. Numbers next to the shortlist are pose
+IDs in rank order. Sorting the table leaves that order unchanged. The dot
+marks the estimate and the line marks its 95% confidence interval on a scale
+from 0% to 100%.
+
+The benchmark used known binders. A match required a physically valid pose
+within 2 Å heavy-atom RMSD of the experimental ligand. A high estimate cannot
+establish binding or predict affinity. The intervals describe uncertainty in
+the estimated rate for similar cases. Results on new targets can differ.
+
+The preliminary estimates cover Vina rescored by GNINA, with or without
+Boltz-2, for P2Rank's first pocket or an input ligand site. Control redocking
+uses the measured RMSD. Reports give the benchmark context once at the
+beginning and list the estimates with the pose rankings. Re-export an older
+report to include them when the saved study has sufficient ranking data.
+See the [calibration notes](../validation/pose_recovery/README.md) for details.
 
 ### Heavy-atom RMSD and chemical-state mapping
 

@@ -6,7 +6,7 @@ This component owns presentation only, with no workflow or settings callbacks.
 """
 from html import escape
 
-from .qt import QtCore, QtWidgets
+from .qt import QtCore, QtGui, QtWidgets
 
 
 class ExplanationWindow(QtWidgets.QDialog):
@@ -20,24 +20,35 @@ class ExplanationWindow(QtWidgets.QDialog):
         layout = QtWidgets.QVBoxLayout(self)
         self.content = QtWidgets.QTextBrowser()
         self.content.setObjectName('explanation_content')
+        self.content.setOpenLinks(False)
         self.content.setOpenExternalLinks(False)
+        self.content.anchorClicked.connect(self._open_reference)
         self._content_text = None
+        self._reference_urls = ()
         layout.addWidget(self.content, 1)
         buttons = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Close)
         buttons.rejected.connect(self.close)
         layout.addWidget(buttons)
 
-    def set_content(self, text):
+    def set_content(self, text, *, reference=None, references=()):
         text = str(text)
-        if text == self._content_text:
+        links = (*references, reference) if reference else tuple(references)
+        if (text, links) == self._content_text:
             return  # Passive refreshes must not reset the reader's scroll position.
         scroll = self.content.verticalScrollBar().value()
-        self._content_text = text
+        self._content_text = text, links
+        self._reference_urls = tuple(QtCore.QUrl(url) for _title, url in links)
         # File names and deposited metadata are data, not markup or links.
         paragraphs = ''.join('<p>' + escape(part).replace('\n', '<br>') + '</p>'
                              for part in text.split('\n\n'))
+        for title, url in links:
+            paragraphs += f'<p><a href="{escape(url, quote=True)}">{escape(title)}</a></p>'
         self.content.setHtml('<h2>' + escape(self.windowTitle()) + '</h2>' + paragraphs)
         self.content.verticalScrollBar().setValue(scroll)
+
+    def _open_reference(self, url):
+        if url in self._reference_urls and url.scheme() == "https":
+            QtGui.QDesktopServices.openUrl(url)
 
 
 class ExplanationLabel(QtWidgets.QLabel):
@@ -84,13 +95,16 @@ class ExplanationLabel(QtWidgets.QLabel):
             return
         super().keyPressEvent(event)
 
+    def create_explanation_window(self, parent):
+        return ExplanationWindow(self.explanation_title, parent)
+
     def show_explanation(self, _link=None):
         if not self.details_text:
             return
         owner = self.window()
         if self.explanation_window is None:
             parent = owner if owner.isModal() else self
-            self.explanation_window = ExplanationWindow(self.explanation_title, parent)
+            self.explanation_window = self.create_explanation_window(parent)
         self.explanation_window.set_content(self.details_text)
         if owner.isModal():
             self.explanation_window.open()

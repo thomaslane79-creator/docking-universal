@@ -13,6 +13,7 @@ import xml.etree.ElementTree as ET
 from docking_universal_bundle import resolve_locked_path, sha256
 from docking_universal_region import parse_box_config
 from ..plip_sites import select_binding_site
+from ..score_guidance import GUIDES, energy_guide
 from ..sdf_io import read_sdf, sdf_writer, write_pdb
 from .evidence_interactions import evidence_inputs, materialize_inputs
 from .pose_interactions import _set_ligand_pdb_info, _write_complex, read_pose_inventory
@@ -473,6 +474,7 @@ def run_comparison(request, output, scripts):
         "", "Both reference checks use the pose that supplied the reference score. PLIP compares unique"
         " residue and interaction-type pairs on the selected receptor, including hydrophobic contacts.",
         "Docking scores are model estimates and do not establish measured binding affinity.",
+        "", GUIDES[energy_guide(request.get("engine"))].markdown(),
         *([f"\nRMSD method — {rmsd_method}"] if rmsd_method else []),
         *([f"\nRMSD details — {rmsd_error}"] if rmsd_error else []),
         *([f"\nPLIP details — {contact_error}"] if contact_error else []),
@@ -616,6 +618,7 @@ def run_reference_panel(request, output, scripts):
         "The reference range uses the lowest docking score that recovers each ligand's experimental pose.",
         "The cluster scores use the docking engine's energy values. Pose confidence is a separate score.",
         "Use the known-binder scores for context. Measuring a new ligand's binding still requires an assay.",
+        "", GUIDES[energy_guide(request.get("engine"))].markdown(),
     ))
     details = [f"- {_cell(row['label'])} — {_cell(row['detail'])}" for row in references if row.get("detail")]
     if details:

@@ -9,6 +9,8 @@ from .qt import QtCore, QtWidgets
 from .protocol_help import INLINE_HELP, SETTINGS_HELP, settings_guide_html
 from .docking_methods import DOCKING_ENGINES, POSE_RANKING_METHODS, SCREENING_ENGINES, MethodChooser
 from .explanations import ExplanationLabel, ExplanationWindow
+from .score_help import ScoreHelp, mark_score
+from ..score_guidance import energy_guide
 from .navigation_table import enable_table_sorting, numeric_cell
 from ..reproducibility import DOCKING_REPRODUCIBILITY_NOTICE
 
@@ -456,6 +458,11 @@ class StudySetupPanel(QtWidgets.QWidget):
         self._form.setRowVisible(self.molecule_preview_slot, not reuse)
         self._form.setRowVisible(self.site_mode, not control and not reuse)
         self._form.setRowVisible(self.site_guidance_note, not reuse)
+        self.site_guidance_note.set_content(
+            "The deposited reference ligand identifies the first site to review. You can approve one or more regions."
+            if control else "Starting point only. Review and approve one or more docking regions.",
+            self.site_guidance_note.details_text,
+        )
         self._form.setRowVisible(self.predict_with_ligand, ligand_site)
         prediction = not related_only and (not ligand_site or self.predict_with_ligand.isChecked())
         self._form.setRowVisible(self.pocket_engine, not reuse and prediction)
@@ -618,7 +625,7 @@ class PreparationProgressPanel(QtWidgets.QWidget):
         super().__init__(parent)
         self.setObjectName("preparation_progress_panel")
         layout = QtWidgets.QVBoxLayout(self)
-        self.heading = QtWidgets.QLabel("Prepare receptor and detect candidate sites")
+        self.heading = QtWidgets.QLabel("Prepare the receptor and gather site evidence")
         self.heading.setStyleSheet("font-size: 16px; font-weight: 700;")
         self.status = QtWidgets.QLabel("Preparation has not started.")
         self.status.setWordWrap(True)
@@ -676,9 +683,11 @@ class ProtocolFinalizationPanel(QtWidgets.QWidget):
         super().__init__(parent)
         self.setObjectName("protocol_finalization_panel")
         form = QtWidgets.QFormLayout(self)
+        form.setFormAlignment(QtCore.Qt.AlignmentFlag.AlignTop)
         self._settings_guide = None
         self._control_mode = False
         self._awaiting_preparation = False
+        self._reviewing_control = False
         self.introduction = QtWidgets.QLabel('Save a reusable protocol; this does not dock ligands now.')
         self.introduction.setWordWrap(True)
         self.change_sites_button = QtWidgets.QPushButton('Change approved docking sites')
@@ -731,10 +740,12 @@ class ProtocolFinalizationPanel(QtWidgets.QWidget):
         self.help_buttons = {}
         self.inline_explanations = {}
         self._field_rows = {}
-        settings_grid = QtWidgets.QGridLayout()
+        self.settings_fields = QtWidgets.QWidget()
+        settings_grid = QtWidgets.QGridLayout(self.settings_fields)
+        settings_grid.setContentsMargins(0, 0, 0, 0)
         settings_grid.setColumnStretch(2, 1)
         settings_grid.setHorizontalSpacing(20)
-        form.addRow(settings_grid)
+        form.addRow(self.settings_fields)
         for key, widget in (('output_directory', output_row), ('engine', self.engine), ('ph', self.ph),
                             ('conformers', self.conformers), ('seeds', self.seeds), ('base_seed', self.base_seed),
                             ('exhaustiveness', self.exhaustiveness), ('modes', self.modes), ('energy_range', self.energy_range),
@@ -776,7 +787,9 @@ class ProtocolFinalizationPanel(QtWidgets.QWidget):
         for field in (self.conformers, self.seeds, self.modes,self.ad4_runs):
             field.valueChanged.connect(self._update_workload_hint)
         self._update_workload_hint()
-        approval_help = QtWidgets.QHBoxLayout()
+        self.approval_controls = QtWidgets.QWidget()
+        approval_help = QtWidgets.QHBoxLayout(self.approval_controls)
+        approval_help.setContentsMargins(0, 0, 0, 0)
         approval_help.addWidget(self.approval)
         approval_help.addWidget(self._help_button('approval'))
         approval_explanation = QtWidgets.QLabel(INLINE_HELP['approval'])
@@ -786,10 +799,71 @@ class ProtocolFinalizationPanel(QtWidgets.QWidget):
         self.inline_explanations['approval'] = approval_explanation
         self.approval.setToolTip(SETTINGS_HELP['approval'][1])
         self.approval.setAccessibleDescription(SETTINGS_HELP['approval'][2])
-        form.addRow(approval_help); form.addRow(self.finalize_button); form.addRow(actions); form.addRow(self.status)
+        form.addRow(self.approval_controls); form.addRow(self.finalize_button)
+        self.control_evidence = QtWidgets.QWidget()
+        self.control_evidence.setSizePolicy(QtWidgets.QSizePolicy.Policy.Preferred, QtWidgets.QSizePolicy.Policy.Maximum)
+        evidence = QtWidgets.QVBoxLayout(self.control_evidence)
+        evidence.setContentsMargins(0, 0, 0, 0)
+        self.control_seeds_label = QtWidgets.QLabel('Pose recovery by seed')
+        evidence.addWidget(self.control_seeds_label)
+        self.control_seed_table = QtWidgets.QTableWidget(0, 4)
+        self.control_seed_table.setObjectName('control_seed_recovery_table')
+        self.control_seed_table.setHorizontalHeaderLabels((
+            'Seed', 'First pose RMSD (Å)', 'Best sampled RMSD (Å)', 'First pose score (kcal/mol)',
+        ))
+        self.control_seed_table.setToolTip(
+            'RMSD is measured against the deposited pose. Best sampled RMSD can come from a different pose than the first-ranked score.')
+        self.control_seed_table.setEditTriggers(QtWidgets.QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.control_seed_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectionBehavior.SelectRows)
+        self.control_seed_table.horizontalHeader().setSectionResizeMode(QtWidgets.QHeaderView.ResizeMode.Stretch)
+        enable_table_sorting(self.control_seed_table)
+        self.control_score_help = ScoreHelp(self)
+        self.control_score_help.connect_table(self.control_seed_table)
+        evidence.addWidget(self.control_seed_table)
+        self.control_contact_actions = QtWidgets.QWidget()
+        contact_actions = QtWidgets.QHBoxLayout(self.control_contact_actions)
+        contact_actions.setContentsMargins(0, 0, 0, 0)
+        self.control_experimental_contacts = QtWidgets.QPushButton('Inspect deposited contacts…')
+        self.control_docked_contacts = QtWidgets.QPushButton('Inspect lowest-energy pose contacts…')
+        for button in (self.control_experimental_contacts, self.control_docked_contacts):
+            contact_actions.addWidget(button)
+        contact_actions.addStretch(1)
+        evidence.addWidget(self.control_contact_actions)
+        self._seed_rows = ()
+        self.control_evidence.hide()
+        form.addRow(self.control_evidence)
+        form.addRow(actions); form.addRow(self.status)
+        self.continue_screening_button = QtWidgets.QPushButton('Continue to screening')
+        self.continue_screening_button.setObjectName('continue_screening_after_control')
+        self.continue_screening_button.hide()
+        form.addRow(self.continue_screening_button)
         output_button.clicked.connect(self.chooseOutputRequested); self.finalize_button.clicked.connect(self.finalizeRequested); self.open_report_button.clicked.connect(self.openReportRequested); self.open_bundle_button.clicked.connect(self.openBundleRequested); self.approval.toggled.connect(self.approvalChanged)
         self.engine.currentIndexChanged.connect(self._update_engine_fields)
         self._update_engine_fields()
+
+    def set_control_evidence(self, rows, *, engine=None, experimental_contacts=False, docked_contacts=False):
+        table = self.control_seed_table
+        if (rows, engine) != self._seed_rows:
+            self._seed_rows = rows, engine
+            sorted_rows = table.isSortingEnabled()
+            table.setSortingEnabled(False)
+            table.setRowCount(len(rows))
+            for index, row in enumerate(rows):
+                for column, value in enumerate(row):
+                    label = '—' if value is None else f'{value:.0f}' if column == 0 else f'{value:.2f}'
+                    item = numeric_cell(value, label)
+                    if column == 3:
+                        mark_score(item, energy_guide(engine), table, value)
+                    table.setItem(index, column, item)
+            table.setSortingEnabled(sorted_rows)
+            table.setFixedHeight(table.horizontalHeader().sizeHint().height()
+                                 + table.verticalHeader().defaultSectionSize() * min(len(rows), 6) + 4)
+        table.setVisible(bool(rows))
+        self.control_seeds_label.setVisible(bool(rows))
+        self.control_experimental_contacts.setVisible(experimental_contacts)
+        self.control_docked_contacts.setVisible(docked_contacts)
+        self.control_contact_actions.setVisible(bool(experimental_contacts or docked_contacts))
+        self.control_evidence.setVisible(bool(rows or experimental_contacts or docked_contacts))
 
     def _update_engine_fields(self):
         is_ad4=self.engine.currentData()=='adgpu'
@@ -797,25 +871,29 @@ class ProtocolFinalizationPanel(QtWidgets.QWidget):
             if key.startswith('ad4_') or key in ('exhaustiveness','modes','energy_range'):
                 visible=is_ad4 if key.startswith('ad4_') else not is_ad4
                 for widget in widgets:widget.setVisible(visible)
-        if self._control_mode or self._awaiting_preparation:
+        if self._control_mode or self._awaiting_preparation or self._reviewing_control:
             for widgets in self._field_rows.values():
                 for widget in widgets: widget.hide()
         self._update_workload_hint()
 
-    def set_control_mode(self, active, description="", *, awaiting_preparation=False):
-        """Show the explicit control launch in stage four, after site approval."""
+    def set_control_mode(self, active, description="", *, awaiting_preparation=False, reviewing_control=False):
+        """Present the control launch or its completed result in stage four."""
         self._control_mode = bool(active)
         self._awaiting_preparation = awaiting_preparation
-        show_settings = not (active or awaiting_preparation)
+        self._reviewing_control = reviewing_control
+        show_settings = not (active or awaiting_preparation or reviewing_control)
+        self.settings_fields.setVisible(show_settings)
+        self.approval_controls.setVisible(show_settings)
         for widgets in self._field_rows.values():
             for widget in widgets: widget.setVisible(show_settings)
         for widget in (self.approval, self.help_buttons['approval'],
                        self.inline_explanations['approval'], self.guide_button, self.workload_hint):
             widget.setVisible(show_settings)
-        self.finalize_button.setVisible(not awaiting_preparation)
+        self.finalize_button.setVisible(not awaiting_preparation and not reviewing_control)
+        self.continue_screening_button.setVisible(reviewing_control)
         self.introduction.setText(
             "Prepare the receptor using the reviewed docking regions. Protocol settings become available after preparation."
-            if awaiting_preparation else description if active else
+            if awaiting_preparation else description if active or reviewing_control else
             'Save a reusable protocol; this does not dock ligands now.')
         self.finalize_button.setText("Run reviewed known-ligand control" if active else "Create reusable protocol and report")
         if show_settings:
@@ -1016,12 +1094,13 @@ class ScreeningSetupPanel(QtWidgets.QWidget):
                  'Unchecked: continue other compounds and keep successful results; failures are still reported.'),
                 ('approval', self.approval,
                  'A control may cover only some selected sites. Untested regions and receptor states remain exploratory. Authorization does not validate hits or binding affinity.')):
-            form.addRow(widget)
             note = ExplanationLabel(brief[key], widget.text(), explanation)
             note.setObjectName('screening_explain_' + key)
             note.setWordWrap(True)
-            form.addRow(note)
             self.inline_explanations[key] = note
+            if key != 'approval':
+                form.addRow(widget)
+                form.addRow(note)
             widget.setToolTip(explanation)
             widget.setAccessibleDescription(explanation)
         # Authorization is shown only after the workload identifies an
@@ -1035,7 +1114,17 @@ class ScreeningSetupPanel(QtWidgets.QWidget):
         self.reproducibility_notice.setObjectName('screening_reproducibility_notice')
         self.reproducibility_notice.setWordWrap(True)
         form.addRow(self.reproducibility_notice)
-        for widget in (self.preview_button, self.run_button, self.status): form.addRow(widget)
+        self.action_footer = QtWidgets.QWidget()
+        footer = QtWidgets.QVBoxLayout(self.action_footer)
+        footer.setContentsMargins(0, 0, 0, 0)
+        footer.addWidget(self.status)
+        footer.addWidget(self.approval)
+        footer.addWidget(self.inline_explanations['approval'])
+        actions = QtWidgets.QHBoxLayout()
+        actions.addWidget(self.preview_button)
+        actions.addWidget(self.run_button)
+        footer.addLayout(actions)
+        form.addRow(self.action_footer)
         file_button.clicked.connect(self.chooseFileRequested); directory_button.clicked.connect(self.chooseDirectoryRequested); output_button.clicked.connect(self.chooseOutputRequested); self.preview_button.clicked.connect(self.previewRequested); self.run_button.clicked.connect(self.runRequested); self.approval.toggled.connect(self.approvalChanged)
         self.ligands.textChanged.connect(self.inputsChanged); self.output.textChanged.connect(self.inputsChanged); self.analysis.currentIndexChanged.connect(self.inputsChanged); self.representatives.valueChanged.connect(self.inputsChanged); self.cluster_rmsd.valueChanged.connect(self.inputsChanged)
         self.cpu.currentIndexChanged.connect(self._cpu_mode_changed)

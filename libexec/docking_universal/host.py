@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import sys
 import threading
 from pathlib import Path
 from typing import IO, Any
@@ -76,6 +77,8 @@ class CommandDispatcher:
         "start_pose_interaction",
         "cancel_active_job", "stop_pdb_evidence_search",
         "import_protocol_bundle",
+        "batch_screening_enqueue", "batch_screening_stop", "batch_screening_retry", "batch_screening_pause",
+        "batch_screening_create_receptor", "batch_screening_parallelism", "batch_screening_stop_running",
     }
 
     def __init__(
@@ -94,6 +97,12 @@ class CommandDispatcher:
             ProtocolWorkflowRunner(controller, preparation_executable)
             if preparation_executable is not None else None
         )
+        self.batch_queue = None
+        self._batch_stop = threading.Event()
+        self._batch_thread = None
+        if self.workflow_runner:
+            from .services.batch_screening import BatchScreeningQueue
+            self.batch_queue = BatchScreeningQueue(controller.store, self.workflow_runner, self._launch_batch_screen)
 
     def dispatch(self, command: Command) -> Response:
         if command.session_id != self.session_id:
@@ -112,10 +121,98 @@ class CommandDispatcher:
             return response
 
     def shutdown(self) -> None:
+        self._batch_stop.set()
+        if self._batch_thread:
+            self._batch_thread.join(timeout=2)
         if self.workflow_runner is not None:
             self.workflow_runner.shutdown()
 
-    def _apply(self, command: Command) -> Response:
+    def _launch_batch_screen(self, study_id, payload, request_id, revision, *, active_studies, parallel_cpu):
+        command = Command(study_id, self.session_id, request_id, "start_screening", payload, revision)
+        return self._apply(command, parallel_batch_studies=active_studies, parallel_batch_cpu=parallel_cpu).result
+
+    def start_batch_worker(self) -> None:
+        if self.batch_queue is None or self._batch_thread is not None:
+            return
+
+        def work():
+            while not self._batch_stop.wait(.75):
+                with self._lock:
+                    if self._batch_stop.is_set():
+                        break
+                    try:
+                        self.batch_queue.tick()
+                    except (OSError, ValueError, RuntimeError) as exc:
+                        self.batch_queue.paused = True
+                        self.batch_queue.error = str(exc)
+                        print(f"Batch screening queue paused: {exc}", file=sys.stderr, flush=True)
+                        break
+
+        self._batch_thread = threading.Thread(target=work, name="du-batch-screening", daemon=True)
+        self._batch_thread.start()
+
+    def _batch_command(self, command):
+        queue = self.batch_queue
+        if queue is None:
+            raise ValueError("Batch screening requires a configured scientific host.")
+        operation = command.operation
+        payload = command.payload
+        if operation == "batch_screening_sources":
+            return {"sources": queue.sources()}
+        if operation == "batch_screening_search_receptors":
+            from .services.batch_receptors import search_related
+            study_id = payload.get("study_id")
+            if set(payload) != {"study_id"} or not isinstance(study_id, str):
+                raise ValueError("Select a receptor before searching for related structures.")
+            return {"entries": search_related(self.controller.store, study_id)}
+        if operation == "batch_screening_create_receptor":
+            from .services.batch_receptors import create_draft
+            return {"study_id": create_draft(self.controller, payload, command.request_id)}
+        if operation == "batch_screening_plan":
+            return {"plan": queue.plan(payload)}
+        if operation == "batch_screening_enqueue":
+            return {"batch": queue.enqueue(payload, command.request_id)}
+        if operation == "batch_screening_stop":
+            queue.stop(payload.get("job_id"))
+        if operation == "batch_screening_stop_running":
+            if payload:
+                raise ValueError("Stopping the running batch jobs does not take additional options.")
+            queue.stop_running_for_exit()
+        if operation == "batch_screening_retry":
+            job_id = payload.get("job_id")
+            if set(payload) != {"job_id"} or not isinstance(job_id, str):
+                raise ValueError("Select a stopped or failed job to retry.")
+            retry = queue.retry(job_id, command.request_id)
+            return {"attempt": retry["attempt"], "queue": queue.status()}
+        if operation == "batch_screening_parallelism":
+            enabled = payload.get("parallel_cpu")
+            if set(payload) != {"parallel_cpu"} or type(enabled) is not bool:
+                raise ValueError("Choose whether to run eligible batch jobs together.")
+            queue.parallel_cpu = enabled
+        if operation == "batch_screening_pause":
+            paused = payload.get("paused")
+            if type(paused) is not bool:
+                raise ValueError("Choose whether to pause or resume the queue.")
+            queue.status()  # Restore saved queue state before applying a new decision.
+            queue.paused = paused
+            if not paused and self._batch_thread and not self._batch_thread.is_alive():
+                self._batch_thread = None
+                queue.error = None
+                self.start_batch_worker()
+        return {"queue": queue.status()}
+
+    def _apply(self, command: Command, *, parallel_batch_studies=frozenset(), parallel_batch_cpu=False) -> Response:
+        if command.operation in {
+            "batch_screening_sources", "batch_screening_plan", "batch_screening_enqueue",
+            "batch_screening_status", "batch_screening_stop", "batch_screening_retry", "batch_screening_pause",
+            "batch_screening_search_receptors", "batch_screening_create_receptor", "batch_screening_parallelism",
+            "batch_screening_stop_running",
+        }:
+            try:
+                result = self._batch_command(command)
+            except OSError as exc:
+                raise RuntimeError(f"Batch screening could not load the requested data: {exc}") from exc
+            return Response(command.request_id, "applied", result=result)
         if self.workflow_guard is not None:
             self.workflow_guard(command, self.controller)
         if command.operation == "create_study":
@@ -323,6 +420,7 @@ class CommandDispatcher:
             result = self.workflow_runner.start_screening(
                 command.study_id, command.payload,
                 request_id=command.request_id, expected_revision=command.expected_revision,
+                parallel_batch_studies=parallel_batch_studies, parallel_batch_cpu=parallel_batch_cpu,
             )
             state = self.controller.get_study(command.study_id)
             return Response(command.request_id, "applied", state.revision, result)
@@ -469,6 +567,7 @@ def reconcile_interrupted_jobs(store: JsonStudyStore) -> int:
 
 def serve_json_lines(dispatcher: CommandDispatcher, input_stream: IO[str], output_stream: IO[str]) -> None:
     """Reserve stdout for one JSON response per input command."""
+    dispatcher.start_batch_worker()
     for line in input_stream:
         try:
             if len(line.encode("utf-8")) > 1_000_000:

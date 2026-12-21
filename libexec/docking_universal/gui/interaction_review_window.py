@@ -7,6 +7,7 @@ from .explanations import ExplanationLabel
 from .cluster_contacts import ContactTypeControls
 from .ligand_charges import ChargePreview, qm_surface_key
 from .receptor_surface import ReceptorSurfaceControl
+from .results_review import ContactMeasurementsPanel
 
 
 class InteractionReviewWindow(QtWidgets.QDialog):
@@ -26,6 +27,11 @@ class InteractionReviewWindow(QtWidgets.QDialog):
         title = QtWidgets.QLabel(view.label)
         title.setWordWrap(True)
         bar.addWidget(title, 1)
+        self._measurement_dialog = None
+        measurements = QtWidgets.QPushButton('Contact measurements…')
+        measurements.setEnabled(view.interactions.is_file())
+        measurements.clicked.connect(self.show_contact_measurements)
+        bar.addWidget(measurements)
         self.save_image = save_image_button(self, [
             ('3D PyMOL view', lambda: viewer.isVisible(),
              lambda: pymol_export(viewer, {'label': view.label,
@@ -337,6 +343,27 @@ class InteractionReviewWindow(QtWidgets.QDialog):
         return [(action.text(), self._contact_styles[kind][1])
                 for kind, action in self.contact_type_actions.items() if action.isChecked()]
 
+    def show_contact_measurements(self):
+        if self._measurement_dialog is not None:
+            self._measurement_dialog.show()
+            self._measurement_dialog.raise_()
+            return
+        dialog = QtWidgets.QDialog(self)
+        dialog.setWindowTitle('PLIP contact measurements')
+        dialog.resize(660, 400)
+        self._measurement_dialog = dialog
+        layout = QtWidgets.QVBoxLayout(dialog)
+        measurements = ContactMeasurementsPanel(
+            dialog, protected_paths=lambda: (self.view.ligand, self.view.receptor, self.view.diagram, self.view.interactions))
+        measurements.set_report(self.view.interactions, self.view.label, pose=self.view.ligand)
+        measurements.residueActivated.connect(self.clicked_residue)
+        measurements.exportSaved.connect(lambda path: self.status.setText(f'Saved {path}'))
+        layout.addWidget(measurements)
+        close = QtWidgets.QPushButton('Close')
+        close.clicked.connect(dialog.close)
+        layout.addWidget(close, 0, QtCore.Qt.AlignmentFlag.AlignRight)
+        dialog.show()
+
     def clicked_residue(self, residue):
         if self._compare_clicked_rotamer(residue):
             return
@@ -461,6 +488,8 @@ class InteractionReviewWindow(QtWidgets.QDialog):
         self.qm_3d_key.setVisible(visible)
 
     def dispose(self):
+        if self._measurement_dialog is not None:
+            self._measurement_dialog.close()
         if self.surface is not None:
             self.surface.stop()
             self.surface.reset()

@@ -2,24 +2,29 @@
 
 from __future__ import annotations
 
+import csv
 import json
+import math
 import re
 import subprocess
 import tempfile
 import threading
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+from io import StringIO
 from pathlib import Path
 
 from ..runtime_inventory import discover_poseedit_runtime
 from ..application import setup_restart_blocker
+from ..stage_feedback import control_recovery_evidence, validated_control_scope
 from ..state import JsonStudyStore, StudyState
+from ..score_guidance import GUIDES, energy_guide
 
 try:
     from .qt import QtCore, QtGui, QtWidgets
     from .session import ActiveStudySession
-    from .results_review import ResultsReviewPanel
-    from .results_model import ResultsReviewModel
+    from .results_review import ContactMeasurementsPanel, ResultsReviewPanel, save_results_export
+    from .results_model import ResultsReviewModel, screen_manifest, site_display_name
     from .results_controller import ResultsReviewController
     from .workflow_panels import (
         PreparationProgressPanel, ProtocolFinalizationPanel, ScreeningSetupPanel,
@@ -34,6 +39,8 @@ try:
     from .receptor_surface import ReceptorSurfaceControl
     from .navigation_table import NavigationTable, enable_table_sorting, numeric_cell
     from .decision_dialog import DecisionDialog
+    from .explanations import ExplanationLabel
+    from .score_help import ScoreHelp, mark_score, set_header_score_help, set_ranking_score_header
     from .linked_pose_review import LinkedPosePanel, pose_view, control_view, write_comparison_report
     from .cluster_contacts import ClusterContactControls
     from .image_export import ImageExport, save_image_button, pymol_export, diagram_export, export_dialog
@@ -101,6 +108,7 @@ def _failure_summary(state, job) -> str:
 if QtWidgets is not None:
     class StudyWindow(QtWidgets.QMainWindow):
         studySwitchRequested = QtCore.pyqtSignal(str)
+        screeningResultRequested = QtCore.pyqtSignal(str, str)
         pocketApprovalFinished = QtCore.pyqtSignal(object)
         def _send_windows_back(self) -> None:
             """Lower all visible application windows before handing focus to PyMOL."""
@@ -133,10 +141,13 @@ if QtWidgets is not None:
         """Multiple instances present the same store; none owns scientific state."""
 
         WORKFLOW_RAIL_MINIMUM_WIDTH = 200
+        COMPACT_WORKSPACE_MAX_WIDTH = 1440
+        COMPACT_WORKFLOW_WIDTH = 168
 
         def __init__(
             self, store: JsonStudyStore, study_id: str, *, settings=None,
             host_client=None, viewer_coordinator=None, viewer_widget=None, session=None,
+            initial_screening_compound=None,
         ):
             super().__init__()
             self.store = store
@@ -157,6 +168,8 @@ if QtWidgets is not None:
             )
             self.viewer_coordinator = viewer_coordinator
             self.viewer_widget = viewer_widget
+            self._compact_workspace = False
+            self._pose_split_adjusted = False
             self._input_preview_dialog = None
             self._draft_reference_sha256 = None
             self._retained_setup_signature = None
@@ -171,6 +184,7 @@ if QtWidgets is not None:
             self._current_interaction_diagram = None
             self._interaction_source_pixmap = None
             self._applying_session_selection = False
+            self._initial_screening_compound = initial_screening_compound
             self._workflow_phase = None
             self.poseedit_runtime = discover_poseedit_runtime()
             self.results_model = ResultsReviewModel()
@@ -183,7 +197,7 @@ if QtWidgets is not None:
             self._workspace_handle = None
             self.resize(1725, 970)
             self._fit_workspace_to_display(available)
-            self._default_workflow_width = max(self.WORKFLOW_RAIL_MINIMUM_WIDTH, round(self.width() * .173))
+            self._default_workflow_width = min(248, max(self.WORKFLOW_RAIL_MINIMUM_WIDTH, round(self.width() * .16)))
             self._default_evidence_width = max(320, round(self.width() * .239))
             self._build()
             self._apply_runtime_capabilities()
@@ -196,6 +210,8 @@ if QtWidgets is not None:
             self.session.studyChanged.connect(self._schedule_session_refresh)
             self.session.viewerChanged.connect(self._apply_session_viewer_state)
             self.refresh()
+            if initial_screening_compound is not None and not self._focus_screening_compound(initial_screening_compound):
+                self.statusBar().showMessage('The saved compound result for this job is unavailable.', 8000)
             self.workspace_controller.restore_layout()
             self._fit_workspace_to_display()
             # The review panel starts in the right-hand stack. A saved dock
@@ -501,6 +517,9 @@ if QtWidgets is not None:
                 self.pose_split.setStretchFactor(0, 2)
                 self.pose_split.setStretchFactor(1, 1)
                 self.pose_split.setSizes([760, 440])
+                self.pose_split.installEventFilter(self)
+                self.pose_split.splitterMoved.connect(self._remember_pose_split_adjustment)
+                self.linked_pose_panel.installEventFilter(self)
                 self.linked_pose_panel.hide()
                 self.linked_pose_panel.ligandActivated.connect(self._center_linked_pose_view)
                 self.linked_pose_panel.query_image.residueActivated.connect(self._center_linked_residue)
@@ -510,7 +529,12 @@ if QtWidgets is not None:
                 self.linked_pose_panel.detach_button.clicked.connect(
                     lambda: self._open_interaction_review(self.linked_pose_panel.query))
                 self.linked_pose_panel.detach_button.setText("Open 2D/3D…")
-                self.live_layout.addWidget(self.pose_split, 1)
+                self.result_canvas_split = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
+                self.result_canvas_split.setObjectName('structure_contact_splitter')
+                self.result_canvas_split.setChildrenCollapsible(False)
+                self.pose_split.setMinimumHeight(190)
+                self.result_canvas_split.addWidget(self.pose_split)
+                self.live_layout.addWidget(self.result_canvas_split, 1)
                 self.show_2d_interactions = QtWidgets.QCheckBox('Show 2D interactions')
                 self.show_2d_interactions.setChecked(True)
                 self.show_2d_interactions.setToolTip('Hide the 2D panel to browse structures without starting new PLIP calculations.')
@@ -521,7 +545,7 @@ if QtWidgets is not None:
                 pose_controls_layout.setContentsMargins(0, 0, 0, 0)
                 pose_options_row = QtWidgets.QHBoxLayout()
                 pose_options_row.addWidget(self.show_2d_interactions)
-                plip_row = QtWidgets.QHBoxLayout()
+                self.pose_calculation_actions = QtWidgets.QHBoxLayout()
                 self.auto_plip_main = QtWidgets.QCheckBox('Automatically calculate PLIP interactions')
                 self.auto_plip_main.setChecked(getattr(self, '_auto_plip_enabled', True))
                 self.auto_plip_main.setToolTip('Uncheck to show saved PLIP results only. A running calculation is not stopped.')
@@ -533,10 +557,16 @@ if QtWidgets is not None:
                 self.batch_plip_main.clicked.connect(self._toggle_cluster_plip_batch)
                 pose_options_row.addWidget(self.auto_plip_main)
                 pose_options_row.addStretch()
+                self.show_result_display_options = QtWidgets.QToolButton()
+                self.show_result_display_options.setText('3D display options')
+                self.show_result_display_options.setCheckable(True)
+                self.show_result_display_options.setToolButtonStyle(QtCore.Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+                self.show_result_display_options.setArrowType(QtCore.Qt.ArrowType.RightArrow)
+                pose_options_row.addWidget(self.show_result_display_options)
                 pose_controls_layout.addLayout(pose_options_row)
-                plip_row.addWidget(self.calculate_plip_main)
-                plip_row.addWidget(self.batch_plip_main)
-                pose_controls_layout.addLayout(plip_row)
+                self.pose_calculation_actions.addWidget(self.calculate_plip_main)
+                self.pose_calculation_actions.addWidget(self.batch_plip_main)
+                pose_controls_layout.addLayout(self.pose_calculation_actions)
                 self.batch_plip_status = QtWidgets.QLabel()
                 self.batch_plip_status.setWordWrap(True)
                 self.batch_plip_status.hide()
@@ -546,7 +576,28 @@ if QtWidgets is not None:
                 self.batch_plip_progress.hide()
                 pose_controls_layout.addWidget(self.batch_plip_progress)
                 self.cluster_contact_controls = ClusterContactControls(getattr(self.viewer_coordinator, 'adapter', None))
-                pose_controls_layout.addWidget(self.cluster_contact_controls)
+                self.result_display_options = QtWidgets.QWidget()
+                display_options_layout = QtWidgets.QVBoxLayout(self.result_display_options)
+                display_options_layout.setContentsMargins(0, 0, 0, 0)
+                display_options_layout.addWidget(self.cluster_contact_controls)
+                self.result_display_options.hide()
+                self.show_result_display_options.toggled.connect(self.result_display_options.setVisible)
+                self.show_result_display_options.toggled.connect(lambda expanded: self.show_result_display_options.setArrowType(
+                    QtCore.Qt.ArrowType.DownArrow if expanded else QtCore.Qt.ArrowType.RightArrow))
+                self.inline_contacts = ContactMeasurementsPanel(compact=True, protected_paths=self._protected_image_sources)
+                self.inline_contacts.setObjectName('selected_pose_contact_measurements')
+                self.inline_contacts.residueActivated.connect(self._center_result_contact)
+                self.inline_contacts.exportSaved.connect(lambda path: self.statusBar().showMessage(f'Saved {path}', 8000))
+                self.inline_contacts.hide()
+                self.result_canvas_split.addWidget(self.inline_contacts)
+                contact_handle = self.result_canvas_split.handle(1)
+                contact_handle.setAccessibleName('Resize the contact table')
+                contact_handle.setToolTip('Drag to give more room to the contact table or the structure views.')
+                self.result_canvas_split.setStretchFactor(0, 1)
+                self.result_canvas_split.setStretchFactor(1, 0)
+                self.result_canvas_split.splitterMoved.connect(lambda *_: self.settings.setValue(
+                    'review/contact_height', self.inline_contacts.height()))
+                pose_controls_layout.addWidget(self.result_display_options)
                 self.live_layout.addWidget(self.pose_review_controls)
                 self.review_tabs.addTab(self.live_page, "Interactive structure")
             else:
@@ -761,6 +812,7 @@ if QtWidgets is not None:
             self.artifacts_action = self._add_auxiliary_dock_action(
                 "Study files", self.reports_dock, QtCore.Qt.DockWidgetArea.BottomDockWidgetArea,
             )
+            self.score_help = ScoreHelp(self)
             self.pocket_evidence_panel = PocketEvidencePanel()
             self.pocket_score_plot = PocketScorePlot(top_count=5, include_experimental=False, include_selected=False)
             self.pocket_score_scroll = QtWidgets.QScrollArea()
@@ -793,6 +845,37 @@ if QtWidgets is not None:
             self.full_pocket_graph_button.clicked.connect(self.show_full_pocket_graph)
             graph_actions.addWidget(self.full_pocket_graph_button)
             graph_layout.addLayout(graph_actions)
+            self.select_experimental_sites = QtWidgets.QCheckBox('Select all experimental sites')
+            self.select_experimental_sites.setObjectName('select_all_experimental_sites')
+            self.select_experimental_sites.setToolTip(
+                'Select regions with retained experimental ligand evidence. Approve your selection to use these regions.'
+            )
+            self.select_experimental_sites.clicked.connect(self._toggle_experimental_sites)
+            self.select_experimental_sites.hide()
+            graph_layout.addWidget(self.select_experimental_sites)
+            self.pocket_choice_help = ExplanationLabel(
+                'Choosing one or more sites',
+                'Choosing docking sites and reading pose confidence',
+                'To choose a site, look for a deposited or aligned experimental ligand and check '
+                'that the search box covers its binding region. Use P2Rank rank to prioritize predicted '
+                'pockets when experimental evidence is limited.\n\n'
+                'If the evidence favors one site, start there. If several distinct sites have '
+                'credible evidence and the target site is uncertain, searching each separately '
+                'keeps those alternatives available and takes more compute. Review the leading poses '
+                'and interactions separately for each pocket.\n\n'
+                'Pose confidence is available after docking when the method and site have a matching '
+                'calibration. A site without an estimate may still have experimental support.\n\n'
+                'First pose and Any of top 3 describe pose recovery at an individual site, assuming '
+                'the compound binds there. They do not estimate which pocket is correct. Keep confidence '
+                'estimates per site instead of adding them or using them alone to rank sites.',
+            )
+            self.pocket_choice_help.setObjectName('pocket_choice_help')
+            graph_help = QtWidgets.QHBoxLayout()
+            graph_help.addWidget(self.pocket_choice_help, 1)
+            self.pocket_score_help = self.score_help.button(
+                'Explain score…', lambda: self.pocket_score_plot.detector.lower())
+            graph_help.addWidget(self.pocket_score_help)
+            graph_layout.addLayout(graph_help)
             self.pocket_score_plot.candidateActivated.connect(self._select_plotted_candidate)
             self.full_pocket_graph_dialog = QtWidgets.QDialog(self, QtCore.Qt.WindowType.Window)
             self.full_pocket_graph_dialog.setWindowTitle('All docking-site scores')
@@ -804,6 +887,9 @@ if QtWidgets is not None:
             self.full_pocket_score_plot = PocketScorePlot()
             full_scroll.setWidget(self.full_pocket_score_plot)
             full_layout.addWidget(full_scroll, 1)
+            self.full_pocket_score_help = self.score_help.button(
+                'Explain score…', lambda: self.full_pocket_score_plot.detector.lower())
+            full_layout.addWidget(self.full_pocket_score_help, alignment=QtCore.Qt.AlignmentFlag.AlignLeft)
             close_graph = QtWidgets.QDialogButtonBox(QtWidgets.QDialogButtonBox.StandardButton.Close)
             close_graph.rejected.connect(self.full_pocket_graph_dialog.hide)
             full_layout.addWidget(close_graph)
@@ -972,6 +1058,10 @@ if QtWidgets is not None:
                 lambda: self.detect_bound_ligands(quiet=True)
                 if self.study_pathway.currentData() == "control" else None
             )
+            self.input_pdb.textChanged.connect(self._update_draft_setup_cue)
+            self.output_directory.textChanged.connect(self._update_draft_setup_cue)
+            self.study_pathway.currentIndexChanged.connect(self._update_draft_setup_cue)
+            self.ligand_resname.currentIndexChanged.connect(self._update_draft_setup_cue)
             panel.detectLigandsRequested.connect(self.detect_bound_ligands)
             panel.reviewModelChangesRequested.connect(self.review_receptor_changes)
             panel.chooseOutputRequested.connect(self.choose_output_directory)
@@ -998,6 +1088,9 @@ if QtWidgets is not None:
                 setattr(self, window_name, getattr(panel, panel_name))
             panel.chooseOutputRequested.connect(self.choose_final_output_directory)
             panel.finalizeRequested.connect(self.start_protocol_finalization)
+            panel.continue_screening_button.clicked.connect(self._continue_after_control)
+            panel.control_experimental_contacts.clicked.connect(lambda: self._inspect_control_contacts())
+            panel.control_docked_contacts.clicked.connect(lambda: self._inspect_control_contacts(docked=True))
             self._add_report_menu(self.open_final_report_button, self.open_final_report)
             panel.openBundleRequested.connect(self.open_bundle_location)
             panel.approvalChanged.connect(self.refresh)
@@ -1041,12 +1134,15 @@ if QtWidgets is not None:
             panel = self.results_review_panel
             panel.set_viewer_presentation(embedded=self.viewer_widget is not None)
             panel.qm_button.clicked.connect(self._calculate_result_qm)
+            panel.export_ranked_poses_button.clicked.connect(self._export_ranked_poses)
             # Compatibility aliases keep the existing scientific controller
             # methods stable while the presentation component is extracted.
             self.results_session_status = panel.session_status
             self.screening_results = panel.screening_results
             self.cluster_comparison = panel.cluster_comparison
             self.cluster_comparison.itemSelectionChanged.connect(self._cluster_comparison_selected)
+            panel.site_filter.currentIndexChanged.connect(self._result_site_filter_changed)
+            self.cluster_comparison.model().layoutChanged.connect(self._apply_result_site_filter)
             self.poseedit_runtime_status = panel.renderer_status
             self.pose_review_mode = panel.review_mode
             self.pose_cluster_filter = panel.cluster_filter
@@ -1090,6 +1186,14 @@ if QtWidgets is not None:
             )
             self.interaction_zoom.currentIndexChanged.connect(self._interaction_zoom_changed)
             self.pose_results.itemSelectionChanged.connect(self._expanded_pose_selection_changed)
+            for confidence_table in (self.cluster_comparison, self.pose_results):
+                confidence_table.itemClicked.connect(panel.pose_recovery.explain_item)
+                confidence_table.itemActivated.connect(panel.pose_recovery.explain_item)
+                confidence_table.horizontalHeader().explanationRequested.connect(self.score_help.show_ranking)
+            for score_table in (self.screening_results, self.cluster_comparison, self.pose_results):
+                self.score_help.connect_table(score_table)
+            self.pose_results.itemClicked.connect(self._explain_predicted_affinity)
+            self.pose_results.itemActivated.connect(self._explain_predicted_affinity)
             self._add_report_menu(self.open_screen_report_button, self.open_screening_report)
             self._add_study_report_choices(self.open_screen_report_button.menu())
             self.dock_more_button.clicked.connect(self._dock_more_compounds)
@@ -1116,6 +1220,9 @@ if QtWidgets is not None:
                     and event.type() == QtCore.QEvent.Type.Resize):
                 QtCore.QTimer.singleShot(0, self._fit_pocket_evidence_height)
             linked_panel = getattr(self, 'linked_pose_panel', None)
+            if ((watched is getattr(self, 'pose_split', None) and event.type() == QtCore.QEvent.Type.Resize)
+                    or (watched is linked_panel and event.type() == QtCore.QEvent.Type.Show)):
+                QtCore.QTimer.singleShot(0, self._fit_default_pose_split)
             if linked_panel is not None and watched is linked_panel.detach_button:
                 if event.type() == QtCore.QEvent.Type.Show:
                     self.open_interaction_diagram_button.hide()
@@ -1170,6 +1277,10 @@ if QtWidgets is not None:
             self.open_study_action.setObjectName("open_study_action")
             self.new_study_action.triggered.connect(lambda: self._choose_another_study("create"))
             self.open_study_action.triggered.connect(lambda: self._choose_another_study("open"))
+            self._batch_screening_dialog = None
+            batch_queue = menu.addAction("Batch screening queue…")
+            batch_queue.setObjectName("open_batch_screening_queue")
+            batch_queue.triggered.connect(self._show_batch_screening_queue)
             self.restart_setup_action = menu.addAction('Restart study setup…')
             self.restart_setup_action.triggered.connect(self.restart_study_setup)
             self.discard_study_action = menu.addAction('Remove unsaved study…')
@@ -1460,6 +1571,10 @@ if QtWidgets is not None:
                     if reference_panel:
                         summary.document().setBaseUrl(QtCore.QUrl.fromLocalFile(str(directory) + "/"))
                     summary.setMarkdown(report.read_text(encoding="utf-8"))
+                    sources = {url for guide in GUIDES.values() for _label, url in guide.sources}
+                    summary.setOpenLinks(False)
+                    summary.anchorClicked.connect(lambda url: QtGui.QDesktopServices.openUrl(url)
+                                                  if url.toString() in sources else None)
                     layout.addWidget(summary)
                     folder = QtWidgets.QPushButton("Open analysis folder", dialog)
                     folder.clicked.connect(lambda: self._open_path(directory))
@@ -1485,12 +1600,28 @@ if QtWidgets is not None:
             from hashlib import sha256
 
             manifest = (directory / "templates.json").read_bytes()
-            choices = json.loads(manifest)["templates"]
+            scan = json.loads(manifest)
+            choices = scan["templates"]
+            notices = []
+            excluded = {}
+            for row in scan.get("excluded", []):
+                flag = row.get("similarity", {}).get("flag")
+                if flag:
+                    excluded.setdefault(flag, []).append(row["source"])
+            for flag, labels in excluded.items():
+                more = f" and {len(labels) - 2} more" if len(labels) > 2 else ""
+                notices.append(f"{flag} · excluded · {', '.join(labels[:2])}{more}")
+            if any(c.get("similarity", {}).get("flag") for c in choices):
+                policy = scan["similarity_policy"]
+                notices.append(f"Very high similarity means ≥{policy['min_both_fractions']:.0%} shared scaffold "
+                               f"in both ligands or Tanimoto ≥{policy['min_tanimoto']:.2f}.")
+                notices.append("A close template can strongly influence the predicted pose.")
+            notice = "\n".join(notices)
             if not choices:
                 self.statusBar().showMessage("No suitable scaffold in the retained ligand evidence", 15000)
                 QtWidgets.QMessageBox.information(
-                    parent, title, "No retained ligand in this pocket shares a compatible scaffold with the query. "
-                    f"The scan details are saved in {directory}."
+                    parent, title, (notice + "\n\n" if notice else "") +
+                    f"No eligible template remains for this pocket.\nScan details saved in {directory}."
                 )
                 return False
             options = {}
@@ -1499,12 +1630,17 @@ if QtWidgets is not None:
                 alignment = source.get("ca_rmsd_angstrom")
                 label = (f"{source['label']} · {choice['core_atoms']} heavy atoms · "
                          f"{choice['query_fraction']:.0%} query / {choice['template_fraction']:.0%} template")
+                similarity = choice.get("similarity")
+                if similarity:
+                    if similarity["flag"]:
+                        label = f"{similarity['flag']} · {label}"
+                    label += f" · Tanimoto {similarity['tanimoto']:.3f}"
                 if alignment is not None:
                     label += f" · Cα RMSD {alignment:.2f} Å"
                 options[label] = choice["id"]
             label, accepted = QtWidgets.QInputDialog.getItem(
-                parent, title, f"Choose an analogue from {plan['site_label']} for local Vina refinement. "
-                "The results will be saved alongside the independent docking.",
+                parent, title, f"Choose an analogue from {plan['site_label']} for local Vina refinement.\n"
+                "The results will be saved alongside the independent docking." + ("\n\n" + notice if notice else ""),
                 list(options), editable=False,
             )
             if accepted:
@@ -1535,6 +1671,71 @@ if QtWidgets is not None:
             )
             if selected and selected != self.study_id:
                 self.studySwitchRequested.emit(selected)
+
+        def _show_batch_screening_queue(self) -> None:
+            if not self.host_controller.available:
+                self.statusBar().showMessage("Connect the scientific host to open the batch queue.")
+                return
+            if self._batch_screening_dialog is None:
+                from .batch_screening import BatchScreeningDialog
+                self._batch_screening_dialog = BatchScreeningDialog(
+                    self.host_client, self.study_id, self.screen_ligands.text().strip(), self,
+                )
+                self._batch_screening_dialog.resultsRequested.connect(self._review_batch_result)
+                self._batch_screening_dialog.setupRequested.connect(self._open_batch_receptor_setup)
+            self._batch_screening_dialog.show()
+            self._batch_screening_dialog.raise_()
+
+        def _open_batch_receptor_setup(self, study_id: str) -> None:
+            queue = self._batch_screening_dialog
+            current = self.store.load(self.study_id).active_job
+            if current and current.status.value == 'running' and not (current.request_id or '').startswith('batch-'):
+                queue.notice.setText('Wait for the current study operation to finish before switching studies.')
+                return
+            queue.close()
+            if study_id == self.study_id:
+                self.workflow_navigation.setCurrentRow(0)
+            else:
+                self.studySwitchRequested.emit(study_id)
+
+        def _review_batch_result(self, study_id: str, output: str) -> None:
+            queue = self._batch_screening_dialog
+            try:
+                target = self.store.load(study_id)
+                root = Path(output).resolve()
+                matches = {path.parent for artifact in target.artifacts
+                           if artifact.kind == 'screening_compound_manifest'
+                           and (path := Path(artifact.path).resolve()).is_file()
+                           and path.parent.parent.parent == root}
+            except (OSError, ValueError) as exc:
+                queue.notice.setText(f'Could not open the receptor study. {exc}')
+                return
+            if len(matches) != 1:
+                queue.notice.setText('The saved compound result for this job is unavailable.')
+                return
+            compound = str(matches.pop())
+            if study_id == self.study_id:
+                self._initial_screening_compound = compound
+                self.refresh()
+                if not self._focus_screening_compound(compound):
+                    queue.notice.setText('The saved compound result for this job is unavailable.')
+                    return
+                queue.close()
+                return
+            current = self.store.load(self.study_id).active_job
+            if current and current.status.value == 'running' and not (current.request_id or '').startswith('batch-'):
+                queue.notice.setText('Wait for the current study operation to finish before switching studies.')
+                return
+            queue.close()
+            self.screeningResultRequested.emit(study_id, compound)
+
+        def _focus_screening_compound(self, compound: str) -> bool:
+            selected = self._selected_screening_compound()
+            if selected is None or selected.resolve() != Path(compound).resolve():
+                return False
+            self.screening_results.scrollToItem(self.screening_results.selectedItems()[0])
+            self.workflow_navigation.setCurrentRow(5)
+            return True
 
         def _form_settings_group(self) -> str:
             return f"study-drafts/{self.study_id}"
@@ -1687,8 +1888,11 @@ if QtWidgets is not None:
             if selection.compound:
                 from ..services.compound_identity import retained_compound_name_for_path
                 parts.append("Compound: " + retained_compound_name_for_path(selection.compound))
+                run = getattr(self, '_result_run_labels', {}).get(Path(selection.compound))
+                if run:
+                    parts.append(run)
             if selection.site:
-                parts.append(str(selection.site))
+                parts.append(site_display_name(selection.compound, selection.site))
             if selection.cluster_id is not None:
                 parts.append(f"cluster {selection.cluster_id}")
             if selection.pose_id is not None:
@@ -1702,8 +1906,11 @@ if QtWidgets is not None:
             if selection.compound:
                 from ..services.compound_identity import retained_compound_name_for_path
                 parts.append(retained_compound_name_for_path(selection.compound))
+                run = getattr(self, '_result_run_labels', {}).get(Path(selection.compound))
+                if run:
+                    parts.append(run)
             if selection.site:
-                parts.append(str(selection.site))
+                parts.append(site_display_name(selection.compound, selection.site))
             if selection.cluster_id is not None:
                 parts.append(f"cluster {selection.cluster_id}")
             if selection.pose_id is not None:
@@ -1921,6 +2128,11 @@ if QtWidgets is not None:
             if self._detached_structure_window is not None:
                 self._detached_structure_window.close()
 
+        def _inspect_control_contacts(self, *, docked=False):
+            view = control_view(self.state, docked=docked)
+            if view is not None:
+                self._open_interaction_review(view)
+
         def _close_interaction_review(self):
             window = getattr(self, "_paired_interaction_window", None)
             if window is not None:
@@ -1967,6 +2179,10 @@ if QtWidgets is not None:
                 panel = self.linked_pose_panel
                 sizes = self.pose_split.sizes()
                 panel_was_visible = not panel.isHidden()
+                inline_view = panel.query
+                inline_reference = panel.reference
+                inline_comparison = panel.compare.isChecked()
+                inline_status = panel.status.text()
                 panel.set_pose(view)
                 panel.detach_button.hide()
                 panel.close_2d_button.hide()
@@ -1990,7 +2206,16 @@ if QtWidgets is not None:
                         # The workspace selection handler switches both 2D and 3D,
                         # and replaces this review with the matching retained view.
                         self.interaction_diagram_choice.setCurrentIndex(index)
-                if choices and self._selected_screening_compound() is not None:
+                if getattr(self, '_workflow_target', None) == 'protocol_finalization_dock':
+                    views_by_diagram = {
+                        str(control.diagram): control for docked in (False, True)
+                        if (control := control_view(self.state, docked=docked)) is not None
+                    }
+                    if len(views_by_diagram) > 1:
+                        window.set_cluster_choices([(control.label, path) for path, control in views_by_diagram.items()],
+                                                   view.diagram,
+                                                   lambda path: self._open_interaction_review(views_by_diagram[path]))
+                elif choices and self._selected_screening_compound() is not None:
                     window.set_cluster_choices(choices, view.diagram, choose_cluster)
                 self._linked_pose_active = True
                 restored = {"done": False}
@@ -2007,8 +2232,14 @@ if QtWidgets is not None:
                     self.pose_split.insertWidget(0, self.viewer_widget)
                     self.pose_split.insertWidget(1, panel)
                     self.pose_split.setSizes(sizes)
+                    if panel_was_visible and inline_view is not None and inline_view.diagram == view.diagram:
+                        panel.set_pose(inline_view, inline_reference)
+                        panel.compare.setChecked(inline_comparison)
+                        panel.status.setText(inline_status)
+                    elif panel_was_visible and getattr(self, '_workflow_target', None) == 'screening_results_dock':
+                        panel.status.setText(view.label)
                     panel.detach_button.show()
-                    panel.close_2d_button.show()
+                    panel.set_compact_header(self._compact_result_layout())
                     panel.zoom_controls.hide()
                     panel.fit_diagram()
                     panel.detach_button.setText("Open 2D/3D…")
@@ -2060,7 +2291,7 @@ if QtWidgets is not None:
                 self.pose_split.insertWidget(0, self.viewer_widget)
                 self.pose_split.insertWidget(1, self.linked_pose_panel)
                 self.linked_pose_panel.detach_button.show()
-                self.linked_pose_panel.close_2d_button.show()
+                self.linked_pose_panel.set_compact_header(self._compact_result_layout())
                 self.linked_pose_panel.zoom_controls.hide()
                 self.linked_pose_panel.fit_diagram()
                 self.linked_pose_panel.hide()
@@ -2370,6 +2601,12 @@ if QtWidgets is not None:
             self.stage_form_heading.setStyleSheet("font-size: 18px; font-weight: 600;")
             self.centralWidget().layout().insertWidget(4, self.stage_form_heading)
             self.centralWidget().layout().insertWidget(5, self.stage_form_scroll, 1)
+            self.setup_action_bar = QtWidgets.QWidget()
+            setup_action_layout = QtWidgets.QHBoxLayout(self.setup_action_bar)
+            setup_action_layout.setContentsMargins(0, 0, 0, 0)
+            setup_action_layout.addWidget(self.start_preparation_button)
+            self.centralWidget().layout().insertWidget(6, self.setup_action_bar)
+            self.centralWidget().layout().insertWidget(7, self.screening_setup_panel.action_footer)
             self.protocol_finalization_dock.setWidget(QtWidgets.QWidget())
             self.screening_dock.setWidget(QtWidgets.QWidget())
             self.protocol_finalization_dock.hide()
@@ -2430,15 +2667,69 @@ if QtWidgets is not None:
 
         def _stabilize_workflow_rail(self) -> None:
             """Keep stage changes from re-scaling the scientific workspace."""
-            docks = (self.workflow_navigation_dock,)
-            for dock in docks:
-                dock.setMinimumWidth(self.WORKFLOW_RAIL_MINIMUM_WIDTH)
-                dock.setMaximumWidth(300)
+            dock = self.workflow_navigation_dock
+            minimum = self.COMPACT_WORKFLOW_WIDTH if self._compact_workspace else self.WORKFLOW_RAIL_MINIMUM_WIDTH
+            width = self.COMPACT_WORKFLOW_WIDTH if self._compact_workspace else self._default_workflow_width
+            dock.setMinimumWidth(minimum)
+            dock.setMaximumWidth(300)
             self.workflow_navigation.setUniformItemSizes(True)
-            self.resizeDocks(
-                list(docks), [self._default_workflow_width] * len(docks),
-                QtCore.Qt.Orientation.Horizontal,
-            )
+            if not dock.isFloating():
+                self.resizeDocks([dock], [width], QtCore.Qt.Orientation.Horizontal)
+
+        def _update_compact_workspace(self) -> None:
+            compact = self.viewer_widget is not None and self.width() <= self.COMPACT_WORKSPACE_MAX_WIDTH
+            if compact == self._compact_workspace:
+                return
+            self._compact_workspace = compact
+            self._stabilize_workflow_rail()
+            evidence = self.pocket_evidence_dock
+            if compact and evidence.isVisible() and not evidence.isFloating() and evidence.width() > 400:
+                self.resizeDocks([evidence], [400], QtCore.Qt.Orientation.Horizontal)
+            self._layout_result_actions()
+            QtCore.QTimer.singleShot(0, self._fit_default_pose_split)
+
+        def _remember_pose_split_adjustment(self, *_args):
+            self._pose_split_adjusted = True
+
+        def _compact_result_layout(self) -> bool:
+            return self._compact_workspace and getattr(self, '_workflow_target', None) == 'screening_results_dock'
+
+        def _fit_default_pose_split(self) -> None:
+            if (self._pose_split_adjusted
+                    or getattr(self, '_workflow_target', None) != 'screening_results_dock'
+                    or not hasattr(self, 'pose_split')
+                    or self.pose_split.count() != 2 or not self.linked_pose_panel.isVisible()):
+                return
+            available = self.pose_split.contentsRect().width() - self.pose_split.handleWidth()
+            panel = self.linked_pose_panel
+            minimum = max(panel.minimumWidth(), panel.minimumSizeHint().width())
+            if available < minimum + self.viewer_widget.minimumWidth():
+                return
+            diagram = round(available * (.42 if self._compact_workspace else .48))
+            # A tall diagram is limited by height. Use its spare width for 3D.
+            fitted_width = panel.fitted_query_width()
+            if fitted_width is not None:
+                diagram = min(diagram, fitted_width)
+            diagram = max(minimum, diagram)
+            self.pose_split.setSizes([available - diagram, diagram])
+
+        def _layout_result_actions(self) -> None:
+            if self.viewer_widget is None:
+                return
+            grid = self.pymol_controls.layout()
+            detach = self.detach_viewer_button
+            in_results = getattr(self, '_workflow_target', None) == 'screening_results_dock'
+            if self.linked_pose_panel.parentWidget() is self.pose_split:
+                self.linked_pose_panel.set_compact_header(self._compact_result_layout())
+            if in_results:
+                self.workspace_heading.setVisible(not self._compact_workspace)
+            in_calculation_row = self.pose_calculation_actions.indexOf(detach) >= 0
+            if in_results and self._compact_workspace and not in_calculation_row:
+                self.pose_calculation_actions.addWidget(detach)
+                detach.show()
+            elif (not in_results or not self._compact_workspace) and in_calculation_row:
+                grid.addWidget(detach, 0, 4)
+                detach.show()
 
         def _update_preparation_progress_panel(self, state) -> None:
             panel = self.preparation_progress_panel
@@ -2538,6 +2829,37 @@ if QtWidgets is not None:
                 lines.append("Retained outputs will be listed as the scientific host registers them.")
             panel.summary.setPlainText("\n".join(lines))
 
+        def _setup_next_action(self):
+            pathway = self.study_pathway.currentData()
+            action = self.start_preparation_button.text()
+            if pathway == "reuse":
+                return f"Choose a saved protocol and study folder, then click {action}."
+            if not Path(self.input_pdb.text().strip()).is_file():
+                return "Choose a receptor file, or enter a PDB ID and click Fetch RCSB ID."
+            if not self.output_directory.text().strip():
+                return "Choose a folder to save the study."
+            if pathway == "control" and not self.ligand_resname.currentData():
+                return "Choose the deposited ligand that should serve as the experimental reference."
+            if pathway == "control":
+                return f"Review the reference ligand and control settings, then click {action}."
+            return f"Review the input structure and choose how to find docking sites, then click {action}."
+
+        def _update_draft_setup_cue(self, *_args):
+            if (self._workflow_phase != ("setup", 0)
+                    or getattr(self, "_workflow_target", None) != "study_setup_dock"):
+                return
+            cue = self._setup_next_action()
+            self.next_required_action.setText(f"Next required action\n{cue}")
+            self.feedback_text.setText(cue)
+
+        def _screening_next_action(self):
+            plan = self._screening_plan
+            if not plan:
+                return "Choose the ligands to screen and preview the workload before starting."
+            if plan.get("exploratory_authorization_required") and not self.screen_exploratory_approval.isChecked():
+                return "Review the workload and approve exploratory use before starting screening."
+            return f"Review the workload estimate, then click {self.start_screening_button.text()}."
+
         def _update_workflow_progress(self, state) -> None:
             """Expose lifecycle progress without skipping a scientific decision."""
             pending_pockets = any(item.kind == "select_pockets" for item in state.pending_decisions)
@@ -2571,6 +2893,14 @@ if QtWidgets is not None:
             screening_done = bool(
                 state.workflow_data.get("latest_screening_output")
                 and state.workflow_data.get("latest_screening_status") == "completed"
+            )
+            control_review_ready = has_bundle and validated_control_scope(state.workflow_data)
+            revisiting_control = bool(screening_done and control_review_ready
+                                      and getattr(self, '_workflow_target', None) == 'protocol_finalization_dock')
+            reviewing_control = (
+                control_review_ready and not screening_started
+                and not (self._workflow_phase == ("control_review", 3)
+                         and self.workflow_navigation.currentRow() == 4)
             )
             latest_job = state.jobs[-1] if state.jobs else None
             preparing_review = bool(
@@ -2677,15 +3007,21 @@ if QtWidgets is not None:
                 available = (True, False, False, False, has_bundle, screening_started)
 
             active_row = 0
-            if not self.output_directory.text().strip():
-                next_action = "Choose a study output folder, then load or download your receptor structure."
-            elif not Path(self.input_pdb.text().strip()).is_file():
-                next_action = "Choose a structure file, or enter a PDB ID and click Fetch RCSB ID."
-            else:
-                next_action = "Review the deposited structure information and choose your pathway, then start preparation."
+            next_action = self._setup_next_action()
             if pending_pockets:
                 active_row = 2
-                next_action = "Scientific decision required: review the evidence and approve one or more docking regions."
+                next_action = (
+                    "Scientific decision required. Review the evidence, including any deposited ligands, "
+                    "pocket ranks, and search boxes, then approve the regions to dock."
+                )
+                candidates = state.workflow_data.get("pocket_candidates") or []
+                if len(candidates) == 1 and (candidates[0].get('evidence') or {}).get('source') == 'input_bound_ligand':
+                    from ..pocket_metadata import candidate_display_label
+                    label = candidate_display_label(candidates[0])
+                    next_action = (
+                        f"Scientific decision required. Select {label}, the deposited ligand site. "
+                        "Turn on Search boxes to check that it covers the ligand, then approve the region."
+                    )
             elif preparing_review:
                 active_row = 1
                 evidence_progress = state.workflow_data.get('pdb_pocket_evidence_progress') or {}
@@ -2715,11 +3051,16 @@ if QtWidgets is not None:
                     "final_report": 3,
                     "screening": 4,
                 }
-                active_row = stage_rows.get(state.active_job.stage, 0)
+                if state.active_job.stage == 'pose_interaction' and screening_done:
+                    active_row = 5
+                else:
+                    active_row = stage_rows.get(state.active_job.stage, 0)
                 next_action = (
                     state.active_job.progress_message
                     or f"Running {state.active_job.stage.replace('_', ' ')}…"
                 )
+                if state.active_job.stage == 'pose_interaction' and screening_done:
+                    next_action = "Generating 2D contacts for the selected pose. You can inspect its 3D view now."
             elif failed_job and not screening_done:
                 active_row = {
                     "preparation_and_pocket_detection": 1,
@@ -2738,19 +3079,29 @@ if QtWidgets is not None:
                 next_action = review_failure
             elif regions_approved and not has_bundle:
                 active_row = 3
-                next_action = "Review the locked settings and finalize the report and .duprotocol bundle."
+                next_action = "Review the receptor, approved boxes, and search settings, then finalize the report and protocol."
                 if preparation_pending:
                     next_action = "Docking regions approved. Click Prepare receptor to continue to exploratory protocol approval."
                 elif site_first_control and not state.workflow_data.get("latest_control_status"):
-                    next_action = "Sites approved. Review the tested-site scope, then explicitly start the known-ligand control."
+                    next_action = (
+                        "Sites approved. Check which site the experimental ligand can validate, "
+                        "then start the known-ligand control."
+                    )
                 elif site_first_control:
                     next_action = "Review the site-specific control result. Additional or unvalidated sites require explicit exploratory protocol approval."
             elif has_bundle and not screening_started:
-                active_row = 4
-                validated_scope = not site_first_control or (state.workflow_data.get("control_site_review") or {}).get("all_selected_sites_validated")
-                next_action = "Protocol validated. Choose ligands to begin sequential screening." if control_path and validated_scope else "Protocol finalized. Choose ligands to begin sequential screening."
+                if control_review_ready:
+                    active_row = 3
+                    next_action = (
+                        "Protocol validated. Review the experimental pose recovery, then continue to screening."
+                        if reviewing_control else
+                        self._screening_next_action()
+                    )
+                else:
+                    active_row = 4
+                    next_action = "Protocol finalized. " + self._screening_next_action()
                 if reuse_path:
-                    next_action = "Saved protocol imported. Choose compounds to begin sequential screening; its receptor and settings remain locked."
+                    next_action = "Saved protocol imported. Choose compounds and preview the workload with the locked receptor and settings."
             elif control_path and state.workflow_data.get("latest_control_status") == "not_approved":
                 active_row = 2
                 next_action = "Control completed but pose recovery did not pass. Review its report; no validated protocol was issued."
@@ -2759,7 +3110,9 @@ if QtWidgets is not None:
                 next_action = "Screening is in progress; review retained progress and logs here."
             elif screening_done:
                 active_row = 5
-                next_action = "Screening complete. Review poses, clusters, interactions, and reports."
+                next_action = "Review the retained pose recovery and contacts for this control." if revisiting_control else (
+                    "Select a compound and pose. Open 2D/3D for a larger view."
+                )
             elif preparation_done:
                 active_row = 2
                 next_action = "Review the detected regions and their supporting evidence."
@@ -2776,7 +3129,8 @@ if QtWidgets is not None:
             for row, label in enumerate(labels):
                 item = self.workflow_navigation.item(row)
                 marker = "✓" if complete[row] else ("●" if row == active_row else "○")
-                item.setText(f"{marker}  {row + 1}  {label}")
+                display_label = "Prepare & detect" if label == "Prepare & gather evidence" else label
+                item.setText(f"{marker}  {row + 1}  {display_label}")
                 flags = item.flags()
                 if available[row]:
                     item.setFlags(
@@ -2790,7 +3144,7 @@ if QtWidgets is not None:
                         & ~QtCore.Qt.ItemFlag.ItemIsEnabled
                         & ~QtCore.Qt.ItemFlag.ItemIsSelectable
                     )
-                item.setToolTip(
+                status = (
                     "Completed — retained details remain available"
                     if complete[row]
                     else "Current stage"
@@ -2800,9 +3154,11 @@ if QtWidgets is not None:
                     else "Complete the preceding scientific stage first"
                 )
                 if reuse_path and row in (1, 2, 3):
-                    item.setToolTip("Inherited unchanged from the saved protocol, not performed in this study. Review the imported record in Study setup.")
+                    status = "Inherited unchanged from the saved protocol, not performed in this study. Review the imported record in Study setup."
+                item.setToolTip(f"{label}\n{status}")
             phase = (
                 "results" if screening_done
+                else "control_review" if control_review_ready and not screening_started
                 else "screening" if screening_started or has_bundle
                 else "finalization" if regions_approved
                 else "review" if preparation_done
@@ -2828,18 +3184,27 @@ if QtWidgets is not None:
             elif review_failure:
                 feedback_heading = 'Docking-site review could not start'
             elif screening_done:
-                feedback_heading = "Screening complete — review the evidence"
+                feedback_heading = "Control passed" if revisiting_control else "Screening complete"
+            elif (getattr(self, '_workflow_target', None) == 'locked_protocol_screening_dock'
+                  and (self._screening_plan or {}).get("exploratory_authorization_required")
+                  and not self.screen_exploratory_approval.isChecked()):
+                feedback_heading = "Screening approval required"
+            elif reviewing_control and not failed_job:
+                feedback_heading = "Control passed"
+            elif (regions_approved and not has_bundle and not preparation_pending
+                  and not (site_first_control and not state.workflow_data.get("latest_control_status"))
+                  and not failed_job):
+                feedback_heading = "Protocol approval required"
             else:
                 feedback_heading = "Next scientific action"
             self.feedback_heading.setText(feedback_heading)
-            self.feedback_text.setText('Review the evidence and approve docking regions.'
-                                       if pending_pockets else next_action)
+            self.feedback_text.setText(next_action.removeprefix("Scientific decision required. ") if pending_pockets else next_action)
             running = bool(state.active_job and state.active_job.status.value in {"running", "queued"})
             self.running_indicator.setVisible(running or preparing_review)
             self.running_elapsed.setVisible(running)
             if running:
                 stage_name = {
-                    "preparation_and_pocket_detection": "Preparing receptor and detecting pockets",
+                    "preparation_and_pocket_detection": "Preparing receptor and gathering site evidence",
                     "control_validation": "Running known-ligand redocking",
                     "final_report": "Generating report and protocol",
                     "screening": "Screening ligands",
@@ -2848,7 +3213,8 @@ if QtWidgets is not None:
                 self.feedback_heading.setText(f"RUNNING — {stage_name}")
                 self._update_running_elapsed(state)
             feedback_colors = (
-                ("#fff1b8", "#c99a16") if pending_pockets
+                ("#fff1b8", "#c99a16") if pending_pockets or feedback_heading in {
+                    "Protocol approval required", "Screening approval required"}
                 else ("#dceeff", "#2478bd") if running or preparing_review
                 else ("#fff1e8", "#c98963") if receptor_start_failed or review_failure or (failed_job and not screening_done and not state.active_job)
                 else ("#e8f6ec", "#64a878") if screening_done
@@ -2898,6 +3264,7 @@ if QtWidgets is not None:
                 self.statusBar().clearMessage()
                 if previous_target == 'screening_results_dock':
                     self._results_presentation_deferred = True
+                    self._clear_inline_contacts()
             self._workflow_target = target
             if target != previous_target and (target == 'central' or previous_target == 'central'):
                 self._show_removed_residue_locations()
@@ -2942,6 +3309,8 @@ if QtWidgets is not None:
             else:
                 if target == "central":
                     self.right_review_stack.setCurrentWidget(self.pocket_evidence_page)
+                    if target != previous_target:
+                        QtCore.QTimer.singleShot(0, self._offer_experimental_sites)
                     if self.viewer_widget is not None:
                         self.review_tabs.setCurrentWidget(self.live_page)
                         self._schedule_initial_candidate_review()
@@ -2950,6 +3319,10 @@ if QtWidgets is not None:
                     self.right_review_stack.setCurrentWidget(self.right_review_blank)
             if self._mac_assistant is not None and self._mac_assistant.isVisible():
                 self._mac_assistant.update_results_available()
+
+            if (target != previous_target and getattr(self, '_workflow_phase', None) == ('results', 5)
+                    and 'protocol_finalization_dock' in (target, previous_target)):
+                self._update_workflow_progress(self.state)
 
         def _update_stage_review_visibility(self) -> None:
             self._refresh_input_preview_button()
@@ -2989,11 +3362,14 @@ if QtWidgets is not None:
             if hasattr(self, "stage_form_scroll"):
                 self.stage_form_heading.setVisible(not review)
                 self.stage_form_scroll.setVisible(not review)
+                self.setup_action_bar.setVisible(target == "study_setup_dock")
+                self.screening_setup_panel.action_footer.setVisible(target == "locked_protocol_screening_dock")
                 self.study_setup_dock.hide()
                 self.pocket_evidence_dock.setVisible(review)
             self.reset_view_button.setVisible(self.reset_view_button.isEnabled())
             self.decision_synopsis_button.setVisible(self.decision_synopsis_button.isEnabled())
             self.full_synopsis_button.setVisible(self.full_synopsis_button.isEnabled())
+            self._layout_result_actions()
             self._layout_pocket_controls()
 
         def _dock(self, title, widget, area, name):
@@ -3384,6 +3760,12 @@ if QtWidgets is not None:
             ), None)
             self.open_final_report_button.setEnabled(final_report is not None)
             self.open_bundle_location_button.setEnabled(bundle_artifact is not None)
+            reviewing_control = bundle_artifact is not None and validated_control_scope(state.workflow_data)
+            if reviewing_control:
+                control_report = self._control_report_path()
+                self.open_final_report_button.setText("Open control report")
+                self.open_final_report_button.setToolTip("Review the experimental pose comparison and control settings.")
+                self.open_final_report_button.setEnabled(control_report is not None or final_report is not None)
             approved_regions = bool(state.selected_pocket_ids and not pending)
             downstream = {'control_validation', 'final_report', 'screening', 'pose_interaction'}
             has_downstream = (any(job.stage in downstream for job in state.jobs)
@@ -3392,7 +3774,7 @@ if QtWidgets is not None:
             can_reopen = bool(approved_regions and not active and not has_downstream and not getattr(self, '_starting_control', False) and self.host_controller.available
                 and (getattr(self.host_client, 'runtime', {}) or {}).get('reopen_site_review_supported'))
             for button in (self.change_sites_review_button, self.protocol_finalization_panel.change_sites_button):
-                button.setVisible(approved_regions)
+                button.setVisible(approved_regions and not reviewing_control)
                 button.setEnabled(can_reopen)
                 button.setToolTip('Return to site review; the earlier approval remains in the study history.' if can_reopen else
                     'Site review can be reopened before downstream calculations or results; otherwise start a separate study.')
@@ -3429,9 +3811,38 @@ if QtWidgets is not None:
             preparation_status = state.workflow_data.get('receptor_parameterization_status')
             site_first = bool(setup.get('explore_sites_first'))
             awaiting_preparation = site_first and preparation_status != 'completed'
+            recovery_rows = ()
+            control_engine = None
+            experimental_contacts = docked_contacts = False
+            if reviewing_control:
+                result, recovery_rows = control_recovery_evidence(Path(bundle_artifact.path))
+                if recovery_rows:
+                    from ..services.screening import read_protocol_record
+                    try:
+                        control_engine = read_protocol_record(Path(bundle_artifact.path)).get('engine')
+                    except (OSError, ValueError):
+                        pass
+                if self.viewer_widget is not None:
+                    experimental_contacts = control_view(state) is not None
+                    docked_contacts = control_view(state, docked=True) is not None
+                description = (
+                    f"Control passed. {result + ' ' if result else ''}"
+                    "The protocol is validated for the tested receptor, site, engine, and settings."
+                )
             self.protocol_finalization_panel.set_control_mode(
                 needs_control, description, awaiting_preparation=awaiting_preparation,
+                reviewing_control=reviewing_control,
             )
+            self.protocol_finalization_panel.set_control_evidence(
+                recovery_rows, engine=control_engine, experimental_contacts=experimental_contacts,
+                docked_contacts=docked_contacts,
+            )
+            if (control_preview and not awaiting_preparation and self.host_controller.available
+                    and not active and not getattr(self, '_starting_control', False)):
+                cue = (f'Review the settings for {tested_site}, then click '
+                       f'{self.finalize_button.text()}.')
+                self.next_required_action.setText(f'Next required action\n{cue}')
+                self.feedback_text.setText(cue)
             if getattr(self, '_workflow_target', None) == 'protocol_finalization_dock' and site_first:
                 self.stage_form_heading.setText(
                     '4. Prepare reviewed receptor' if awaiting_preparation else '4. Finalize protocol',
@@ -3455,7 +3866,9 @@ if QtWidgets is not None:
             self.protocol_finalization_panel.review_model_button.setEnabled(bool(
                 approved_regions and not active and not has_bundle and self.host_controller.available
                 and preparation_status in {'not_started', 'failed'}))
-            if has_bundle:
+            if reviewing_control:
+                self.finalization_status.setText("")
+            elif has_bundle:
                 bundle = next(artifact for artifact in state.artifacts if artifact.kind == "protocol_bundle")
                 self.finalization_status.setText(f"Reusable protocol complete: {bundle.path}")
             elif active and active.stage == "final_report":
@@ -3491,7 +3904,7 @@ if QtWidgets is not None:
                     control_result_summary(state.workflow_data) or
                     "Review the locked settings and explicitly authorize exploratory reuse to finalize."
                 )
-            if approved_regions and not active:
+            if approved_regions and not active and not reviewing_control:
                 from ..services.receptor_charge_policy import require_compatible_engine
                 prepared = next((Path(a.path) for a in reversed(state.artifacts)
                     if a.kind == 'prepared_receptor' and Path(a.path).is_file()), None)
@@ -3528,6 +3941,7 @@ if QtWidgets is not None:
                 )
             self._update_screening_elapsed(state)
             self._render_candidates(state)
+            self._offer_experimental_sites()
             self._render_artifacts(state)
             self._render_screening_results(state)
             self._refresh_pending_pose_interaction(state)
@@ -3603,6 +4017,142 @@ if QtWidgets is not None:
             self.refresh_timer.stop()
             self.settings.remove(self._form_settings_group())
             self.settings.sync()
+
+        def _control_reference_pocket(self):
+            """Use the same verified input-ligand fit the candidate table shows."""
+            setup = self.state.workflow_data.get('study_setup') or {}
+            if setup.get('pathway') != 'control' or not setup.get('site_review_first'):
+                return None
+            from ..pocket_metadata import candidate_pocket_number
+
+            fits = []
+            for candidate in getattr(self, '_rendered_pocket_candidates', ()):
+                evidence = candidate.get('evidence') or {}
+                local = evidence.get('input_ligand_evidence') or {}
+                observations = local.get('observations') or []
+                clearance = local.get('minimum_face_clearance_angstrom')
+                if not (local.get('status') == 'verified' and local.get('all_heavy_atoms_inside')
+                        and clearance is not None and clearance >= 0 and observations):
+                    continue
+                number = candidate_pocket_number(candidate)
+                if number is not None or evidence.get('source') == 'input_bound_ligand':
+                    fits.append((number or math.inf, candidate, observations[0]['ligand']))
+            best = min(fits, default=None, key=lambda item: item[0])
+            return (best[1], best[2]) if best else None
+
+        def _offer_experimental_sites(self) -> None:
+            decision = next((item for item in self.state.pending_decisions if item.kind == 'select_pockets'), None)
+            if decision is None:
+                self.select_experimental_sites.hide()
+                self._suggested_experimental_sites = ()
+                return
+            if (not self.isVisible() or getattr(self, '_workflow_target', None) != 'central'
+                    or not self.host_controller.available
+                    or getattr(self, '_experimental_sites_dialog', None)):
+                return
+            key = (decision.id, getattr(self, '_candidate_table_fingerprint', None))
+            if key == getattr(self, '_experimental_sites_checked', None):
+                return
+            self._experimental_sites_checked = key
+            from ..pocket_sites import experimental_site_choices
+            from ..pocket_metadata import candidate_display_labels
+
+            sites = experimental_site_choices(self.state, decision)
+            can_approve = decision.maximum_selections is None or len(sites) <= decision.maximum_selections
+            self._suggested_experimental_sites = tuple(sites) if can_approve else ()
+            self.select_experimental_sites.setVisible(bool(self._suggested_experimental_sites))
+            if (len(sites) == 1 and decision.id != getattr(self, '_single_experimental_site_selected', None)
+                    and self._selected_candidate_ids() == [self.state.workflow_data['pocket_candidates'][0]['id']]):
+                self._single_experimental_site_selected = decision.id
+                self._select_candidate_ids(sites)
+                self._candidate_highlight_changed()
+            self._sync_experimental_site_checkbox()
+            if len(sites) < 2 or decision.id == getattr(self, '_experimental_sites_offered', None):
+                return
+            strongest = max(record[0] for records in sites.values() for record in records)
+            preferred = [site for site, records in sites.items() if any(r[0] == strongest for r in records)]
+            labels = candidate_display_labels(self.state.workflow_data['pocket_candidates'])
+
+            def evidence_order(record):
+                tier, _entry, _ligand, fit = record
+                return -tier, fit if fit is not None else math.inf
+
+            reference = self._control_reference_pocket()
+            reference_id = reference[0]['id'] if reference else None
+            examples = {site: min(records, key=evidence_order) for site, records in sites.items()}
+            choices = tuple(sorted(sites, key=lambda site: (site != reference_id, evidence_order(examples[site]))))
+            action = 'Dock both' if len(choices) == 2 else 'Dock all evidenced sites'
+            prompt = QtWidgets.QMessageBox(self)
+            prompt.setObjectName('experimental_sites_prompt')
+            prompt.setWindowTitle('Experimental binding sites')
+            prompt.setTextFormat(QtCore.Qt.TextFormat.PlainText)
+            prompt.setText(f'Experimental ligands support {len(sites)} distinct sites.')
+            details = []
+            for rank, site in enumerate(choices, 1):
+                tier, entry, ligand, fit = examples[site]
+                source = ('input structure' if entry == 'Input' else
+                          'matching protein' if tier == 2 else 'related protein')
+                if entry != 'Input' and fit is not None:
+                    source += f', protein alignment {fit:.2f} Å Cα RMSD'
+                numbered = f'{rank}. ' if not reference else ''
+                details.append(f"{numbered}{labels[site]} · {' / '.join(x for x in (entry, ligand) if x)} ({source})")
+            if reference:
+                candidate, ligand = reference
+                prompt.setText(f"Review {candidate['display_label']} first for the known-ligand control.")
+                prompt.setInformativeText(
+                    f"The box contains deposited {ligand}. Any additional sites remain exploratory.\n\n"
+                    'Experimental ligand evidence by site\n' + '\n'.join(details)
+                )
+                choices = tuple(dict.fromkeys((candidate['id'], *choices)))
+                can_approve = decision.maximum_selections is None or len(choices) <= decision.maximum_selections
+                action = 'Approve both sites' if len(choices) == 2 else 'Approve all evidenced sites'
+            elif not can_approve:
+                recommendation = 'Review the evidence and choose which sites to approve.'
+            elif len(preferred) == 1:
+                recommendation = f'{labels[preferred[0]]} has stronger evidence from the input or a matching protein. Review all sites to choose your search.'
+            else:
+                recommendation = f'{action} is recommended when the site for your compound is uncertain.'
+            if not reference:
+                prompt.setInformativeText('Ranked by experimental evidence\n' + '\n'.join(details) + '\n\n' + recommendation +
+                                          '\nResults are reviewed separately for each site. '
+                                          'Site approval comes before protocol setup and docking.')
+            dock = prompt.addButton(action, QtWidgets.QMessageBox.ButtonRole.AcceptRole)
+            dock.setEnabled(can_approve)
+            review = prompt.addButton('Review sites', QtWidgets.QMessageBox.ButtonRole.RejectRole)
+            prompt.setDefaultButton(review)
+            prompt.setEscapeButton(review)
+            self._experimental_sites_dialog = prompt
+            self._experimental_sites_offered = decision.id
+
+            def finished(_result):
+                self._experimental_sites_dialog = None
+                clicked = prompt.clickedButton()
+                prompt.deleteLater()
+                if (self._workflow_target != 'central' or
+                        key != (decision.id, self._candidate_table_fingerprint)
+                        or not any(item.id == decision.id for item in self.state.pending_decisions)):
+                    return
+                if clicked is dock and can_approve:
+                    self._select_candidate_ids(choices)
+                    self.approve_selected_regions()
+                elif clicked is review and (reference or can_approve):
+                    self._select_candidate_ids((reference[0]['id'],) if reference else choices)
+                    self._candidate_highlight_changed()
+
+            prompt.finished.connect(finished)
+            prompt.open()
+
+        def _sync_experimental_site_checkbox(self):
+            sites = getattr(self, '_suggested_experimental_sites', ())
+            self.select_experimental_sites.setChecked(bool(sites) and set(sites).issubset(self._selected_candidate_ids()))
+
+        def _toggle_experimental_sites(self, checked):
+            sites = set(getattr(self, '_suggested_experimental_sites', ()))
+            if not sites:
+                return
+            selected = sites if checked else set(self._selected_candidate_ids()) - sites
+            self._select_candidate_ids(selected)
+            self._candidate_highlight_changed(clear_empty_overlays=True)
 
         def approve_selected_regions(self, _checked=False, *, dialog_parent=None) -> None:
             dialog_parent = dialog_parent or self
@@ -4492,6 +5042,8 @@ if QtWidgets is not None:
                 self._starting_control = False
                 self._control_start_task = None
                 task.deleteLater()
+                if self.statusBar().currentMessage() == 'Starting known-ligand control; please wait…':
+                    self.statusBar().clearMessage()
                 self.refresh()
                 if error:
                     QtWidgets.QMessageBox.warning(self, 'Control start needs attention',
@@ -4576,7 +5128,16 @@ if QtWidgets is not None:
             task.finished.connect(finished)
             task.start(lambda: self.host_controller.retry_recorded_stage(revision))
 
+        def _continue_after_control(self):
+            self.workflow_navigation.setCurrentRow(4)
+            self._update_workflow_progress(self.state)
+
         def open_final_report(self, quality=None) -> None:
+            if validated_control_scope(self.state.workflow_data):
+                control_report = self._control_report_path()
+                if control_report is not None:
+                    self._open_or_export_report(control_report, quality)
+                    return
             report = next((
                 artifact for artifact in self.state.artifacts
                 if artifact.kind == "final_report" and Path(artifact.path).is_file()
@@ -4957,6 +5518,8 @@ if QtWidgets is not None:
             self.batch_plip_progress.setValue(batch['done'])
 
         def _invalidate_screening_plan(self, *_args) -> None:
+            if self._screening_plan:
+                self.screening_status.setText("Inputs changed. Preview the workload again.")
             self._screening_plan = None
             self._update_screening_controls()
 
@@ -5009,6 +5572,9 @@ if QtWidgets is not None:
                 and self.screen_ligands.text().strip() and self.screen_output.text().strip()
                 and any(item.kind == 'protocol_bundle' and Path(item.path).is_file()
                         for item in self.state.artifacts)))
+            if (not active and getattr(self, "_workflow_target", None) == "locked_protocol_screening_dock"
+                    and self._workflow_phase in {("control_review", 3), ("screening", 4)}):
+                self._update_workflow_progress(self.state)
 
         def preview_screening(self) -> None:
             if not self.host_controller.available:
@@ -5031,11 +5597,17 @@ if QtWidgets is not None:
                 return
             plan = self._screening_plan
             self.screening_setup_panel.set_engine(plan['engine'])
+            next_step = (
+                "Review the workload and approve exploratory use before starting."
+                if plan["exploratory_authorization_required"] else
+                "Review the workload, then run screening when ready."
+            )
             self.screening_status.setText(
                 f"Estimated workload: {plan['total_docking_jobs']} sequential docking searches per chemical state "
                 f"({plan['compound_count']} compound(s) × up to {plan['conformers_per_compound']} starting shapes "
                 f"× {plan['independent_seed_count']} repeat searches × {plan['docking_site_count']} regions). "
-                "The actual count can change with the chemical states and shapes prepared. This is an estimate; docking has not started."
+                "The actual count depends on the prepared chemical states and shapes. "
+                "Docking has not started. " + next_step
             )
             self.screen_exploratory_approval.setVisible(
                 bool(plan["exploratory_authorization_required"])
@@ -5132,6 +5704,7 @@ if QtWidgets is not None:
             self._evidence_2d_view = None
             self._linked_pose_active = False
             self._linked_result_site = None
+            self._clear_inline_contacts()
             if self.viewer_widget is not None:
                 if getattr(self, 'cluster_contact_controls', None) is not None:
                     self.cluster_contact_controls.hide()
@@ -5614,19 +6187,23 @@ if QtWidgets is not None:
                     selection.setCurrentIndex(first, QtCore.QItemSelectionModel.SelectionFlag.NoUpdate)
 
         def _update_candidate_review_action(self) -> None:
+            self._sync_experimental_site_checkbox()
             rows = self.candidates.selectionModel().selectedRows()
-            available = bool(
-                self.viewer_coordinator
-                and rows
-                and any(
-                    decision.kind == "select_pockets"
-                    for decision in self.state.pending_decisions
-                )
-            )
+            pending = any(decision.kind == 'select_pockets' for decision in self.state.pending_decisions)
+            available = bool(self.viewer_coordinator and rows and pending)
             self.candidate_review_button.setEnabled(available)
-            combine = len(rows) >= 2 and any(d.kind == 'select_pockets' for d in self.state.pending_decisions)
+            combine = len(rows) >= 2 and pending
             self.combine_sites_button.setVisible(combine)
             self.combine_sites_button.setEnabled(combine and self.host_controller.available)
+            reference = self._control_reference_pocket() if pending else None
+            if reference:
+                candidate, ligand = reference
+                label = candidate['display_label']
+                step = (f'{label} is the highest-ranked predicted pocket that contains deposited {ligand}.'
+                        if label.startswith('P') else f'{label} is the box defined by deposited {ligand}.')
+                cue = f'{step} Turn on Search boxes to verify, then approve {label} for the control.'
+                self.next_required_action.setText(f'Next required action\nScientific decision required. {cue}')
+                self.feedback_text.setText(cue)
             # Embedded candidate selection already loads the scene. Keep the
             # explicit launcher only for the companion viewer.
             self.candidate_review_button.setVisible(self.viewer_widget is None)
@@ -6296,6 +6873,10 @@ if QtWidgets is not None:
             self.pocket_evidence_panel.set_candidate(by_id.get(current))
             self.pocket_score_plot.set_selected(current)
             self.full_pocket_score_plot.copy_presentation_from(self.pocket_score_plot)
+            has_predicted_scores = (self.pocket_score_plot.detector.lower() in {'p2rank', 'fpocket'}
+                                    and any(point[1] is not None for point in self.pocket_score_plot.all_points))
+            self.pocket_score_help.setVisible(has_predicted_scores)
+            self.full_pocket_score_help.setVisible(has_predicted_scores)
             self.full_pocket_score_plot.resize(max(900, self.full_pocket_score_plot.minimumWidth()), 288)
             self._update_pocket_graph_summary()
             self._update_candidate_review_action()
@@ -6425,6 +7006,10 @@ if QtWidgets is not None:
 
         def _render_screening_results(self, state: StudyState) -> None:
             selected_compound = self._selected_screening_compound()
+            initial = self._initial_screening_compound
+            self._initial_screening_compound = None
+            if initial is not None:
+                selected_compound = Path(initial)
             selected_pose = None
             pose_rows = self.pose_results.selectionModel().selectedRows()
             if pose_rows:
@@ -6435,26 +7020,53 @@ if QtWidgets is not None:
             self.screening_results.setSortingEnabled(False)
             self.screening_results.clearSelection()
             self.screening_results.setRowCount(len(results))
+            self._ligand_warnings = {result.path: result.ligand_warning for result in results
+                                     if getattr(result, "ligand_warning", "")}
+            self._result_run_labels = {result.path: result.run_label for result in results}
             row_height = self.screening_results.verticalHeader().defaultSectionSize()
             header_height = self.screening_results.horizontalHeader().sizeHint().height()
             self.screening_results.setMaximumHeight(min(120, max(70, header_height + row_height * max(1, len(results)) + 8)))
             for row, result in enumerate(results):
+                control_approved = str(result.status).casefold() == 'control_approved'
+                status = 'Validated settings' if control_approved else result.status
+                if result.run_status:
+                    status = result.run_status.capitalize()
                 values = (
-                    result.name, result.status, result.site_count, result.planned_jobs,
-                    result.best_score, result.scoring_function, result.cluster_count,
+                    result.name, status,
+                    result.site_count, result.planned_jobs,
+                    result.best_score, result.scoring_function, result.cluster_count, result.run_label,
                 )
                 for column, value in enumerate(values):
                     item = numeric_cell(value) if column in {2, 3, 4, 6} else QtWidgets.QTableWidgetItem(str(value))
                     item.setData(QtCore.Qt.UserRole, str(result.path))
+                    if column == 4:
+                        mark_score(item, energy_guide(result.engine), self.screening_results, value)
+                    if column == 7:
+                        item.setToolTip(str(result.path.parent.parent))
+                    if column == 1 and result.run_status:
+                        item.setToolTip(f'{result.run_status.capitalize()} · {result.status.replace("_", " ").lower()}')
+                    if result.path in self._ligand_warnings and column in (0, 1):
+                        item.setToolTip(result.ligand_warning)
+                        item.setBackground(QtGui.QColor("#fff1b8"))
+                        item.setForeground(QtGui.QColor("#332600"))
+                        if column == 1:
+                            item.setText(result.ligand_warning.split(" · ", 1)[0] + " · " + str(value))
+                    if column == 1 and control_approved:
+                        context = 'The experimental control validated the docking settings used here.'
+                        item.setToolTip(f'{item.toolTip()}\n{context}'.strip())
                     self.screening_results.setItem(row, column, item)
             self.screening_results.setSortingEnabled(sorting)
             self.screening_results.resizeColumnsToContents()
             if selected_compound is not None:
+                selected_path = str(selected_compound)
                 for row in range(self.screening_results.rowCount()):
-                    if self.screening_results.item(row, 0).data(QtCore.Qt.UserRole) == str(selected_compound):
+                    result_path = self.screening_results.item(row, 0).data(QtCore.Qt.UserRole)
+                    if initial is not None:
+                        result_path = str(Path(result_path).resolve())
+                    if result_path == selected_path:
                         self.screening_results.selectRow(row)
                         break
-            if (results and getattr(self, '_workflow_target', None) == 'screening_results_dock'
+            if (initial is None and results and getattr(self, '_workflow_target', None) == 'screening_results_dock'
                     and self._selected_screening_compound() is None):
                 self.screening_results.selectRow(0)
             self.screening_results.blockSignals(False)
@@ -6479,6 +7091,30 @@ if QtWidgets is not None:
                 return None
             item = self.screening_results.item(rows[0].row(), 0)
             return Path(str(item.data(QtCore.Qt.UserRole))) if item else None
+
+        def _export_ranked_poses(self):
+            from ..services.compound_identity import retained_compound_name_for_path
+            from ..services.run_reports import screening_run_identities
+
+            compound = self._selected_screening_compound()
+            if compound is None:
+                return
+            rows = self.results_model.ranked_poses(compound)
+            if not rows:
+                QtWidgets.QMessageBox.warning(self, 'Ranked poses unavailable', 'This compound has no readable retained pose inventory.')
+                return
+            name = retained_compound_name_for_path(compound)
+            run, status = screening_run_identities(self.state).get(compound.parent.parent.resolve(), ('', ''))
+            with StringIO(newline='') as stream:
+                writer = csv.DictWriter(stream, fieldnames=('compound', 'run', 'run_status', *rows[0]))
+                writer.writeheader()
+                writer.writerows(dict(compound=name, run=run, run_status=status, **row) for row in rows)
+                payload = stream.getvalue().encode('utf-8')
+            sources = self._protected_image_sources() + tuple(path for path in compound.rglob('*') if path.is_file())
+            destination = save_results_export(self, f'{compound.name}-ranked-poses.csv', 'CSV (*.csv)',
+                                              lambda: payload, sources)
+            if destination is not None:
+                self.statusBar().showMessage(f'Saved {len(rows)} poses to {destination}', 8000)
 
         def _schedule_session_refresh(self, _state) -> None:
             QtCore.QTimer.singleShot(0, self._poll_refresh)
@@ -6604,22 +7240,49 @@ if QtWidgets is not None:
                 f"{values['score']} kcal/mol · {values['population']} poses"
             )
 
-        def _populate_cluster_comparison(self, compound) -> dict:
+        def _populate_cluster_comparison(self, compound, rows=None, recovery_rows=None) -> dict:
             import math
+            from ..services import pose_recovery
+            from .pose_recovery import set_confidence_cells, set_confidence_visibility
             from .results_review import NumericTableItem
             table = self.cluster_comparison
             selected_rows = table.selectionModel().selectedRows()
             previous = [table.item(selected.row(), 0).data(QtCore.Qt.ItemDataRole.UserRole)
                         for selected in selected_rows if table.item(selected.row(), 0)]
-            rows = self.results_model.cluster_comparison(compound) if compound else ()
+            if rows is None:
+                rows = self.results_model.cluster_comparison(compound) if compound else ()
+            from ..services.ligand_similarity import GUIDANCE
+            notice = getattr(self, "_ligand_warnings", {}).get(compound, "")
+            banner = self.results_review_panel.ligand_warning
+            banner.setText(notice)
+            banner.setToolTip(GUIDANCE)
+            banner.setVisible(bool(notice))
+            if recovery_rows is None:
+                recovery_rows = pose_recovery.review_rows(compound, rows)
+            self.results_review_panel.pose_recovery.show_results(recovery_rows)
+            leading = pose_recovery.by_leading_pose(recovery_rows)
+            estimates = [leading.get((row['analysis'], str(row.get('gnina_pose_id')))) for row in rows]
+            confidence = [pose_recovery.confidence_fields(estimate) for estimate in estimates]
+            native_guide = energy_guide(screen_manifest(compound).get('engine')) if compound else 'unrecorded'
+            set_confidence_visibility(table, 11, confidence)
             gnina = any('gnina_rank' in row for row in rows)
             all_ranked = gnina and all('gnina_rank' in row for row in rows)
+            has_energies = any('gnina_score' not in row and row.get('best_energy_kcal_per_mol') not in (None, '')
+                               for row in rows)
             combined = any(row.get('combined_ranking') for row in rows)
             gnina_errors = sorted({row['gnina_error'] for row in rows if 'gnina_error' in row})
             consensus_notes = sorted({row['consensus_note'] for row in rows if row.get('consensus_note')})
-            table.setColumnHidden(9, not gnina)
-            table.setColumnHidden(10, not gnina)
-            table.horizontalHeaderItem(0).setText('GNINA rank' if all_ranked else 'Rank')
+            self.results_review_panel.cluster_gnina_available = gnina
+            table.horizontalHeaderItem(0).setToolTip('Rank in the cluster review for this site. The heading above the table identifies the ranking method.')
+            ranking_guide = 'consensus' if combined else 'gnina'
+            set_ranking_score_header(table, 13, has_cnn_scores=gnina,
+                                     has_energies=has_energies, cnn_guide=ranking_guide,
+                                     energy_guide=native_guide)
+            set_header_score_help(table, 9, (ranking_guide,) if gnina else (),
+                                  'Highest GNINA CNNscore in the cluster (unitless).')
+            for column, field in ((3, 'best_energy_kcal_per_mol'), (4, 'median_energy_kcal_per_mol')):
+                recorded = any(row.get(field) not in (None, '') for row in rows)
+                set_header_score_help(table, column, (native_guide,) if recorded else (), 'Docking energy (kcal/mol).')
             title = self.results_review_panel.cluster_comparison_label
             title.setText('Cluster comparison · Vina + Boltz-2 consensus' if combined else
                           'Combined ranking unavailable · ranked by GNINA' if all_ranked and consensus_notes else
@@ -6655,23 +7318,46 @@ if QtWidgets is not None:
                             saved_clusters.add(identity)
                     elif item.pose_id is None or (identity in representatives and representatives[identity][1] == item.pose_id):
                         saved_clusters.add(identity)
-            scores = []
+            lowest = {}
             for row in rows:
                 try:
                     score = float(row.get('best_energy_kcal_per_mol'))
-                    scores.append(score if math.isfinite(score) else None)
+                    if math.isfinite(score):
+                        lowest[row['site']] = min(score, lowest.get(row['site'], math.inf))
                 except (TypeError, ValueError):
-                    scores.append(None)
-            lowest = min((score for score in scores if score is not None), default=None)
+                    pass
+            ranked_sites = {row['site'] for row in rows if 'gnina_rank' in row}
+            sites = {row['site']: row.get('site_label', row['site']) for row in rows}
+            site_filter = self.results_review_panel.site_filter
+            choices = [('Best pose per site', 'best'), ('All sites', None), *((label, site) for site, label in sites.items())]
+            with QtCore.QSignalBlocker(site_filter):
+                options = [(site_filter.itemText(i), site_filter.itemData(i)) for i in range(site_filter.count())]
+                same_compound = compound == getattr(self, '_site_filter_compound', None)
+                selected_filter = site_filter.currentData() if same_compound and options else 'best'
+                if options != choices:
+                    site_filter.clear()
+                    for label, value in choices:
+                        site_filter.addItem(label, value)
+                site_filter.setCurrentIndex(max(0, site_filter.findData(selected_filter)))
+            self._site_filter_compound = compound
+            self._multiple_result_sites = len(sites) > 1
             with QtCore.QSignalBlocker(table):
                 sorting = table.isSortingEnabled()
                 table.setSortingEnabled(False)
                 table.setRowCount(len(rows))
                 for index, row in enumerate(rows):
-                    best = row.get('gnina_rank') == 1 if 'gnina_rank' in row else lowest is not None and scores[index] == lowest
+                    if row['site'] in ranked_sites:
+                        best = str(row.get('gnina_rank')) == '1'
+                    else:
+                        best = str(row.get('energy_rank')) == '1'
+                        if row.get('energy_rank') in (None, '') and row['site'] in lowest:
+                            try:
+                                best = float(row.get('best_energy_kcal_per_mol')) == lowest[row['site']]
+                            except (TypeError, ValueError):
+                                pass
                     has_plip = (str(row.get('analysis')), str(int(row['cluster_id']))) in saved_clusters if str(row.get('cluster_id', '')).isdigit() else False
-                    site = row['site'] + ' · Boltz-2' if row.get('pose_source') == 'boltz2' else row['site']
-                    values = (row.get('gnina_rank', row.get('energy_rank')), row.get('cluster_id'), site,
+                    boltz_leader = best and row.get('combined_ranking') and row.get('pose_source') == 'boltz2'
+                    values = (row.get('gnina_rank', row.get('energy_rank')), row.get('cluster_id'), sites[row['site']],
                               row.get('best_energy_kcal_per_mol'), row.get('median_energy_kcal_per_mol'),
                               row.get('pose_count'), row.get('seed_support'), row.get('conformer_support'),
                               'Saved' if has_plip else 'Not yet',
@@ -6688,10 +7374,17 @@ if QtWidgets is not None:
                             font = item.font()
                             font.setBold(True)
                             item.setFont(font)
-                            item.setToolTip('Highest GNINA pose score at this site.' if gnina else
-                                            'Lowest docking energy among this compound’s retained clusters.')
+                            item.setToolTip('Highest GNINA pose score at this site.' if row['site'] in ranked_sites else
+                                            'Lowest docking energy at this site.')
                         if column == 0:
                             item.setData(QtCore.Qt.ItemDataRole.UserRole, row)
+                            item.setData(QtCore.Qt.ItemDataRole.UserRole + 3, best)
+                            if boltz_leader:
+                                item.setText(f'{value}\nBoltz-2')
+                                item.setToolTip(f"Consensus rank 1 · review Boltz-2 pose {row['gnina_pose_id']} "
+                                                'on its predicted receptor.')
+                        if column == 2 and row.get('pose_source') == 'boltz2':
+                            item.setToolTip('Boltz-2 pose on its predicted receptor.')
                         if column == 9 and row.get('gnina_affinity_pk') is not None:
                             item.setToolTip(f"GNINA predicted affinity {row['gnina_affinity_pk']:.2f} pK")
                         if column == 8:
@@ -6701,15 +7394,54 @@ if QtWidgets is not None:
                                 font = item.font()
                                 font.setBold(True)
                                 item.setFont(font)
+                        if column in (3, 4, 9):
+                            cnn_guide = 'consensus' if row.get('pose_source') == 'boltz2' else 'gnina'
+                            mark_score(item, cnn_guide if column == 9 else native_guide, table, value)
                         table.setItem(index, column, item)
+                    set_confidence_cells(table, index, 11, confidence[index], estimates[index])
+                    score = row.get('gnina_score', row.get('best_energy_kcal_per_mol'))
+                    score_text = f'{score:.3f}' if 'gnina_score' in row else str(score if score not in (None, '') else '—')
+                    if gnina and 'gnina_score' not in row and score not in (None, ''):
+                        score_text += '\nkcal/mol'
+                    compact_score = numeric_cell(score, score_text)
+                    compact_score.setToolTip('GNINA CNNscore' if 'gnina_score' in row else 'Docking energy (kcal/mol)')
+                    cnn_guide = 'consensus' if row.get('pose_source') == 'boltz2' else 'gnina'
+                    mark_score(compact_score, cnn_guide if 'gnina_score' in row else native_guide, table, score)
+                    table.setItem(index, 13, compact_score)
                     if any((row.get('analysis'), row.get('cluster_id')) == (old.get('analysis'), old.get('cluster_id')) for old in previous):
                         table.selectionModel().select(table.model().index(index, 0), QtCore.QItemSelectionModel.SelectionFlag.Select | QtCore.QItemSelectionModel.SelectionFlag.Rows)
                 table.setSortingEnabled(sorting)
+            self._apply_result_site_filter()
+            self.results_review_panel.update_result_columns()
             if self._mac_assistant is not None and self._mac_assistant.isVisible():
                 self._mac_assistant.update_results_available()
             return gnina_poses
 
+        def _apply_result_site_filter(self):
+            mode = self.results_review_panel.site_filter.currentData() if getattr(self, '_multiple_result_sites', False) else None
+            table = self.cluster_comparison
+            for index in range(table.rowCount()):
+                item = table.item(index, 0)
+                row = item.data(QtCore.Qt.ItemDataRole.UserRole) if item else None
+                if not row:
+                    continue
+                show = (item.data(QtCore.Qt.ItemDataRole.UserRole + 3) if mode == 'best'
+                        else mode is None or row['site'] == mode)
+                table.setRowHidden(index, not show)
+
+        def _result_site_filter_changed(self):
+            self._apply_result_site_filter()
+            table = self.cluster_comparison
+            if any(not table.isRowHidden(index.row()) for index in table.selectionModel().selectedRows()):
+                return
+            row = next((index for index in range(table.rowCount()) if not table.isRowHidden(index)), None)
+            if row is not None:
+                table.selectRow(row)
+            else:
+                table.clearSelection()
+
         def _show_multiple_result_poses(self, selections) -> None:
+            self._clear_inline_contacts()
             adapter = getattr(self.viewer_coordinator, 'adapter', None)
             if self.viewer_widget is None or not callable(getattr(adapter, 'show_multiple_review_poses', None)):
                 self.statusBar().showMessage('Multiple-pose viewing requires the embedded 3D viewer.', 10000)
@@ -6730,6 +7462,8 @@ if QtWidgets is not None:
         def _cluster_comparison_selected(self) -> None:
             rows = self.cluster_comparison.selectionModel().selectedRows()
             if not rows:
+                self._clear_inline_contacts()
+                self.results_controller.clear()
                 return
             if len(rows) > 1:
                 compound = self._selected_screening_compound()
@@ -6791,13 +7525,26 @@ if QtWidgets is not None:
                                            score, False)
 
         def _screening_result_selection_changed(self) -> None:
+            from ..services.pose_recovery import review_rows
+
             compound = self._selected_screening_compound()
             if getattr(self, '_cluster_interaction_pending', False) and str(compound) != self._cluster_interaction_pending:
                 self._cluster_interaction_pending = False
-            gnina_poses = self._populate_cluster_comparison(compound)
+            cluster_rows = self.results_model.cluster_comparison(compound) if compound else ()
+            recovery_rows = review_rows(compound, cluster_rows)
+            gnina_poses = self._populate_cluster_comparison(compound, cluster_rows, recovery_rows)
             if not self._applying_session_selection:
                 self.session.select_compound(compound)
+            table = self.cluster_comparison
+            default_lead = None
+            if not self._applying_session_selection and not table.selectionModel().selectedRows():
+                visible_rows = [(index, table.item(index, 0).data(QtCore.Qt.ItemDataRole.UserRole))
+                                for index in range(table.rowCount()) if not table.isRowHidden(index)]
+                if len({row['site'] for _, row in visible_rows}) == 1:
+                    default_lead = next(((index, row) for index, row in visible_rows if row.get('combined_ranking')
+                                         and row.get('gnina_rank') == 1 and row.get('pose_source') == 'boltz2'), None)
             records = []
+            lead_diagram = None
             if compound is not None:
                 for interaction in self.results_model.cluster_interactions(self.state, compound):
                     identity = (str(interaction.analysis_root), str(interaction.cluster_id).lstrip('0'))
@@ -6806,6 +7553,10 @@ if QtWidgets is not None:
                         if (interaction.pose_id if interaction.pose_id is not None else vina_pose_id) != wanted:
                             continue
                     records.append((interaction.label, str(interaction.diagram)))
+                    if default_lead is not None:
+                        lead = default_lead[1]
+                        if str(interaction.analysis_root) == lead['analysis'] and interaction.pose_id == lead['gnina_pose_id']:
+                            lead_diagram = str(interaction.diagram)
             control_root = self.state.workflow_data.get("latest_control_output")
             if control_root:
                 for diagram in sorted((Path(control_root) / "report").glob("control_*_plip2d.png")):
@@ -6827,18 +7578,27 @@ if QtWidgets is not None:
                 if restored >= 0:
                     choice.setCurrentIndex(restored)
                 del blocker
+            if default_lead is not None and self.pose_review_mode.currentData() == 'clusters':
+                with QtCore.QSignalBlocker(choice):
+                    choice.setCurrentIndex(choice.findData(lead_diagram) if lead_diagram is not None else -1)
             if getattr(self, '_cluster_interaction_pending', False) and self._current_interaction_diagram:
                 completed = choice.findData(str(self._current_interaction_diagram))
                 if completed >= 0:
                     with QtCore.QSignalBlocker(choice):
                         choice.setCurrentIndex(completed)
                     self._cluster_interaction_pending = False
-            self._populate_expanded_pose_results(compound)
+            self._populate_expanded_pose_results(compound, cluster_rows, recovery_rows)
             self._pose_review_mode_changed()
             if compound is not None and getattr(self, '_workflow_target', None) == 'screening_results_dock':
                 table = self.pose_results if self.pose_review_mode.currentData() == 'all_poses' else self.cluster_comparison
-                if table.rowCount() and not table.selectionModel().hasSelection():
-                    table.selectRow(0)
+                if not any(not table.isRowHidden(index.row()) for index in table.selectionModel().selectedRows()):
+                    if default_lead is not None and table is self.cluster_comparison:
+                        row = default_lead[0]
+                    else:
+                        row = next((index for index in range(table.rowCount()) if not table.isRowHidden(index)), None)
+                    if row is None:
+                        return
+                    table.selectRow(row)
                     return
             # Newly registered batch results must become visible for the
             # selected cluster without requiring another calculation click.
@@ -6857,6 +7617,7 @@ if QtWidgets is not None:
             self.results_review_panel.diagram_choice_label.hide()
             self.cluster_comparison.setVisible(not expanded)
             self.results_review_panel.cluster_comparison_label.setVisible(not expanded)
+            self.results_review_panel.site_filter.setVisible(not expanded and getattr(self, '_multiple_result_sites', False))
             self.interaction_context.setVisible(expanded)
             self.pose_results.setVisible(expanded)
             self.pose_cluster_filter.setVisible(expanded)
@@ -6886,6 +7647,8 @@ if QtWidgets is not None:
                     self.interaction_diagram_view.setText(
                         "Select a retained pose to inspect its exact cluster, score, and interaction view."
                     )
+                    if _args and not self._applying_session_selection:
+                        self._select_boltz_leader_in_all_poses()
                 return
             if getattr(self, '_cluster_interaction_pending', False):
                 return
@@ -6893,12 +7656,58 @@ if QtWidgets is not None:
             self.interaction_context.setText("Cluster synopsis")
             self._show_selected_interaction_diagram()
 
-        def _populate_expanded_pose_results(self, compound: Path | None) -> None:
+        def _select_boltz_leader_in_all_poses(self):
+            selected = self.cluster_comparison.selectionModel().selectedRows()
+            if len(selected) != 1:
+                return
+            cluster = self.cluster_comparison.item(selected[0].row(), 0).data(QtCore.Qt.ItemDataRole.UserRole)
+            if not (cluster.get('combined_ranking') and cluster.get('gnina_rank') == 1
+                    and cluster.get('pose_source') == 'boltz2'):
+                return
+            key = (str(cluster['analysis']), cluster['gnina_pose_id'])
+            for row in range(self.pose_results.rowCount()):
+                item = self.pose_results.item(row, 0)
+                if not self.pose_results.isRowHidden(row) and item.data(QtCore.Qt.ItemDataRole.UserRole) == key:
+                    self.pose_results.selectRow(row)
+                    self.pose_results.scrollToItem(item, QtWidgets.QAbstractItemView.ScrollHint.PositionAtTop)
+                    return
+
+        def _populate_expanded_pose_results(self, compound: Path | None, cluster_rows=None, recovery_rows=None) -> None:
+            from ..services import pose_recovery
+            from .pose_recovery import set_confidence_cells, set_confidence_visibility
             from .results_review import NumericTableItem
             selected_keys = [self.pose_results.item(row.row(), 0).data(QtCore.Qt.ItemDataRole.UserRole)
                              for row in self.pose_results.selectionModel().selectedRows()
                              if self.pose_results.item(row.row(), 0)]
             rows = self.results_model.poses(compound)
+            if recovery_rows is None:
+                clusters = cluster_rows if cluster_rows is not None else self.results_model.cluster_comparison(compound)
+                recovery_rows = pose_recovery.review_rows(compound, clusters) if rows else ()
+            leading = pose_recovery.by_leading_pose(recovery_rows)
+            self.results_review_panel.export_ranked_poses_button.setEnabled(bool(rows))
+            ranked = self.results_model.ranked_poses(compound, inventory=rows, cluster_rows=cluster_rows,
+                                                    recovery_rows=recovery_rows) if rows else ()
+            ranking = {(row['site_key'], row['pose_id']): row for row in ranked}
+            native_guide = energy_guide(screen_manifest(compound).get('engine')) if compound else 'unrecorded'
+            set_confidence_visibility(self.pose_results, 14, ranked)
+            self.results_review_panel.pose_score_columns = {
+                column for column, key in ((11, 'gnina_cnnscore'), (12, 'gnina_predicted_affinity_pk'),
+                                           (13, 'boltz2_predicted_site_pic50')) if any(row[key] is not None for row in ranked)
+            }
+            has_cnn_scores = any(row['gnina_cnnscore'] is not None for row in ranked)
+            has_energies = any(row['gnina_cnnscore'] is None and row['energy_kcal_per_mol'] is not None
+                               for row in ranked)
+            has_boltz_scores = any(row['gnina_cnnscore'] is not None and row['pose_source'] == 'Boltz-2'
+                                   for row in ranked)
+            ranking_guide = 'consensus' if has_boltz_scores else 'gnina'
+            set_ranking_score_header(self.pose_results, 17,
+                                     has_cnn_scores=has_cnn_scores, has_energies=has_energies,
+                                     cnn_guide=ranking_guide, energy_guide=native_guide)
+            set_header_score_help(self.pose_results, 11, (ranking_guide,) if has_cnn_scores else (),
+                                  'GNINA CNNscore (unitless). Higher scores rank first in GNINA groups.')
+            has_docking_energies = any(row['energy_kcal_per_mol'] is not None for row in ranked)
+            set_header_score_help(self.pose_results, 2, (native_guide,) if has_docking_energies else (),
+                                  'Docking energy (kcal/mol).')
             saved_poses = set()
             if compound:
                 for interaction in self.results_model.cluster_interactions(self.state, compound):
@@ -6915,6 +7724,11 @@ if QtWidgets is not None:
             self.pose_results.setSortingEnabled(False)
             self.pose_results.setRowCount(len(rows))
             for row, (analysis, record) in enumerate(rows):
+                site = analysis.parent.name if analysis.parent != compound else 'primary site'
+                rank = ranking[(site, record.pose_id)]
+                cnnscore, gnina_affinity, boltz_affinity = (rank['gnina_cnnscore'], rank['gnina_predicted_affinity_pk'],
+                                                          rank['boltz2_predicted_site_pic50'])
+                cnn_guide = 'consensus' if rank['pose_source'] == 'Boltz-2' else 'gnina'
                 values = (
                     record.pose_id, record.cluster_id,
                     record.score_label if record.energy_kcal_per_mol is not None else '—',
@@ -6922,20 +7736,59 @@ if QtWidgets is not None:
                     record.seed if record.seed is not None else "NA",
                     record.conformer or "NA", record.model if record.model is not None else "NA",
                     'Saved' if (str(analysis), record.pose_id) in saved_poses else 'Not yet',
+                    rank['site'], rank['rank'] if rank['rank'] is not None else '—', rank['ranking_basis'],
+                    f'{cnnscore:.5f}' if cnnscore is not None else '—',
+                    f'{gnina_affinity:.2f}' if gnina_affinity is not None else '—',
+                    f'{boltz_affinity:.2f}' if boltz_affinity is not None else '—',
                 )
+                sortable_values = {0: record.pose_id, 1: record.cluster_id, 2: record.energy_kcal_per_mol,
+                                   4: record.seed, 6: record.model, 9: rank['rank'], 11: cnnscore,
+                                   12: gnina_affinity, 13: boltz_affinity}
                 for column, value in enumerate(values):
-                    item = (NumericTableItem if column in {0, 1, 2, 4, 6} else QtWidgets.QTableWidgetItem)(str(value))
-                    if column in {0, 1, 2, 4, 6}:
-                        numeric = record.energy_kcal_per_mol if column == 2 else value
-                        item.setData(QtCore.Qt.ItemDataRole.UserRole + 1, numeric)
+                    item = (NumericTableItem if column in sortable_values else QtWidgets.QTableWidgetItem)(str(value))
+                    if column in sortable_values:
+                        item.setData(QtCore.Qt.ItemDataRole.UserRole + 1, sortable_values[column])
                     if column == 2:
                         item.setData(QtCore.Qt.ItemDataRole.UserRole + 2, record.score_label)
-                        item.setToolTip(record.score_label)
+                        item.setToolTip(f"{rank['energy_scoring_function']} · {value}"
+                                        if rank['energy_scoring_function'] else record.score_label)
+                    if column in (9, 10, 11, 12, 13):
+                        item.setToolTip(self.pose_results.horizontalHeaderItem(column).toolTip())
+                    if column in (12, 13) and sortable_values[column] is not None:
+                        font = item.font()
+                        font.setUnderline(True)
+                        item.setFont(font)
+                        item.setForeground(self.pose_results.palette().link())
+                        item.setToolTip(item.toolTip() + ' Click for the measured Ki comparison.')
                     if column == 7 and value == 'Saved':
                         item.setForeground(QtGui.QColor('#0759a6'))
                         font = item.font(); font.setBold(True); item.setFont(font)
+                    if column in (2, 11):
+                        mark_score(item, cnn_guide if column == 11 else native_guide,
+                                   self.pose_results, sortable_values[column])
                     item.setData(QtCore.Qt.UserRole, (str(analysis), record.pose_id))
                     self.pose_results.setItem(row, column, item)
+                set_confidence_cells(self.pose_results, row, 14, rank,
+                                     leading.get((str(analysis), str(record.pose_id))))
+                cluster_rank = rank['cluster_review_rank']
+                cluster_text = str(cluster_rank) if cluster_rank is not None else '—'
+                boltz_leader = str(cluster_rank) == '1' and rank['pose_source'] == 'Boltz-2'
+                if boltz_leader:
+                    cluster_text += '\nBoltz-2'
+                cluster_cell = numeric_cell(cluster_rank, cluster_text)
+                cluster_cell.setToolTip(self.pose_results.horizontalHeaderItem(16).toolTip())
+                if boltz_leader:
+                    cluster_cell.setToolTip('Consensus rank 1 · review this Boltz-2 pose on its predicted receptor.')
+                self.pose_results.setItem(row, 16, cluster_cell)
+                score = cnnscore if cnnscore is not None else record.energy_kcal_per_mol
+                score_text = f'{cnnscore:.3f}' if cnnscore is not None else f'{score:g}' if score is not None else '—'
+                if has_cnn_scores and cnnscore is None and score is not None:
+                    score_text += '\nkcal/mol'
+                score_cell = numeric_cell(score, score_text)
+                score_cell.setToolTip(rank['ranking_basis'] + (' (kcal/mol)' if cnnscore is None and score is not None else ''))
+                mark_score(score_cell, cnn_guide if cnnscore is not None else native_guide, self.pose_results, score)
+                self.pose_results.setItem(row, 17, score_cell)
+                self.pose_results.setItem(row, 18, QtWidgets.QTableWidgetItem(rank['pose_source'] or '—'))
             self.pose_results.setSortingEnabled(sorting)
             self.pose_results.blockSignals(False)
             self.pose_results.resizeColumnsToContents()
@@ -6959,6 +7812,46 @@ if QtWidgets is not None:
             self.pose_cluster_filter.setCurrentIndex(max(0, index))
             self.pose_cluster_filter.blockSignals(False)
             self._apply_pose_cluster_filter()
+            self.results_review_panel.update_result_columns()
+
+        def _explain_predicted_affinity(self, item):
+            column = item.column()
+            if (column not in (12, 13) or item.text() == '—'
+                    or QtWidgets.QApplication.keyboardModifiers() != QtCore.Qt.KeyboardModifier.NoModifier):
+                return
+            from .explanations import ExplanationWindow
+            from .. import affinity_reference
+
+            table = self.pose_results
+            site = table.item(item.row(), 8).text()
+            pose = table.item(item.row(), 0).text()
+            if column == 12:
+                estimate = f'{site} · Pose {pose} · GNINA predicted pK {item.text()}'
+                meaning = affinity_reference.GNINA_NOTE
+            else:
+                estimate = f'{site} · Boltz-2 predicted pIC50 {item.text()}'
+                meaning = affinity_reference.BOLTZ_NOTE
+            if getattr(self, '_affinity_explanation', None) is None:
+                self._affinity_explanation = ExplanationWindow('How to read predicted affinity', self)
+                chart_path = Path(__file__).resolve().parents[1] / 'data/affinity_15pgdh_ki.png'
+                chart = QtGui.QPixmap(str(chart_path))
+                if not chart.isNull():
+                    chart_label = QtWidgets.QLabel()
+                    chart_label.setObjectName('affinity_measured_ki_chart')
+                    chart_label.setAccessibleName('GNINA and Boltz-2 predictions versus measured Ki for 43 inhibitors')
+                    chart_label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
+                    chart = chart.scaledToWidth(1280, QtCore.Qt.TransformationMode.SmoothTransformation)
+                    chart.setDevicePixelRatio(2)
+                    chart_label.setPixmap(chart)
+                    self._affinity_explanation.layout().insertWidget(1, chart_label)
+                    self._affinity_explanation.resize(690, 680)
+            dialog = self._affinity_explanation
+            dialog.set_content(
+                f'{estimate}\n\n{meaning}\n\n{affinity_reference.PILOT_NOTES}',
+                reference=(affinity_reference.PUBLICATION, affinity_reference.PUBLICATION_URL),
+            )
+            dialog.show()
+            dialog.raise_()
 
         def _apply_pose_cluster_filter(self, *_args) -> None:
             cluster = self.pose_cluster_filter.currentData()
@@ -6972,6 +7865,8 @@ if QtWidgets is not None:
                 return
             selected = self.pose_results.selectionModel().selectedRows()
             if not selected:
+                self._clear_inline_contacts()
+                self.results_controller.clear()
                 return
             if len(selected) > 1:
                 selections = [self.pose_results.item(row.row(), 0).data(QtCore.Qt.ItemDataRole.UserRole) for row in selected]
@@ -6985,8 +7880,9 @@ if QtWidgets is not None:
             mirrored_selection = self._applying_session_selection
             cluster_id = int(self.pose_results.item(selected[0].row(), 1).text())
             if compound is not None and not mirrored_selection:
+                site = analysis.parent.name if analysis.parent != compound else 'primary site'
                 self.session.select_pose(
-                    compound, analysis, cluster_id, int(pose_id), site=analysis.parent.name,
+                    compound, analysis, cluster_id, int(pose_id), site=site,
                 )
             row = selected[0].row()
             score = self.pose_results.item(row, 2)
@@ -7004,6 +7900,7 @@ if QtWidgets is not None:
                 if cached is not None:
                     self._sync_pose_if_connected(analysis, int(pose_id))
                 else:
+                    self._clear_inline_contacts()
                     adapter = getattr(self.viewer_coordinator, 'adapter', None)
                     if callable(getattr(adapter, 'show_multiple_review_poses', None)):
                         try:
@@ -7205,6 +8102,8 @@ if QtWidgets is not None:
             self._interaction_source_pixmap = None
             self.interaction_diagram_view.clear()
             if not available:
+                self._clear_inline_contacts()
+                message = "Select a pose cluster. If it has no saved contacts, click Calculate PLIP for selected pose."
                 if getattr(self, 'cluster_contact_controls', None) is not None:
                     self.cluster_contact_controls.hide()
                     if (getattr(self, '_linked_pose_active', False)
@@ -7216,14 +8115,12 @@ if QtWidgets is not None:
                         and getattr(self, "_paired_interaction_window", None) is None
                         and not getattr(self, "_evidence_2d_record", None)
                         and not getattr(self, "_evidence_2d_view", None)):
-                    self.linked_pose_panel.clear_pose("No 2D interaction diagram is available for this selection.")
-                self.interaction_diagram_view.setText(
-                    "No retained PLIP 2D diagram is available for this selection. "
-                    "The raw PLIP record remains listed with the study files when generated."
-                )
+                    self.linked_pose_panel.clear_pose(message)
+                self.interaction_diagram_view.setText(message)
                 return
             pixmap = QtGui.QPixmap(str(path))
             if pixmap.isNull():
+                self._clear_inline_contacts()
                 self.interaction_diagram_view.setText(f"Diagram could not be decoded: {path.name}")
                 return
             self._display_interaction_pixmap(pixmap)
@@ -7247,8 +8144,22 @@ if QtWidgets is not None:
         def _present_linked_diagram(self, diagram, *, highlight=False):
             view = pose_view(Path(diagram))
             if view is None:
+                self._clear_inline_contacts()
                 self.linked_pose_panel.clear_pose("Exact 3D coordinates are unavailable for this diagram.")
                 return False
+            contacts = getattr(self, 'inline_contacts', None)
+            if contacts is not None and getattr(self, '_workflow_target', None) == 'screening_results_dock':
+                was_hidden = contacts.isHidden()
+                had_rows = bool(contacts.table.rowCount())
+                contacts.set_report(view.interactions, view.label, pose=view.ligand)
+                has_rows = bool(contacts.table.rowCount())
+                if was_hidden or has_rows != had_rows:
+                    height = self.result_canvas_split.height()
+                    preferred = contacts.minimumSizeHint().height()
+                    if has_rows:
+                        preferred = self.settings.value('review/contact_height', preferred, type=int)
+                    contact_height = min(preferred, max(0, height - self.pose_split.minimumHeight()))
+                    self.result_canvas_split.setSizes([height - contact_height, contact_height])
             if (getattr(self, "_linked_pose_active", False)
                     and self.linked_pose_panel.query == view and not highlight):
                 return True
@@ -7259,7 +8170,21 @@ if QtWidgets is not None:
             self.linked_pose_panel.set_pose(view, reference)
             if not hasattr(self, 'show_2d_interactions') or self.show_2d_interactions.isChecked():
                 self.linked_pose_panel.show()
+                QtCore.QTimer.singleShot(0, self._fit_default_pose_split)
             return self._highlight_linked_ligand(view, highlight=highlight)
+
+        def _clear_inline_contacts(self):
+            contacts = getattr(self, 'inline_contacts', None)
+            if contacts is not None:
+                contacts.clear()
+
+        def _center_result_contact(self, residue):
+            view = self.linked_pose_panel.query
+            adapter = getattr(self.viewer_coordinator, 'adapter', None)
+            if view is None or getattr(adapter, 'review_pose', None) != Path(view.ligand).resolve():
+                self.statusBar().showMessage('Load the selected pose in 3D before centering a contact.', 6000)
+                return
+            self._center_linked_residue(residue)
 
         def _center_linked_residue(self, residue):
             """Center a verified 2D residue in the embedded view."""
@@ -7346,9 +8271,7 @@ if QtWidgets is not None:
                 self.linked_pose_panel.status.setText(f"3D ligand could not be displayed: {exc}")
                 return False
             self._linked_pose_active = True
-            self.linked_pose_panel.status.setText(
-                view.label + (" · highlighted in 3D" if highlight else " · shown in 3D")
-            )
+            self.linked_pose_panel.status.setText(view.label)
             self._show_embedded_viewer()
             return True
 
@@ -7392,6 +8315,7 @@ if QtWidgets is not None:
             self._pose_interaction_job_id = None
             self._pose_interaction_request_id = None
             self._current_interaction_diagram = None
+            self._clear_inline_contacts()
             if self.viewer_widget is not None:
                 self.linked_pose_panel.clear_pose(f"Generating 2D interactions for pose {pose_id}…")
                 if not hasattr(self, 'show_2d_interactions') or self.show_2d_interactions.isChecked():
@@ -7482,8 +8406,13 @@ if QtWidgets is not None:
             ))
 
         def _control_report_path(self):
+            output = self.state.workflow_data.get("latest_control_output")
+            report_folder = (Path(output) / "report").resolve() if output else None
             return next((Path(item.path) for item in reversed(self.state.artifacts)
-                         if item.kind == 'control_report' and Path(item.path).is_file()), None)
+                         if (item.kind == 'control_report' or
+                             (item.kind == 'final_report' and report_folder
+                              and Path(item.path).parent.resolve() == report_folder))
+                         and Path(item.path).is_file()), None)
 
         def open_control_report(self, quality=None):
             path = self._control_report_path()
@@ -7734,6 +8663,11 @@ if QtWidgets is not None:
         def _workspace_geometry_changed(self, geometry) -> None:
             self._fit_workspace_to_display(geometry.size())
 
+        def resizeEvent(self, event) -> None:
+            super().resizeEvent(event)
+            if hasattr(self, 'workspace_controller'):
+                QtCore.QTimer.singleShot(0, self._update_compact_workspace)
+
         def showEvent(self, event) -> None:
             super().showEvent(event)
             handle = self.windowHandle()
@@ -7742,10 +8676,12 @@ if QtWidgets is not None:
                 handle.screenChanged.connect(self._workspace_screen_changed)
             self._workspace_screen_changed(self.screen())
             self.workspace_controller.shown()
+            QtCore.QTimer.singleShot(0, self._update_compact_workspace)
             QtCore.QTimer.singleShot(0, self._fit_pocket_evidence_height)
             from .branding import hide_macos_services
             QtCore.QTimer.singleShot(0, hide_macos_services)
             QtCore.QTimer.singleShot(0, self._poll_refresh)
+            QtCore.QTimer.singleShot(0, self._offer_experimental_sites)
             self._schedule_initial_candidate_review()
 
         def hideEvent(self, event) -> None:
@@ -7754,6 +8690,13 @@ if QtWidgets is not None:
             # a busy event loop can defer that tick after the window is hidden.
             if hasattr(self, 'workspace_controller'):
                 self.workspace_controller.closed()
+
+        def close_for_study_switch(self) -> None:
+            self._switching_study = True
+            try:
+                self.close()
+            finally:
+                self._switching_study = False
 
         def closeEvent(self, event) -> None:
             if getattr(self, "session", None) and getattr(self.session, "reference_dock_process", None) is not None:
@@ -7789,17 +8732,27 @@ if QtWidgets is not None:
             except (FileNotFoundError, ValueError):
                 latest = None
                 active = None
-            if active and active.status.value == "running":
+            batch_active = bool(active and active.request_id and active.request_id.startswith("batch-"))
+            switching = getattr(self, "_switching_study", False)
+            batch_running = not switching and any(
+                job.status.value == "running" and job.request_id and job.request_id.startswith("batch-")
+                for state in self.store.list_studies() if (job := state.active_job)
+            )
+            if batch_running or (active and active.status.value == "running" and not (batch_active and switching)):
                 if self._exit_after_cancel:
                     event.ignore()
                     return
                 message = QtWidgets.QMessageBox(self)
                 message.setIcon(QtWidgets.QMessageBox.Warning)
-                message.setWindowTitle("Scientific stage is still running")
+                message.setWindowTitle("Batch docking is still running" if batch_running else "Scientific stage is still running")
                 message.setText("Docking Universal cannot continue scientific work in the background yet.")
-                message.setInformativeText("Cancel the active stage and exit, or return to the run.")
+                message.setInformativeText(
+                    "Stopping the running jobs leaves the waiting jobs in the queue." if batch_running
+                    else "Cancel the active stage and exit, or return to the run."
+                )
                 cancel_and_exit = message.addButton(
-                    "Cancel stage and exit", QtWidgets.QMessageBox.DestructiveRole,
+                    "Stop jobs and exit" if batch_running else "Cancel stage and exit",
+                    QtWidgets.QMessageBox.DestructiveRole,
                 )
                 return_to_run = message.addButton(
                     "Return to run", QtWidgets.QMessageBox.RejectRole,
@@ -7810,15 +8763,19 @@ if QtWidgets is not None:
                     event.ignore()
                     return
                 try:
-                    self.host_controller.cancel_active_job(latest.revision, active.id)
+                    if batch_running:
+                        self.host_client.request(self.study_id, "batch_screening_stop_running", {})
+                    else:
+                        self.host_controller.cancel_active_job(latest.revision, active.id)
                 except Exception as exc:
                     QtWidgets.QMessageBox.critical(self, "Cancellation could not be requested", str(exc))
                     event.ignore()
                     return
-                self._exit_after_cancel = True
-                self.statusBar().showMessage("Cancelling the active stage before exit…")
-                event.ignore()
-                return
+                if not batch_running:
+                    self._exit_after_cancel = True
+                    self.statusBar().showMessage("Cancelling the active stage before exit…")
+                    event.ignore()
+                    return
             process = getattr(self, "_evidence_2d_process", None)
             if process and process.state() != QtCore.QProcess.ProcessState.NotRunning:
                 process.terminate()

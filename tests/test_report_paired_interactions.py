@@ -10,6 +10,21 @@ report = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(report)
 
 class PairedInteractionTests(unittest.TestCase):
+    def test_contact_measurements_load_in_the_report_runtime(self):
+        from docking_universal.viewer.plip_contacts import contact_measurements
+
+        with tempfile.TemporaryDirectory() as directory:
+            report_path = Path(directory) / 'report.xml'
+            report_path.write_text(
+                '<report><bindingsite><interactions><hydrogen_bonds><hydrogen_bond>'
+                '<dist_d-a>2.8</dist_d-a><donoridx>149</donoridx><acceptoridx>1755</acceptoridx>'
+                '<protisdon>True</protisdon></hydrogen_bond></hydrogen_bonds></interactions></bindingsite></report>'
+            )
+            measurement, = contact_measurements(report_path)
+            self.assertEqual((measurement.donor_atom_id, measurement.acceptor_atom_id, measurement.protein_role),
+                             ('149', '1755', 'Donor'))
+            self.assertEqual(measurement.distances, (('D–A', 2.8),))
+
     def style(self, scene, diagram, xml, **crop):
         from PIL.PngImagePlugin import PngInfo
         from docking_universal.pose_visuals import PAIRED_CONTACT_PALETTE

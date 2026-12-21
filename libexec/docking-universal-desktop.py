@@ -126,7 +126,7 @@ def main() -> int:
                 )), None
             return None, None
 
-        def show_study(selected_study_id):
+        def show_study(selected_study_id, compound=None):
             previous_window = active["window"]
             previous_viewer = active["viewer"]
             if previous_window is not None:
@@ -137,13 +137,15 @@ def main() -> int:
             window = StudyWindow(
                 store, selected_study_id,
                 host_client=host, viewer_coordinator=viewer, viewer_widget=viewer_widget,
+                initial_screening_compound=compound,
             )
             active["window"] = window
             active["viewer"] = viewer
             window.studySwitchRequested.connect(show_study)
+            window.screeningResultRequested.connect(show_study)
             window.showFullScreen() if args.fullscreen else window.showMaximized()
             if previous_window is not None:
-                previous_window.close()
+                previous_window.close_for_study_switch()
                 previous_window.deleteLater()
             return window
 

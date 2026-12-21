@@ -47,9 +47,41 @@ def selected_report(root, fallback=None):
     raise ValueError(f'No retained report is available for {root.name}.')
 
 
+def screening_run_identities(state):
+    """Keep a stable display name for every screening output, including retries."""
+    roots = {}
+    jobs = {job.request_id: job.status.value for job in state.jobs if job.stage == 'screening'}
+    recorded = {}
+    for record in state.workflow_data.get('restartable_stage_requests') or ():
+        output = (record.get('payload') or {}).get('output_directory')
+        if record.get('stage') == 'screening' and output:
+            recorded.setdefault(Path(output).resolve(), jobs.get(record.get('request_id'), ''))
+    for artifact in state.artifacts:
+        if artifact.kind in {'screening_report', 'screening_compound_manifest'}:
+            directory = Path(artifact.path).resolve().parent
+            root = directory.parent if artifact.kind == 'screening_report' else directory.parent.parent
+            if root not in recorded:
+                roots.setdefault(root, '')
+    roots.update(recorded)
+
+    runs, retries, identities = {}, {}, {}
+    for root, status in roots.items():
+        original = root
+        while original.parent.parent.name == '.docking-universal-restart-attempts':
+            original = original.parent.parent.parent / original.name
+        number = runs.setdefault(original, len(runs) + 1)
+        label = f'Run {number}'
+        if root != original:
+            retries[original] = retries.get(original, 0) + 1
+            label += f' · Retry {retries[original]}'
+        identities[root] = (label, status)
+    return identities
+
+
 def available_run_reports(state):
     """Discover one report per retained run; corrected display copies win."""
     roots = {}
+    identities = screening_run_identities(state)
     for artifact in state.artifacts:
         if artifact.kind != 'screening_report':
             continue
@@ -64,7 +96,8 @@ def available_run_reports(state):
                      for item in inventory.get('compounds', []) if item.get('compound_id')]
         except (OSError, ValueError, TypeError, AttributeError):
             report, names = path, []
-        roots[str(root)] = {'root': root, 'report': report, 'names': names}
+        roots[str(root)] = {'root': root, 'report': report, 'names': names,
+                            'label': identities[root][0]}
     return list(roots.values())
 
 
@@ -147,6 +180,31 @@ def export_report(source, output, python_executable, report_script, quality, *, 
     return output
 
 
+def _collect_pose_benchmarks(pages):
+    """Lift only the app's tagged opening paragraph, leaving all results intact."""
+    from .pose_recovery import CONDITIONS, POSE_RANKING_LABELS
+    panels = set()
+    for page in pages:
+        content = page.get_contents()
+        if content is None or b"/DURecoveryV1" not in content.get_data():
+            continue
+        ops = content.operations
+        for i, (args, op) in enumerate(ops):
+            if op != b"BDC" or args[0] != "/DURecoveryV1":
+                continue
+            # Our paragraph contains text only, with no nested marked content.
+            end = next(j for j in range(i + 1, len(ops)) if ops[j][1] == b"EMC")
+            for site, method, n, families in args[1]["/Panels"]:
+                key = (site[1:], method[1:], int(n), int(families))
+                if key[0] not in CONDITIONS or key[1] not in POSE_RANKING_LABELS:
+                    raise ValueError("Unrecognized pose calibration in saved report.")
+                panels.add(key)
+            content.operations = ops[:i] + ops[end + 1:]
+            page.replace_contents(content)
+            break
+    return panels
+
+
 def combine_run_sections(reports, output, *, exported_reports=None):
     from io import BytesIO
     from pypdf import PdfReader, PdfWriter
@@ -159,22 +217,34 @@ def combine_run_sections(reports, output, *, exported_reports=None):
     output = _validate_output(output, sources)
     writer = PdfWriter()
     copies = sources if exported_reports is None else exported_reports
-    for index, (source, copy) in enumerate(zip(sources, copies), 1):
+    panels = set()
+    starts = []
+    for source, copy in zip(sources, copies):
         reader = PdfReader(copy)
         if reader.is_encrypted:
             raise ValueError(f'The report {source.name} is encrypted.')
+        start = len(writer.pages)
+        starts.append((start, source))
+        writer.append(reader, outline_item=source.parent.parent.name)
+        panels.update(_collect_pose_benchmarks(writer.pages[start:start + 2]))
+    # Insert in reverse so page offsets are unchanged for earlier runs.
+    for index, (start, source) in reversed(list(enumerate(starts, 1))):
         heading = BytesIO()
         styles = getSampleStyleSheet()
-        SimpleDocTemplate(heading).build([
+        intro = [
             Paragraph(escape(f'Run {index}: {source.parent.parent.name}'), styles['Title']),
             Spacer(1, 15),
             Paragraph(escape(str(source.parent.parent)), styles['BodyText']),
             Spacer(1, 10),
             Paragraph('The following pages are this run’s retained report. Its methods and provenance apply to this section.', styles['BodyText']),
-        ])
+        ]
+        if index == 1 and panels:
+            from ..recovery_report import pdf_introduction
+            intro += [Spacer(1, 14), pdf_introduction(sorted(panels), styles['BodyText'])]
+        SimpleDocTemplate(heading).build(intro)
         heading.seek(0)
-        writer.append(PdfReader(heading))
-        writer.append(reader, outline_item=source.parent.parent.name)
+        for page in reversed(PdfReader(heading).pages):
+            writer.insert_page(page, index=start)
     with tempfile.NamedTemporaryFile(dir=output.parent, suffix='.pdf', delete=False) as stream:
         temporary = Path(stream.name)
         try:

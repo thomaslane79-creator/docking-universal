@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import threading
+from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
 from typing import Callable
@@ -41,8 +42,14 @@ class JobService:
         request_id: str | None = None,
         expected_revision: int | None = None,
         on_job_persisted: Callable[[Job], None] | None = None,
+        batch_lease: _ScientificJobLease | None = None,
     ) -> ProcessResult:
-        with _ScientificJobLease(self.controller.store):
+        if batch_lease is not None and (
+            batch_lease.handle is None or batch_lease.store is not self.controller.store
+            or stage != "screening" or not request_id or not request_id.startswith("batch-")
+        ):
+            raise ActiveStageError("The batch does not own a screening lease for this workspace")
+        with nullcontext() if batch_lease is not None else _ScientificJobLease(self.controller.store):
             return self._run_owned(
                 study_id, stage, request, cancel_event=cancel_event,
                 on_output=on_output, progress_probe=progress_probe, required_outputs=required_outputs,
@@ -349,7 +356,7 @@ class JobService:
 
 
 class _ScientificJobLease:
-    """One scientific process across all studies in an application workspace."""
+    """Exclusive scientific execution ownership across an application workspace."""
 
     _registry_guard = threading.Lock()
     _locks: dict[str, threading.Lock] = {}

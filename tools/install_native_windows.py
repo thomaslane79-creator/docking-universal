@@ -62,6 +62,8 @@ def copy_application(source: Path, target: Path) -> dict[str, str]:
     files += sorted(path for path in package.rglob("*") if path.is_file()
                     and not {"node_modules", "__pycache__", ".git"}.intersection(path.parts)
                     and (path.suffix == ".py" or path.is_relative_to(package / "data/geostd")
+                         or path in {package / "data/pose_recovery_v1.json",
+                                     package / "data/affinity_15pgdh_ki.png"}
                          or path.is_relative_to(package / "gui/assets/branding")
                          or path.is_relative_to(package / "poseedit_renderer/assets")
                          or (path.parent == package / "poseedit_renderer"

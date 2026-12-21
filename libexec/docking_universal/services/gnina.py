@@ -182,6 +182,8 @@ def _score_batch(executable, receptor, poses, log, *, include_affinity=False):
     # Repeated poses at the end also check positional association within each batch.
     checks = sorted({0, len(poses) // 2, len(poses) - 1}, reverse=True)
     command = [str(executable), "--receptor", str(receptor), "--score_only", "--cpu", "1", "--seed", "20260808"]
+    if os.environ.get("DOCKING_UNIVERSAL_GNINA_CPU_ONLY") == "1":
+        command.append("--no_gpu")
     for pose in [*poses, *(poses[index] for index in checks)]:
         command.extend(("--ligand", str(pose)))
     result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -292,6 +294,12 @@ def rescore(analysis: Path, receptor: Path, executable: Path) -> dict:
 
 def read_ranking(analysis: Path) -> tuple[dict, str | None]:
     """Return retained cluster rankings or the reason the saved ranking is unusable."""
+    receipt, error = read_pose_ranking(analysis)
+    return {str(row['cluster_id']): row for row in receipt.get('clusters', ())}, error
+
+
+def read_pose_ranking(analysis: Path) -> tuple[dict, str | None]:
+    """Return the verified ranking receipt, including scores for all retained poses."""
     receipt = analysis / RANKING_FILE
     if not receipt.is_file():
         return {}, None
@@ -314,6 +322,6 @@ def read_ranking(analysis: Path) -> tuple[dict, str | None]:
             raise ValueError("Saved GNINA affinity estimates differ from the retained pose inventory.")
         if clusters != _rank_clusters(analysis, scores, affinities):
             raise ValueError("Saved GNINA ranking differs from its cluster scores.")
-        return {str(row["cluster_id"]): row for row in clusters}, None
+        return result, None
     except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
         return {}, str(exc)

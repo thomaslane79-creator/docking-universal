@@ -1,6 +1,9 @@
 """Contact geometry from the exact PLIP report; no new chemical perception."""
+from __future__ import annotations
+
 import math
 import xml.etree.ElementTree as ET
+from dataclasses import dataclass
 from ..plip_sites import retained_binding_site
 
 from ..figure_theme import Contact
@@ -15,6 +18,53 @@ PAIRED_CONTACT_PREFIXES = {
 
 
 REPORT_CONTACT_RESIDUE_COLORS = Contact.residue_colors
+
+
+@dataclass(frozen=True)
+class ContactMeasurement:
+    residue: dict
+    kind: str
+    distances: tuple[tuple[str, float], ...]
+    angle: float | None
+    donor_atom_id: str = ''
+    acceptor_atom_id: str = ''
+    protein_role: str = ''
+
+
+def contact_measurements(path):
+    """Expose only measurements recorded for the retained PLIP binding site."""
+    def measure(item, name):
+        try:
+            value = float(item.findtext(name) or '')
+        except ValueError:
+            return None
+        return value if math.isfinite(value) else None
+
+    site = retained_binding_site(ET.parse(path).getroot())
+    rows = []
+    for item in site.findall('interactions/*/*'):
+        kind = item.tag
+        if kind not in STYLES:
+            continue
+        distance_fields = {
+            'hydrogen_bond': (('dist_d-a', 'D–A'), ('dist_h-a', 'H–A')),
+            'water_bridge': (('dist_d-w', 'D–water'), ('dist_a-w', 'A–water')),
+            'pi_stack': (('centdist', 'Centroids'),),
+        }.get(kind, (('dist', ''),))
+        distances = tuple((label, value) for field, label in distance_fields
+                          if (value := measure(item, field)) is not None)
+        angle_field = 'angle' if kind == 'pi_stack' else 'don_angle'
+        angle = measure(item, angle_field)
+        residue = {key: item.findtext(tag) or '' for key, tag in
+                   (('chain', 'reschain'), ('number', 'resnr'), ('name', 'restype'))}
+        donor = acceptor = protein_role = ''
+        if kind == 'hydrogen_bond':
+            donor = (item.findtext('donoridx') or '').strip()
+            acceptor = (item.findtext('acceptoridx') or '').strip()
+            protein_role = {'true': 'Donor', 'false': 'Acceptor'}.get(
+                (item.findtext('protisdon') or '').strip().lower(), '')
+        rows.append(ContactMeasurement(residue, STYLES[kind][0], distances, angle, donor, acceptor, protein_role))
+    return rows
 
 
 def style_paired_report_contacts(cmd):

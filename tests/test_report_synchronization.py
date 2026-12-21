@@ -421,6 +421,30 @@ class ReportSynchronizationTests(unittest.TestCase):
             self.assertEqual(result['selected']['rank_score'],'Not retained in this protocol')
             self.assertNotIn('protocol-selection report',str(result))
 
+    def test_virtual_screen_warnings_stay_with_the_right_ligand(self):
+        from docking_universal.services.ligand_similarity import report_rows
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            compounds = []
+            for key, flag in [("first", "Exact match"), ("second", "Very high similarity"), ("third", "")]:
+                compounds.append(dict(compound_id=key, compound_name=key))
+                folder = root / "compounds" / key
+                folder.mkdir(parents=True)
+                hits = [{"site": "P2", "flag": flag, "ligand": "1ABC · XYZ", "tanimoto": .87}] if flag else []
+                (folder / "screen_manifest.json").write_text(json.dumps({"ligand_similarity": {"matches": hits}}))
+            manifest = dict(study_name="Fixture", study_status="EXPLORATORY_NO_CONTROL",
+                            workflow="screen", configured_engine="vina", completion_status="COMPLETED")
+            with patch.object(RUN.subprocess, "run", side_effect=FileNotFoundError):
+                report = RUN.write_reports(root, manifest, compounds)
+            for name in ("index.html", "study_report.md", "compound_summary.csv"):
+                text = (report / name).read_text()
+                self.assertIn("Exact match · P2 · 1ABC", text)
+                self.assertIn("Very high similarity · P2 · 1ABC", text)
+            summary = json.loads((report / "study_summary.json").read_text())
+            self.assertIn("Exact match · P2 · 1ABC", summary["compounds"][0]["ligand_warning"])
+            self.assertIn("Very high similarity", summary["compounds"][1]["ligand_warning"])
+            self.assertEqual([r[0] for r in report_rows(summary["compounds"])], ["first", "second"])
+
     def test_pdf_html_markdown_share_headers_and_keep_diagnostics_in_csv(self):
         for engine,score_name in [('vina','Vina'),('qvinaw','Vina'),('adgpu','AD4')]:
             with self.subTest(engine=engine), tempfile.TemporaryDirectory() as directory:
@@ -453,6 +477,31 @@ class ReportSynchronizationTests(unittest.TestCase):
                 self.assertEqual(rows[0]['top_cluster_id'],'3')
                 self.assertEqual(compound_overview_rows([{'name':'Compound','best_energy_kcal_per_mol':-6.02}],engine)[0][1:3],
                                  ['Best docking score','Scoring function'])
+
+    def test_reports_distinguish_published_and_locally_calculated_affinities(self):
+        from docking_universal.affinity_reference import PUBLICATION_URL
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            compound = root / "compounds" / "c"
+            compound.mkdir(parents=True)
+            manifest = dict(study_name="Affinity example", study_status="EXPLORATORY_NO_CONTROL",
+                            workflow="screen", configured_engine="vina", completion_status="COMPLETED")
+            site = dict(site=1, method="consensus", status="completed",
+                        representatives=[dict(rank=1, pose=3, source="vina", cnnscore=.72, cnnaffinity_pk=6.23)],
+                        boltz_affinity=dict(status="completed", affinity_log10_ic50_um=-.45))
+            (compound / "screen_manifest.json").write_text(json.dumps({"site_pose_rankings": [site]}))
+            with patch.object(RUN.subprocess, "run", side_effect=FileNotFoundError):
+                report = RUN.write_reports(root, manifest, [dict(compound_id="c", compound_name="Ligand C")])
+            for name in ("index.html", "study_report.md"):
+                text = (report / name).read_text()
+                self.assertIn(PUBLICATION_URL, text)
+                self.assertIn("43 experimental pKi measurements", text)
+                self.assertIn("rescored the authors", text)
+                self.assertIn("6.23", text)
+                self.assertIn("6.45", text)
+                self.assertIn("10.1186/s13321-025-00973-x", text)
+                self.assertIn("redocking", text)
 
 
 if __name__=='__main__':unittest.main()

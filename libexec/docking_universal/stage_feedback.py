@@ -6,6 +6,7 @@ The job's terminal status remains authoritative.
 
 from __future__ import annotations
 
+from math import isfinite
 from pathlib import Path
 from typing import Optional
 from .screening_progress import read_screening_progress
@@ -116,3 +117,50 @@ def control_result_summary(workflow_data: dict) -> str:
         return (f'Control {status}; no control approval was granted. '
                 'Review retained diagnostics before a new attempt. Exploratory reuse requires explicit approval.')
     return str((workflow_data.get('control_site_review') or {}).get('scope_warning') or '')
+
+
+def validated_control_scope(workflow_data: dict) -> bool:
+    setup = workflow_data.get('study_setup') or {}
+    scope = workflow_data.get('control_site_review') or {}
+    return (
+        setup.get('pathway') == 'control'
+        and workflow_data.get('latest_control_status') == 'approved'
+        and (not setup.get('site_review_first') or bool(scope.get('all_selected_sites_validated')))
+    )
+
+
+def control_recovery_evidence(protocol_bundle: Path) -> tuple[str, tuple]:
+    """Read the summary and individual seed measurements from an approved control."""
+    from .services.screening import read_protocol_record
+    try:
+        record = read_protocol_record(protocol_bundle)
+    except (OSError, ValueError):
+        return '', ()
+    if record.get('control_status') != 'approved':
+        return '', ()
+
+    def measurement(value, *, nonnegative=False):
+        if type(value) in (int, float) and isfinite(value) and (not nonnegative or value >= 0):
+            return value
+        return None
+
+    rows = []
+    for seed in record.get('seed_results') or [record]:
+        ranked = seed.get('global_top_ranked_pose') or {}
+        sampled = seed.get('global_best_sampled_pose') or {}
+        rmsd = measurement(ranked.get('top_score_rmsd_angstrom'), nonnegative=True)
+        best = measurement(sampled.get('best_rmsd_angstrom'), nonnegative=True)
+        score = measurement(ranked.get('top_score_affinity_kcal_per_mol'))
+        if rmsd is not None or best is not None or score is not None:
+            rows.append((measurement(seed.get('seed', ranked.get('seed')), nonnegative=True), rmsd, best, score))
+    measured = [row[1] for row in rows if row[1] is not None]
+    if not measured:
+        return '', tuple(rows)
+    low, high = f'{min(measured):.2f}', f'{max(measured):.2f}'
+    distance = f'was {low} Å' if low == high else f'ranged from {low} to {high} Å'
+    seeds = f' across {len(measured)} seeds' if len(measured) > 1 else ''
+    result = f'Top-ranked pose RMSD versus experiment {distance}{seeds}.'
+    threshold = (record.get('acceptance') or {}).get('threshold_angstrom')
+    if type(threshold) in (int, float) and isfinite(threshold) and threshold > 0:
+        result += f' RMSD pass threshold ≤ {threshold:g} Å.'
+    return result, tuple(rows)

@@ -169,6 +169,52 @@ class FakeWidget:
 
 
 class EmbeddedEvidenceCameraTests(unittest.TestCase):
+    def test_receptor_surface_reuses_the_mesh_until_the_box_or_map_changes(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock
+        from docking_universal.viewer.embedded_pymol import RECEPTOR_RAMP, RECEPTOR_SURFACE
+
+        widget = FakeWidget()
+        cmd = widget.cmd
+        cmd.get_model = Mock(return_value=SimpleNamespace(atoms=[], atom=[
+            SimpleNamespace(coord=(0., 0., 0.), index=1),
+        ]))
+        cmd.remove, cmd.select_list, cmd.rebuild = Mock(), Mock(), Mock()
+        cmd.get_setting_float = Mock(return_value=0.0)
+        cmd.ramp_new = Mock(side_effect=lambda name, *args: cmd.objects.append(name))
+        cmd.set = Mock()
+        adapter = EmbeddedPymolAdapter(widget)
+        adapter.set_structure_context('receptor')
+        view = cmd.get_view()
+        manifest = dict(receptor_sha256='receptor', pqr_sha256='pqr-one',
+                        grid_sha256='grid-one', pqr='one.pqr', grid='one.dx')
+        geometry = {f'{field}_{axis}': 18. if field == 'size' else 0.
+                    for field in ('center', 'size') for axis in 'xyz'}
+
+        adapter.show_receptor_surface(manifest, mode='potential', geometry=geometry)
+        initial_rebuilds = cmd.rebuild.call_count
+        self.assertEqual(cmd.rebuild.call_args.args, (RECEPTOR_SURFACE,))
+        self.assertEqual(len(cmd.loads), 2)
+        self.assertEqual(cmd.get_view(), view)
+
+        adapter.hide_receptor_surface()
+        cmd.set.reset_mock()
+        adapter.show_receptor_surface(manifest, mode='potential', geometry=dict(geometry))
+        cmd.set.assert_not_called()
+        adapter.show_receptor_surface(manifest, mode='combined', geometry=geometry)
+        cmd.set.assert_called_once_with('surface_color', -1, RECEPTOR_SURFACE)
+        adapter.show_receptor_surface(manifest, mode='potential', geometry=geometry)
+        self.assertEqual(cmd.set.call_args.args, ('surface_color', RECEPTOR_RAMP, RECEPTOR_SURFACE))
+        self.assertEqual(cmd.rebuild.call_count, initial_rebuilds)
+        self.assertEqual(len(cmd.loads), 2)
+
+        adapter.show_receptor_surface(manifest, mode='potential', geometry=dict(geometry, center_x=40.))
+        self.assertEqual(cmd.rebuild.call_count, initial_rebuilds + 1)
+        self.assertEqual(len(cmd.loads), 2)
+        adapter.show_receptor_surface(dict(manifest, grid_sha256='grid-two'), mode='potential')
+        self.assertEqual(len(cmd.loads), 4)
+        self.assertEqual(cmd.get_view(), view)
+
     def test_pocket_labels_name_only_selected_surfaces(self):
         from unittest.mock import Mock
         widget = FakeWidget()

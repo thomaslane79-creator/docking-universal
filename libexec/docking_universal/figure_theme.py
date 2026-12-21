@@ -28,6 +28,15 @@ class Common:
     evidence = "#009e43"
 
 
+class Recovery:
+    first = "#095da9"
+    any_pose = "#b64b08"
+    axis = "#b8cad8"
+    dark_first = "#78c3ff"
+    dark_any_pose = "#ffae76"
+    dark_axis = "#8093a5"
+
+
 class Plot:
     dpi = 240
     reference_preview_dpi = 108

@@ -207,6 +207,27 @@ class PocketSiteTests(unittest.TestCase):
         self.store.save(state)
         return self.store.load('sites')
 
+    def test_experimental_suggestions_require_distinct_contacting_ligands(self):
+        from docking_universal.pocket_sites import experimental_site_choices
+
+        state = self.pending([('P1', (0., 0., 0.), 18), ('P2', (30., 0., 0.), 18),
+                              ('P3', (60., 0., 0.), 18)])
+        receptor = self.root / 'contact-receptor.pdb'
+        receptor.write_text(''.join(
+            f'ATOM  {i:5d}  CA  ALA A{i:4d}    {x:8.3f}{0.:8.3f}{0.:8.3f}  1.00 20.00           C\n'
+            for i, x in enumerate((2., 32.), 1)))
+        state.artifacts.append(ArtifactRecord('contacts', 'site_review_receptor_structure', str(receptor)))
+        self.related_ligand(state, 'P1', (0., 1.))
+        self.related_ligand(state, 'P2', (30., 31.))
+        self.related_ligand(state, 'P3', (60., 61.))
+        decision = next(d for d in state.pending_decisions if d.kind == 'select_pockets')
+        self.assertEqual(set(experimental_site_choices(state, decision)), {'P1', 'P2'})
+        candidates = state.workflow_data['pocket_candidates']
+        first, second = (candidate['evidence']['experimental_ligand_evidence']['observations'][0]
+                         for candidate in candidates[:2])
+        second['source_ligand_id'] = first['source_ligand_id']
+        self.assertEqual(experimental_site_choices(state, decision), {})
+
     def test_both_experimental_ligands_fully_fit_both_boxes_even_with_much_less_overlap(self):
         state = self.pending([('P1', (0., 0., 0.), 26), ('P2', (10., 0., 0.), 26)])
         self.related_ligand(state, 'P1', (1., 2.))

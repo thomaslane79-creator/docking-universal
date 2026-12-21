@@ -123,15 +123,26 @@ def _boltz_pose_view(analysis, pose_number, ligand, diagram, xml):
                     coordinate_kind="docked", study_receptor=analysis / "receptor.pdb")
 
 
-def control_view(state) -> PoseView | None:
+def control_view(state, *, docked=False) -> PoseView | None:
     root_value = state.workflow_data.get("latest_control_output")
     if not root_value:
         return None
     root = Path(root_value)
+    # Site-first studies retain the control in a child directory. Older
+    # studies may retain the same exact-coordinate artifacts at the root.
+    name = 'control_energy_rank_1_plip2d.png' if docked else 'control_experimental_plip2d.png'
+    for directory in (root / 'control', root):
+        diagram = directory / 'report' / name
+        if Path(str(diagram) + '.view.json').is_file():
+            view = pose_view(diagram)
+            expected = 'docked' if docked else 'experimental'
+            if view is not None and view.coordinate_kind in (expected, 'unknown') and view.experimental != docked:
+                return view
+            return None
+    if docked:
+        return None
     ligands = sorted((root / "00_inputs").glob("*_experimental.sdf"))
     diagrams = root / "report" / "control_experimental_plip2d.png"
-    if Path(str(diagrams) + ".view.json").is_file():
-        return pose_view(diagrams)
     # A single experimentally deposited reference is unambiguous.
     receptors = [root / "report" / "control_pose_analysis" / "receptor.pdb"]
     receptors = [path for path in receptors if path.is_file()]
@@ -222,7 +233,6 @@ def write_comparison_report(path, query, reference, query_3d, reference_3d):
 
 
 class FittedDiagramLabel(InteractionDiagramLabel):
-    resized = QtCore.pyqtSignal()
     residueActivated = QtCore.pyqtSignal(dict)
 
     def residue_boxes(self):
@@ -262,10 +272,6 @@ class FittedDiagramLabel(InteractionDiagramLabel):
                 return
         super().mousePressEvent(event)
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        self.resized.emit()
-
 
 class LinkedPosePanel(QtWidgets.QWidget):
     """A compact diagram companion; the one PyMOL widget remains alongside it."""
@@ -287,22 +293,29 @@ class LinkedPosePanel(QtWidgets.QWidget):
         self._detached_window = None
         layout = QtWidgets.QVBoxLayout(self)
         layout.setContentsMargins(6, 4, 6, 4)
+        layout.setSpacing(4)
         self.heading = QtWidgets.QLabel("2D interactions")
         self.heading.setObjectName('interaction_ligand_heading')
         self.heading.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored, QtWidgets.QSizePolicy.Policy.Fixed)
         self.heading.setEnabled(False)
         heading_row = QtWidgets.QHBoxLayout()
         heading_row.addWidget(self.heading, 1)
+        self.compare = QtWidgets.QCheckBox("Compare control")
+        self.compare.setAccessibleName("Compare experimental control")
+        self.compare.setEnabled(False)
+        self.compare.hide()
+        self.compare.toggled.connect(self._comparison_changed)
+        heading_row.addWidget(self.compare)
         self.close_2d_button = QtWidgets.QToolButton()
         self.close_2d_button.setText('×')
         self.close_2d_button.setToolTip('Close the 2D panel and browse the 3D structure')
         self.close_2d_button.clicked.connect(self.closeRequested.emit)
-        heading_row.addWidget(self.close_2d_button)
-        layout.addLayout(heading_row)
         self.detach_button = QtWidgets.QPushButton("Detach 2D")
         self.detach_button.setEnabled(False)
         self.detach_button.clicked.connect(self.detach_diagram)
-        layout.addWidget(self.detach_button)
+        heading_row.addWidget(self.detach_button)
+        heading_row.addWidget(self.close_2d_button)
+        layout.addLayout(heading_row)
         self.zoom_controls = QtWidgets.QWidget()
         tools = QtWidgets.QHBoxLayout(self.zoom_controls)
         tools.setContentsMargins(0, 0, 0, 0)
@@ -313,10 +326,6 @@ class LinkedPosePanel(QtWidgets.QWidget):
             tools.addWidget(button)
         self.zoom_controls.hide()
         layout.addWidget(self.zoom_controls)
-        self.compare = QtWidgets.QCheckBox("Compare experimental control")
-        self.compare.setEnabled(False)
-        self.compare.toggled.connect(self._comparison_changed)
-        layout.addWidget(self.compare)
         self.images = QtWidgets.QSplitter(QtCore.Qt.Orientation.Vertical)
         self.query_image = self._image("Select a docked pose to view its 2D interactions.")
         self.control_image = self._image("Experimental control diagram unavailable.")
@@ -326,6 +335,7 @@ class LinkedPosePanel(QtWidgets.QWidget):
             scroll.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
             scroll.setWidget(label)
             scroll.setWidgetResizable(False)
+            scroll.viewport().installEventFilter(self)
             self._scrolls[label] = scroll
             self.images.addWidget(scroll)
         self._scrolls[self.control_image].hide()
@@ -346,6 +356,10 @@ class LinkedPosePanel(QtWidgets.QWidget):
         self.query_image.activated.connect(lambda: self._activate(self.query))
         self.control_image.activated.connect(lambda: self._activate(self.reference))
 
+    def set_compact_header(self, compact):
+        self.compare.setText("Control" if compact else "Compare control")
+        self.close_2d_button.setVisible(not compact)
+
     def _image(self, text):
         label = FittedDiagramLabel(text)
         label.setAlignment(QtCore.Qt.AlignmentFlag.AlignCenter)
@@ -354,7 +368,6 @@ class LinkedPosePanel(QtWidgets.QWidget):
         label.setSizePolicy(QtWidgets.QSizePolicy.Policy.Ignored,
                             QtWidgets.QSizePolicy.Policy.Ignored)
         label.setCursor(QtCore.Qt.CursorShape.PointingHandCursor)
-        label.resized.connect(self._fit)
         return label
 
     def _activate(self, view):
@@ -395,8 +408,8 @@ class LinkedPosePanel(QtWidgets.QWidget):
         self.reference = reference
         self.detach_button.setEnabled(True)
         self.compare.setVisible(reference is not None)
-        self.details.setVisible(reference is not None)
-        self.export_button.setVisible(reference is not None)
+        self.details.setVisible(reference is not None and self.compare.isChecked())
+        self.export_button.setVisible(reference is not None and self.compare.isChecked())
         self.control_image.setVisible(reference is not None and self.compare.isChecked())
         self._scrolls[self.control_image].setVisible(reference is not None and self.compare.isChecked())
         name = retained_ligand_name(query)
@@ -427,8 +440,11 @@ class LinkedPosePanel(QtWidgets.QWidget):
         self._fit()
 
     def _comparison_changed(self, checked):
-        self.control_image.setVisible(checked and self.reference is not None)
-        self._scrolls[self.control_image].setVisible(checked and self.reference is not None)
+        visible = checked and self.reference is not None
+        self.control_image.setVisible(visible)
+        self._scrolls[self.control_image].setVisible(visible)
+        self.details.setVisible(visible)
+        self.export_button.setVisible(visible)
         QtCore.QTimer.singleShot(0, self._fit)
 
     def detach_diagram(self):
@@ -468,6 +484,15 @@ class LinkedPosePanel(QtWidgets.QWidget):
         self._zoom = None
         self._fit()
 
+    def fitted_query_width(self):
+        """Panel width needed to fit the whole diagram at the current height."""
+        pixmap = self._pixmaps.get(self.query_image)
+        viewport = self._scrolls[self.query_image].viewport()
+        if pixmap is None or pixmap.isNull() or viewport.height() < 40 or self.compare.isChecked():
+            return None
+        padding = self.width() - viewport.width()
+        return round(viewport.height() * pixmap.width() / pixmap.height()) + padding
+
     def zoom_diagram(self, factor):
         self._zoom = max(0.1, min(4.0, factor))
         self._fit()
@@ -491,22 +516,32 @@ class LinkedPosePanel(QtWidgets.QWidget):
 
     def _fit(self, *_args):
         if self.query and getattr(self, '_ligand_heading', ''):
-            self.heading.setText(self.heading.fontMetrics().elidedText(
-                self._ligand_heading, QtCore.Qt.TextElideMode.ElideMiddle, max(80, self.heading.width() - 24)))
+            available = self.heading.width()
+            text_width = self.heading.fontMetrics().horizontalAdvance
+            self.heading.setText(next((title for title in (self._ligand_heading, '2D interactions', '2D')
+                                       if text_width(title) <= available), ''))
         for label, pixmap in self._pixmaps.items():
-            if not pixmap.isNull():
-                size = self._scrolls[label].viewport().size()
+            scroll = self._scrolls[label]
+            if not pixmap.isNull() and not scroll.isHidden():
+                viewport = scroll.viewport()
+                size = viewport.size()
                 if size.width() < 40 or size.height() < 40:
-                    QtCore.QTimer.singleShot(0, self._fit)
                     continue
                 target = size if self._zoom is None else QtCore.QSize(
                     max(1, round(pixmap.width() * self._zoom)), max(1, round(pixmap.height() * self._zoom)))
-                image = pixmap.scaled(target,
+                dpi_scale = viewport.devicePixelRatioF()
+                image = pixmap.scaled(target * dpi_scale,
                                       QtCore.Qt.AspectRatioMode.KeepAspectRatio,
                                       QtCore.Qt.TransformationMode.SmoothTransformation)
+                image.setDevicePixelRatio(dpi_scale)
                 label.setScaledContents(False)
                 label.setPixmap(image)
-                label.resize(image.size())
+                label.resize(image.deviceIndependentSize().toSize())
+
+    def eventFilter(self, watched, event):
+        if event.type() in (QtCore.QEvent.Type.Resize, getattr(QtCore.QEvent.Type, 'DevicePixelRatioChange', None)):
+            QtCore.QTimer.singleShot(0, self._fit)
+        return super().eventFilter(watched, event)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)

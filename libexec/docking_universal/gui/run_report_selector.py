@@ -18,7 +18,7 @@ class RunReportSelector(QtWidgets.QDialog):
             names = ', '.join(record['names'][:4]) or 'compound names unavailable'
             if len(record['names']) > 4:
                 names += f" and {len(record['names']) - 4} more"
-            item = QtWidgets.QListWidgetItem(f'{root.name} · {names}')
+            item = QtWidgets.QListWidgetItem(f"{record.get('label', root.name)} · {names}")
             item.setToolTip(str(root))
             item.setData(QtCore.Qt.ItemDataRole.UserRole, record)
             item.setFlags(item.flags() | QtCore.Qt.ItemFlag.ItemIsUserCheckable)

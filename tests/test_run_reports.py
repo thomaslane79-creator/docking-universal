@@ -11,6 +11,7 @@ from reportlab.pdfgen import canvas
 
 from docking_universal.services.run_reports import (
     available_run_reports, build_merged_report, combine_run_sections, export_report, require_matching_methods,
+    screening_run_identities,
 )
 from docking_universal.models import ArtifactRecord
 from docking_universal.state import StudyState
@@ -24,6 +25,20 @@ class RunReportsTests(unittest.TestCase):
 
     def tearDown(self):
         self.temporary.cleanup()
+
+    def test_retry_retains_its_run_number_and_distinguishes_attempts(self):
+        first, second = self.runs
+        retry = first.parent / '.docking-universal-restart-attempts' / 'attempt-a' / first.name
+        retry_again = retry.parent / '.docking-universal-restart-attempts' / 'attempt-b' / retry.name
+        outputs = (first, retry, retry_again, second)
+        state = SimpleNamespace(artifacts=[], workflow_data={'restartable_stage_requests': [
+            dict(stage='screening', request_id=str(i), payload={'output_directory': str(root)})
+            for i, root in enumerate(outputs)
+        ]}, jobs=[SimpleNamespace(stage='screening', request_id=str(i), status=SimpleNamespace(value=status))
+                  for i, status in enumerate(('failed', 'failed', 'completed', 'completed'))])
+        self.assertEqual(list(screening_run_identities(state).values()), [
+            ('Run 1', 'failed'), ('Run 1 · Retry 1', 'failed'), ('Run 1 · Retry 2', 'completed'), ('Run 2', 'completed'),
+        ])
 
     def make_run(self, name):
         root = self.root / name
@@ -59,6 +74,28 @@ class RunReportsTests(unittest.TestCase):
         self.assertEqual([p.read_bytes() for p in reports], before)
         with self.assertRaisesRegex(ValueError, 'cannot be overwritten'):
             combine_run_sections(reports, reports[0])
+
+    def test_saved_sections_collect_benchmark_context_once(self):
+        from reportlab.platypus import Paragraph, SimpleDocTemplate
+        from reportlab.lib.styles import getSampleStyleSheet
+        from docking_universal.recovery_report import pdf_introduction
+        style = getSampleStyleSheet()["BodyText"]
+        inputs = [r / "report" / "run.pdf" for r in self.runs]
+        for i, path in enumerate(inputs):
+            panels = [("predicted", "gnina", 220, 69)]
+            if i:
+                panels.append(("supplied", "consensus", 172, 45))
+            SimpleDocTemplate(str(path)).build([pdf_introduction(panels, style), Paragraph(f"Result {i}", style)])
+        before = [p.read_bytes() for p in inputs]
+        output = self.root / "together.pdf"
+        combine_run_sections(inputs, output)
+        pages = [p.extract_text() for p in PdfReader(output).pages]
+        self.assertIn("220 eligible", pages[0])
+        self.assertIn("172 eligible", pages[0])
+        self.assertEqual("".join(pages).count("How to read pose confidence"), 1)
+        self.assertIn("Result 0", pages[1])
+        self.assertIn("Result 1", pages[3])
+        self.assertEqual([p.read_bytes() for p in inputs], before)
 
     def test_pdf_export_preserves_source_and_passes_quality(self):
         source = self.runs[0] / 'report' / 'run.pdf'

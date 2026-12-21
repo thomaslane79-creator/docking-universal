@@ -1,6 +1,5 @@
 """Place a screened ligand using an explicitly selected experimental analogue."""
 
-from itertools import combinations, product
 import json
 import math
 import os
@@ -10,14 +9,13 @@ import subprocess
 
 from docking_universal_dock import DockOptions, resolve_engine
 from docking_universal_region import parse_box_config
+from ..score_guidance import GUIDES
 
 from .ligand_receptor_contacts import receptor_contacts
+from .ligand_similarity import POLICY, LigandCheck, _core_mappings
 from .reference_dock import _inside, _molecule, _reference, _verified, _verify_study_inputs, _write_sdf
 
 
-CORE_ATOMS = 12
-CORE_FRACTION = 0.60
-MAX_MATCHES = 16
 SEED = 20260808
 STARTS = 8
 MAX_CORE_RMSD = 1.25
@@ -29,58 +27,6 @@ def _write_json(path, record):
     temporary = path.with_suffix(".tmp")
     temporary.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n", encoding="utf-8")
     temporary.replace(path)
-
-
-def _core_mappings(query, template):
-    from rdkit import Chem
-    from rdkit.Chem import rdFMCS
-
-    requirements = rdFMCS.MCSParameters()
-    requirements.Timeout = 3
-    requirements.AtomTyper = rdFMCS.AtomCompare.CompareElements
-    requirements.BondTyper = rdFMCS.BondCompare.CompareOrderExact
-    atoms = requirements.AtomCompareParameters
-    atoms.MatchChiralTag = atoms.MatchFormalCharge = atoms.MatchIsotope = atoms.RingMatchesRingOnly = True
-    bonds = requirements.BondCompareParameters
-    bonds.MatchStereo = bonds.RingMatchesRingOnly = bonds.CompleteRingsOnly = bonds.MatchFusedRingsStrict = True
-    bonds.MatchFusedRings = True
-    match = rdFMCS.FindMCS([query, template], requirements)
-    if match.canceled:
-        raise ValueError("Shared-scaffold search exceeded its time limit.")
-    minimum = max(CORE_ATOMS, CORE_FRACTION * max(query.GetNumHeavyAtoms(), template.GetNumHeavyAtoms()))
-    if match.numAtoms < minimum:
-        raise ValueError("Shared scaffold is too small.")
-    core = Chem.MolFromSmarts(match.smartsString)
-    permutations = [mol.GetSubstructMatches(core, useChirality=True, uniquify=False, maxMatches=MAX_MATCHES + 1)
-                    for mol in (query, template)]
-    if any(not group or len(group) > MAX_MATCHES for group in permutations):
-        raise ValueError("The shared scaffold has no unambiguous bounded atom mapping.")
-    mappings = {
-        tuple(sorted((i, j) for i, j in zip(left, right) if query.GetAtomWithIdx(i).GetAtomicNum() > 1))
-        for left, right in product(*permutations)
-        if _compatible_mapping(query, template, list(zip(left, right)))
-    }
-    heavy_count = max(map(len, mappings), default=0)
-    if heavy_count < minimum:
-        raise ValueError("The shared scaffold has no chemically consistent heavy-atom mapping.")
-    return heavy_count, sorted(row for row in mappings if len(row) == heavy_count)
-
-
-def _compatible_mapping(query, template, pairs):
-    # RDKit's MCS SMARTS can contain alternatives. A match to the SMARTS by
-    # each molecule does not by itself imply a compatible pair of matches.
-    def atom_signature(atom):
-        return (atom.GetAtomicNum(), atom.GetIsotope(), atom.GetFormalCharge(), atom.GetIsAromatic(),
-                atom.IsInRing(), atom.GetProp("_CIPCode") if atom.HasProp("_CIPCode") else None)
-
-    def bond_signature(bond):
-        return (bond.GetBondType(), bond.IsInRing(), bond.GetStereo()) if bond is not None else None
-
-    return all(atom_signature(query.GetAtomWithIdx(i)) == atom_signature(template.GetAtomWithIdx(j))
-               for i, j in pairs) and all(
-        bond_signature(query.GetBondBetweenAtoms(i, k)) == bond_signature(template.GetBondBetweenAtoms(j, l))
-        for (i, j), (k, l) in combinations(pairs, 2)
-    )
 
 
 def _query(request):
@@ -102,46 +48,49 @@ def _heavy_points(molecule):
 def scan_templates(request, output):
     """Audit aligned ligand evidence and rank matching cores by bidirectional coverage."""
     from rdkit import Chem
-    from rdkit.Chem.MolStandardize import rdMolStandardize
 
     query = _query(request)
     box = parse_box_config(Path(request["box"]))
     contacts = receptor_contacts(Path(request["receptor"]))
     if contacts is None:
         raise ValueError("The retained receptor contacts could not be verified.")
-    uncharger = rdMolStandardize.Uncharger()
-
-    def connectivity(molecule):
-        return Chem.MolToSmiles(uncharger.uncharge(molecule), isomericSmiles=False)
-
-    query_graph = connectivity(query)
+    check = LigandCheck(query)
     choices, skipped = [], []
     for index, source in enumerate(request["references"], 1):
         directory = output / f"template-{index:04d}"
+        similarity = {}
         try:
             template = Chem.RemoveHs(_reference(source, directory))
-            if len(Chem.GetMolFrags(template)) != 1 or connectivity(template) == query_graph:
-                raise ValueError("Use a single connected ligand with distinct connectivity from the query.")
+            if len(Chem.GetMolFrags(template)) != 1:
+                raise ValueError("Use a single connected ligand.")
+            similarity = check.compare(template)
+            if similarity["exclude_from_guidance"]:
+                raise ValueError(f"{similarity['flag']} with the query. Choose a distinct analogue.")
             points = _heavy_points(template)
             if not _inside(points, box) or not contacts.touches(points):
                 raise ValueError("Aligned template must fit the approved box and contact the retained receptor.")
             core, mappings = _core_mappings(query, template)
+            check.add_core(similarity, template, core)
             directory.mkdir(exist_ok=True)
             template_sdf = directory / "aligned_template.sdf"
             _write_sdf(template_sdf, template)
             choices.append({
                 "id": directory.name, "source": source, "template_sha256": _verified(template_sdf),
+                "similarity": similarity,
                 "core_atoms": core, "query_fraction": core / query.GetNumHeavyAtoms(),
                 "template_fraction": core / template.GetNumHeavyAtoms(), "mappings": mappings,
             })
         except (OSError, ValueError, RuntimeError, KeyError) as exc:
-            skipped.append({"source": source["label"], "reason": str(exc)})
+            skipped.append({"source": source["label"], "reason": str(exc), "similarity": similarity})
     choices.sort(key=lambda row: (
         -min(row["query_fraction"], row["template_fraction"]), -row["core_atoms"],
         row["source"].get("ca_rmsd_angstrom") if row["source"].get("ca_rmsd_angstrom") is not None else math.inf,
         row["source"]["label"],
     ))
-    _write_json(output / "templates.json", {"templates": choices, "excluded": skipped})
+    _write_json(output / "templates.json", {
+        "templates": choices, "excluded": skipped,
+        "similarity_policy": POLICY,
+    })
 
 
 def _anchor_start(query, template, mappings, seed):
@@ -214,7 +163,8 @@ def run_template_guidance(request, output):
     query.RemoveAllConformers()
     choices_file = output / "templates.json"
     _verified(choices_file, request["scan_sha256"])
-    choices = json.loads(choices_file.read_text(encoding="utf-8"))["templates"]
+    scan = json.loads(choices_file.read_text(encoding="utf-8"))
+    choices = scan["templates"]
     choice = next((row for row in choices if row["id"] == request["template_id"]), None)
     if choice is None:
         raise ValueError("Select a template from the verified scaffold scan.")
@@ -278,8 +228,11 @@ def run_template_guidance(request, output):
         winner = _molecule(output / poses[0]["file"])
         pose_distance = rdMolAlign.CalcRMS(winner, independent_pose, maxMatches=10000)
         _write_sdf(output / "template_guided_pose.sdf", winner)
+    flagged = [r for r in scan.get("excluded", []) if r.get("similarity", {}).get("flag")]
     _write_json(output / "comparison.json", {
         "schema_version": 1, **request, "template": choice, "candidates": poses,
+        "similarity_policy": scan.get("similarity_policy"),
+        "flagged_exclusions": flagged,
         "rejected": rejected, "vina_version": (version.stdout or version.stderr).strip(),
         "rmsd_to_independent_pose_angstrom": pose_distance,
         "seed": SEED, "starts": STARTS, "core_rmsd_limit_angstrom": MAX_CORE_RMSD,
@@ -290,9 +243,14 @@ def run_template_guidance(request, output):
         f"Pocket {request['site_label']} · Template **{choice['source']['label']}**",
         f"Shared scaffold covers {choice['core_atoms']} heavy atoms "
         f"({choice['query_fraction']:.0%} of the query, {choice['template_fraction']:.0%} of the template).",
-        "",
-        f"{len(poses)} of {STARTS} placements passed the scaffold, box and receptor checks.",
     ]
+    similarity = choice.get("similarity")
+    if similarity:
+        report.append(f"Morgan fingerprint Tanimoto similarity {similarity['tanimoto']:.3f}.")
+        if similarity["flag"]:
+            report.extend(["", f"**{similarity['flag']}.** The known ligand may strongly influence this pose. "
+                           "Treat it as a template-guided prediction."])
+    report.extend(["", f"{len(poses)} of {STARTS} placements passed the scaffold, box and receptor checks."])
     if poses:
         best = poses[0]
         report.extend([
@@ -301,5 +259,14 @@ def run_template_guidance(request, output):
             f"Distance from selected independent pose **{pose_distance:.2f} Å RMSD** in the same receptor frame.",
             "The analysis folder contains the template, selected independent pose and refined query pose as SDFs.",
         ])
+    if flagged:
+        report.extend(["", "### Similar ligands excluded from placement", ""])
+        for row in flagged:
+            reason = row["reason"] if row["similarity"]["exclude_from_guidance"] else f"{row['similarity']['flag']} · {row['reason']}"
+            report.append(f"- {row['source']} · {reason}")
     report.extend(["", "The existing cluster ranking and any control redocking are independent of this analysis."])
+    if similarity:
+        report.extend(["", GUIDES["similarity"].markdown()])
+    if poses:
+        report.extend(["", GUIDES["vina"].markdown()])
     (output / "comparison.md").write_text("\n".join(report) + "\n", encoding="utf-8")

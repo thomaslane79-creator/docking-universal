@@ -159,6 +159,51 @@ def candidate_ligands(state, candidate, geometry):
     return records
 
 
+def experimental_site_choices(state, decision):
+    """Compare distinct, retained binding-site observations for the pending review."""
+    from .services.ligand_receptor_contacts import study_receptor_contacts
+    from .services.pocket_review import _other_input_ligands
+
+    contacts = study_receptor_contacts(state)
+    if contacts is None or len(decision.options) < 2:
+        return {}
+    candidates = state.workflow_data.get('pocket_candidates') or []
+    allowed = {option.value for option in decision.options}
+    artifacts = {artifact.id: artifact for artifact in state.artifacts}
+    deposited = _other_input_ligands(state, selected=None)
+    tiers = {'input_structure': 2, 'same_protein': 2, 'exact_sequence_match': 2,
+             'close_structural_homolog': 1}
+    by_site = {}
+    by_observation = {}
+    for candidate in candidates:
+        identity = candidate['id']
+        if identity not in allowed:
+            continue
+        try:
+            geometry = _verified_geometry(artifacts[candidate['box_artifact_id']])
+        except (OSError, KeyError, ValueError):
+            continue
+        observations = [record['observation'] for record in candidate_ligands(state, candidate, geometry).values()]
+        observations.extend(observation for points, observation in deposited if ligand_fits(points, geometry))
+        for observation in observations:
+            tier = tiers.get(observation.get('evidence_class'))
+            path = observation.get('aligned_ligand_pdb')
+            if not tier or not path or not contacts.touches_file(path):
+                continue
+            key = observation.get('source_ligand_id') or path
+            by_observation.setdefault(key, set()).add(identity)
+            fit = observation.get('ca_rmsd_angstrom')
+            if not isinstance(fit, (int, float)) or not math.isfinite(fit) or fit < 0:
+                fit = None
+            # A deposited observation is in the input frame already.
+            if observation.get('evidence_class') == 'input_structure':
+                fit = 0.0
+            record = (tier, observation.get('entry'), observation.get('ligand'), fit)
+            by_site.setdefault(identity, {})[key] = record
+    return {site: distinct for site, records in by_site.items()
+            if (distinct := tuple(record for key, record in records.items() if len(by_observation[key]) == 1))}
+
+
 def consolidate_site_candidates(state, *, approved_ids=()):
     """Return copied candidate records plus a lossless grouping receipt."""
     originals = state.workflow_data.get('pocket_candidates') or []

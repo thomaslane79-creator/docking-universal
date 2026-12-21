@@ -19,6 +19,18 @@ SPEC.loader.exec_module(RUNNER)
 
 
 class RunCommandSyntaxTests(unittest.TestCase):
+    def test_reviewed_control_report_uses_the_preparation_record_in_its_protocol(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            study = Path(temporary)
+            protocol = study / "control/04_redocking/vina/repeatability/protocol.json"
+            protocol.parent.mkdir(parents=True)
+            protocol.write_text(json.dumps({
+                "schema_name": "docking-universal-protocol",
+                "receptor_preparation": {"path": "strict Meeko; PDBFixer was not needed"},
+            }))
+            self.assertEqual(RUNNER.receptor_preparation_summary(study),
+                             "strict Meeko; PDBFixer was not needed")
+
     def test_primary_adfr_summary_uses_recorded_backend(self):
         with tempfile.TemporaryDirectory() as temporary:
             study = Path(temporary)

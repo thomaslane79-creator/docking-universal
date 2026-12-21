@@ -104,6 +104,10 @@ class ReclusteringTests(unittest.TestCase):
         self.assertIsNone(error)
         self.assertEqual((ranking['3']['rank'], ranking['3']['pose_id']), (1, 3))
         self.assertEqual((ranking['1']['rank'], ranking['1']['pose_id']), (2, 2))
+        from docking_universal.gui.results_model import ResultsReviewModel
+        ranked = ResultsReviewModel.ranked_poses(self.root)
+        self.assertEqual([(row['pose_id'], row['gnina_cnnscore'], row['cluster_review_rank']) for row in ranked],
+                         [(3, .90, 1), (2, .42, 2), (1, .15, None)])
         with patch('docking_universal.services.gnina.subprocess.run',
                    return_value=subprocess.CompletedProcess([], 0, 'CNNscore: 0.5\n', '')):
             result = rescore(self.source, self.source / 'receptor.pdb', Path(sys.executable))

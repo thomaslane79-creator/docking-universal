@@ -116,6 +116,29 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertTrue(control.ligand_surface.isHidden())
         adapter.set_ligand_surface_visible.assert_called_with(False)
 
+    def test_template_picker_shows_identity_exclusions_and_high_similarity(self):
+        from docking_universal.gui.qt import QtWidgets
+        from docking_universal.services.ligand_similarity import POLICY
+
+        path = self.root / "templates.json"
+        scan = {"templates": [], "similarity_policy": POLICY,
+                "excluded": [{"source": "1ABC · ABC", "similarity": {"flag": "Exact match"}}]}
+        path.write_text(json.dumps(scan))
+        plan = {"site_label": "P1"}
+        choose = self.window._choose_guidance_template
+        with patch.object(QtWidgets.QMessageBox, "information") as info:
+            self.assertFalse(choose(self.window, "Test", self.root, plan))
+            self.assertIn("Exact match · excluded · 1ABC", info.call_args.args[2])
+        scan["templates"].append({"source": {"label": "2DEF · DEF"}, "id": "t2", "core_atoms": 18,
+                                  "template_fraction": 1., "query_fraction": .9,
+                                  "similarity": {"flag": "Very high similarity", "tanimoto": .6}})
+        path.write_text(json.dumps(scan))
+        with patch.object(QtWidgets.QInputDialog, "getItem", side_effect=lambda *a, **kw: (a[3][0], True)) as picker:
+            self.assertTrue(choose(self.window, "Test", self.root, plan))
+            self.assertIn("Exact match", picker.call_args.args[2])
+            self.assertIn("Very high similarity", picker.call_args.args[3][0])
+            self.assertEqual(plan["template_id"], "t2")
+
     def test_reference_dock_reports_missing_scientific_host_without_starting_a_worker(self):
         from docking_universal.gui.qt import QtWidgets
 
@@ -1131,6 +1154,190 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertEqual(window.pocket_engine.currentData(), 'fpocket')
         self.assertTrue(previous_output.is_dir())
 
+    def test_switching_studies_leaves_an_active_batch_job_running(self):
+        from docking_universal.gui.qt import QtWidgets
+
+        state = self.store.load('desktop')
+        state.jobs = [Job(id='batch-job', stage='screening', status=JobStatus.RUNNING,
+                          request_id='batch-example-1-1')]
+        self.store.save(state)
+        self.window.show()
+        try:
+            with patch.object(QtWidgets.QMessageBox, 'exec') as prompt:
+                self.window.close_for_study_switch()
+            prompt.assert_not_called()
+            self.assertFalse(self.window.isVisible())
+            self.assertEqual(self.store.load('desktop').active_job.id, 'batch-job')
+        finally:
+            state = self.store.load('desktop')
+            state.jobs[0].status = JobStatus.COMPLETED
+            self.store.save(state)
+
+    def test_batch_results_open_the_selected_registered_run_and_receptor(self):
+        from docking_universal.gui.batch_screening import BatchScreeningDialog
+        from docking_universal.gui.qt import QtCore
+        from PyQt6.QtTest import QSignalSpy
+
+        StudyController(self.store).create_study('other', 'Second receptor')
+        outputs = [self.root / name for name in ('older', 'latest', 'other')]
+        for study, roots in (('desktop', outputs[:2]), ('other', outputs[2:])):
+            state = self.store.load(study)
+            for root in roots:
+                compound = root / 'compounds' / 'Biotin'
+                compound.mkdir(parents=True)
+                manifest = compound / 'screen_manifest.json'
+                manifest.write_text('{}')
+                state.artifacts.append(ArtifactRecord(root.name, 'screening_compound_manifest', str(manifest)))
+            state.workflow_data.update(latest_screening_status='completed', latest_screening_output=str(roots[-1]))
+            self.store.save(state)
+        queue = BatchScreeningDialog(None, 'desktop', parent=self.window)
+        self.window._batch_screening_dialog = queue
+        queue.resultsRequested.connect(self.window._review_batch_result)
+        switched = QSignalSpy(self.window.screeningResultRequested)
+        rows = [{'id': root.name, 'output': str(root), 'status': 'completed', 'engine': 'vina',
+                 'receptor': study, 'study_id': study, 'compound': 'Biotin'}
+                for root, study in zip(outputs, ('desktop', 'desktop', 'other'))]
+        rows.append(dict(rows[1], id='stopped', status='cancelled'))
+        queue._render({'paused': False, 'rows': rows})
+
+        def select(job_id):
+            for row in range(queue.jobs.rowCount()):
+                if queue.jobs.item(row, 0).data(QtCore.Qt.ItemDataRole.UserRole)['id'] == job_id:
+                    queue.jobs.selectRow(row)
+                    return
+            self.fail(f'Missing fixture job {job_id}')
+
+        select('stopped')
+        self.assertFalse(queue.show_results.isEnabled())
+        select('older')
+        queue.show_results.click()
+        self.assertEqual(self.window._workflow_target, 'screening_results_dock')
+        self.assertEqual(self.window._selected_screening_compound(), outputs[0] / 'compounds' / 'Biotin')
+        self.assertFalse(switched)
+
+        select('other')
+        queue.show_results.click()
+        other_compound = outputs[2] / 'compounds' / 'Biotin'
+        self.assertEqual(list(switched), [['other', str(other_compound.resolve())]])
+        viewer = StudyWindow(self.store, 'other', settings=self.settings,
+                             initial_screening_compound=str(other_compound.resolve()))
+        self.addCleanup(viewer.close)
+        self.assertEqual(viewer._workflow_target, 'screening_results_dock')
+        self.assertEqual(viewer._selected_screening_compound(), other_compound)
+        (other_compound / 'screen_manifest.json').unlink()
+        queue.show_results.click()
+        self.assertEqual(len(switched), 1)
+        self.assertIn('unavailable', queue.notice.text())
+
+    def test_batch_retry_button_requests_the_selected_attempt(self):
+        from unittest.mock import Mock
+
+        from PyQt6.QtTest import QTest
+        from docking_universal.gui.batch_screening import BatchScreeningDialog
+
+        original = {"id": "original", "receptor": "1STP", "compound": "Biotin",
+                    "engine": "vina", "output": str(self.root / "original")}
+        for status in ("cancelled", "failed"):
+            with self.subTest(status=status):
+                stopped = dict(original, status=status, can_retry=True)
+                queued = dict(original, id="retry", status="queued", attempt=2, can_retry=False,
+                              output=str(self.root / "retry"))
+                client = Mock()
+                client.request.return_value = {"result": {"attempt": 2, "queue": {
+                    "paused": False, "rows": [dict(stopped, can_retry=False), queued],
+                }}}
+                dialog = BatchScreeningDialog(client, "desktop", parent=self.window)
+                self.addCleanup(dialog.close)
+                dialog._render({"paused": False, "rows": [stopped]})
+                dialog.jobs.selectRow(0)
+                self.assertTrue(dialog.retry.isEnabled())
+                dialog.retry.click()
+                deadline = time.monotonic() + 2
+                while dialog._task is not None and time.monotonic() < deadline:
+                    QTest.qWait(10)
+                client.request.assert_called_once_with("desktop", "batch_screening_retry", {"job_id": "original"})
+                self.assertIn("Queued attempt 2", dialog.notice.text())
+                self.assertEqual(dialog.jobs.rowCount(), 2)
+                self.assertFalse(dialog.retry.isEnabled())
+
+    def test_batch_receptor_choices_follow_a_new_protocol_through_approval(self):
+        from types import SimpleNamespace
+        from PyQt6.QtTest import QSignalSpy, QTest
+        from docking_universal.gui.batch_screening import BatchScreeningDialog
+        from docking_universal.gui.qt import QtCore, QtWidgets
+
+        def row(key, pdb_id, digest, coordinates):
+            return dict(id=key, name=key, target='Streptavidin', pdb_id=pdb_id, structure_title='',
+                        proteins=['Streptavidin'], target_keys=[['streptavidin', 'streptomyces avidinii']],
+                        chains=['A'], model='1', changes=['Reviewed exclusion'], warning='',
+                        coordinate_basis='Source coordinates', coordinate_key=coordinates,
+                        prepared_key=digest, protocol_sha256=digest, engine='vina',
+                        protocol_type='control-validated', regions=['P1'], date='2026-12-21')
+
+        receptors = [row('first', '1STP', 'first-hash', 'source-a'),
+                     row('alternate', '1STP', 'alternate-hash', 'source-a'),
+                     row('second', '1SWB', 'second-hash', 'source-b')]
+
+        def request(_study, operation, payload):
+            if operation == 'batch_screening_sources':
+                return {'result': {'sources': receptors}}
+            if operation == 'batch_screening_status':
+                return {'result': {'queue': {'rows': [], 'paused': False}}}
+            if operation == 'batch_screening_create_receptor':
+                self.assertEqual(payload, {'source_study_id': 'second'})
+                receptors.append(row('draft', '1SWB', '', 'source-b'))
+                return {'result': {'study_id': 'draft'}}
+            if operation == 'batch_screening_search_receptors':
+                self.assertEqual(payload, {'study_id': 'first'})
+                return {'result': {'entries': ['1STP', '1SWB', '1SWE']}}
+            self.fail(f'Unexpected request {operation}')
+
+        def wait(queue):
+            for _ in range(75):
+                if queue._task is None:
+                    return
+                QTest.qWait(10)
+            self.fail('The batch action did not finish')
+
+        host = SimpleNamespace(request=request)
+        queue = BatchScreeningDialog(host, 'desktop', parent=self.window)
+        queue._reload_sources()
+        wait(queue)
+        self.assertEqual(queue.receptors.rowCount(), 3)
+        queue.receptors.setCurrentCell(0, 1)
+        self.assertIn('Reviewed exclusion', queue.receptor_details.toPlainText())
+        self.assertIn('Model 1', queue.receptor_details.toPlainText())
+        for index, protocol in ((0, 'alternate'), (2, 'new')):
+            queue.receptors.item(index, 0).setCheckState(QtCore.Qt.CheckState.Checked)
+            combo = queue.receptors.cellWidget(index, 3)
+            combo.setCurrentIndex(combo.findData(protocol))
+        self.assertEqual(queue._protocols(), {'alternate': 'alternate-hash'})
+        self.assertEqual(queue._focused_source(), 'second')
+        queue.receptors.setCurrentCell(0, 1)
+        with patch.object(QtWidgets.QMessageBox, 'question', return_value=QtWidgets.QMessageBox.StandardButton.Yes):
+            queue.related_public.click()
+            wait(queue)
+        self.assertEqual([queue.public_results.itemData(i) for i in range(queue.public_results.count())],
+                         [None, '1SWB', '1SWE'])
+        queue.receptors.setCurrentCell(2, 1)
+        queue.output.setText(str(self.root))
+        setup = QSignalSpy(queue.setupRequested)
+        queue.open_setup.click()
+        wait(queue)
+        self.assertEqual(list(setup), [['draft']])
+
+        reopened = BatchScreeningDialog(host, 'draft', parent=self.window)
+        reopened._reload_sources()
+        wait(reopened)
+        self.assertEqual(reopened._studies(), ['first', 'second'])
+        self.assertEqual(reopened.output.text(), str(self.root))
+        self.assertEqual(reopened.receptor_status.text(), '2 selected · 1 approved')
+        self.assertEqual(reopened._protocols(), {'alternate': 'alternate-hash'})
+        receptors[-1]['protocol_sha256'] = 'approved-hash'
+        reopened._reload_sources()
+        wait(reopened)
+        self.assertEqual(reopened._protocols(), {'alternate': 'alternate-hash', 'draft': 'approved-hash'})
+
     def test_failed_screening_retry_uses_the_recorded_host_request(self):
         from types import SimpleNamespace
         from unittest.mock import Mock
@@ -1776,6 +1983,54 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertLessEqual(self.window.minimumHeight(), 680)
         self.window._fit_workspace_to_display(QtCore.QSize(1920, 1040))
         self.assertEqual(self.window.minimumSize(), QtCore.QSize(1100, 700))
+
+    def test_compact_results_preserve_both_views_and_keep_manual_split(self):
+        from unittest.mock import Mock
+        from docking_universal.gui.qt import QtGui, QtWidgets
+
+        viewer = Mock(connected=False, report_view_available=False, status='disconnected')
+        viewer.refresh_health.return_value = False
+        widget = QtWidgets.QFrame()
+        window = StudyWindow(self.store, 'desktop', settings=self.settings,
+                             viewer_coordinator=viewer, viewer_widget=widget)
+        self.addCleanup(window.close)
+        with patch.object(window, '_fit_workspace_to_display'):
+            window.resize(1280, 800)
+            window.show()
+        window.workflow_navigation.setCurrentRow(5)
+        window.linked_pose_panel.show()
+        for _ in range(3):
+            self.application.processEvents()
+        self.assertEqual(window.width(), 1280)
+        self.assertFalse(window.focus_canvas_action.isChecked())
+        self.assertTrue(window.workflow_navigation_dock.isVisible())
+        self.assertTrue(window.pocket_evidence_dock.isVisible())
+        self.assertTrue(widget.isVisible())
+        self.assertFalse(window.workspace_heading.isVisible())
+        structure, diagram = window.pose_split.sizes()
+        self.assertGreater(structure, diagram)
+        self.assertGreaterEqual(diagram, window.linked_pose_panel.minimumWidth())
+        self.assertGreaterEqual(window.pose_calculation_actions.indexOf(window.detach_viewer_button), 0)
+
+        panel = window.linked_pose_panel
+        self.assertTrue(panel.close_2d_button.isHidden())
+        self.assertFalse(panel.detach_button.isHidden())
+        portrait = QtGui.QPixmap(400, 900)
+        portrait.fill()
+        panel._pixmaps[panel.query_image] = portrait
+        window._fit_default_pose_split()
+        portrait_sizes = window.pose_split.sizes()
+        self.assertGreater(portrait_sizes[0], structure)
+        self.assertLess(portrait_sizes[1], diagram)
+        window.pose_split.moveSplitter(portrait_sizes[0] - 35, 1)
+        adjusted = window.pose_split.sizes()
+        self.assertNotEqual(adjusted, portrait_sizes)
+        window._fit_default_pose_split()
+        self.assertEqual(window.pose_split.sizes(), adjusted)
+
+        window.workflow_navigation.setCurrentRow(2)
+        self.assertTrue(window.workspace_heading.isVisible())
+        self.assertGreaterEqual(window.pymol_controls.layout().indexOf(window.detach_viewer_button), 0)
 
     def test_1080p_review_footer_fits_even_with_tall_results_page(self):
         from docking_universal.gui.qt import QtCore
@@ -3761,6 +4016,27 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertFalse(self.window.pocket_evidence_dock.isHidden())
         self.assertEqual(self.window.focus_canvas_action.text(), "Focus canvas")
 
+    def test_draft_setup_updates_the_cue_and_keeps_preparation_outside_the_scroll(self):
+        StudyController(self.store).create_study("draft", "Draft study")
+        window = StudyWindow(self.store, "draft", settings=self.settings)
+        self.addCleanup(window.close)
+        self.assertIn("Choose a receptor file", window.feedback_text.text())
+        self.assertFalse(window.stage_form_scroll.isAncestorOf(window.start_preparation_button))
+        self.assertTrue(window.setup_action_bar.isAncestorOf(window.start_preparation_button))
+        self.assertFalse(window.setup_action_bar.isHidden())
+        structure = self.root / "protein.pdb"
+        structure.write_text("END\n")
+        window.input_pdb.setText(str(structure))
+        window.output_directory.setText(str(self.root / "new-study"))
+        self.assertIn(window.start_preparation_button.text(), window.feedback_text.text())
+        window.study_pathway.setCurrentIndex(window.study_pathway.findData("control"))
+        window.ligand_resname.clear()
+        self.assertIn("experimental reference", window.feedback_text.text())
+        window.ligand_resname.addItem("Biotin", {"resname": "BTN", "chain_id": "A", "residue_number": "300"})
+        window.ligand_resname.setCurrentIndex(0)
+        self.assertIn("Review the reference ligand", window.feedback_text.text())
+        self.assertIn("Prepare and review sites before control", window.feedback_text.text())
+
     def test_workflow_navigation_exposes_next_scientific_action(self):
         from docking_universal.gui.qt import QtCore
 
@@ -3818,11 +4094,115 @@ class DesktopWorkspaceTests(unittest.TestCase):
             & QtCore.Qt.ItemFlag.ItemIsEnabled
         )
 
+    def test_generating_pose_contacts_keeps_results_review_open(self):
+        bundle = self.root / 'screen.duprotocol'
+        bundle.write_text('test bundle')
+
+        def screening_complete(state):
+            state.decisions.clear()
+            state.selected_pocket_ids = ['P1']
+            state.jobs = [Job(id='screen-job', stage='screening', status=JobStatus.COMPLETED)]
+            state.artifacts.append(ArtifactRecord('bundle', 'protocol_bundle', str(bundle)))
+            state.workflow_data.update(latest_screening_output=str(self.root), latest_screening_status='completed')
+
+        self.store.update('desktop', screening_complete)
+        self.window.refresh()
+        self.assertEqual(self.window.workflow_navigation.currentRow(), 5)
+        self.assertIn('Open 2D/3D', self.window.feedback_text.text())
+
+        self.store.update('desktop', lambda state: state.jobs.append(
+            Job(id='pose-job', stage='pose_interaction', status=JobStatus.RUNNING)
+        ))
+        try:
+            self.window.refresh()
+            self.assertEqual(self.window.workflow_navigation.currentRow(), 5)
+            self.assertIn('Generating 2D contacts', self.window.feedback_text.text())
+        finally:
+            self.store.update('desktop', lambda state: setattr(state.jobs[-1], 'status', JobStatus.COMPLETED))
+
     def test_results_review_stays_in_workspace_without_detach_control(self):
         from docking_universal.gui.qt import QtWidgets
         self.assertIsNone(self.window.results_review_panel.findChild(QtWidgets.QPushButton, 'detach_results_review_button'))
         self.assertFalse(any(action.text() == 'Detach Results Review' for action in self.window.view_toolbar.actions()))
         self.assertFalse(self.window.screening_results_dock.isFloating())
+
+    def test_inline_contact_measurements_follow_the_current_report_and_filter(self):
+        from docking_universal.gui.qt import QtCore
+        from docking_universal.gui.results_review import ContactMeasurementsPanel
+
+        report = self.root / 'first.xml'
+        report.write_text('<report><bindingsite><interactions><hydrogen_bonds>'
+                          '<hydrogen_bond><reschain>A</reschain><resnr>88</resnr><restype>SER</restype>'
+                          '<dist_d-a>2.9</dist_d-a><don_angle>150</don_angle></hydrogen_bond>'
+                          '</hydrogen_bonds><hydrophobic_interactions><hydrophobic_interaction>'
+                          '<reschain>A</reschain><resnr>79</resnr><restype>TRP</restype><dist>3.8</dist>'
+                          '</hydrophobic_interaction></hydrophobic_interactions></interactions></bindingsite></report>')
+        panel = ContactMeasurementsPanel(self.window, compact=True)
+        panel.set_report(report, 'First pose')
+        self.assertEqual(panel.table.rowCount(), 2)
+        panel.kind.setCurrentIndex(panel.kind.findData('Hydrogen bond'))
+        panel.table.sortItems(0, QtCore.Qt.SortOrder.DescendingOrder)
+        visible = [panel.table.item(i, 1).text() for i in range(2) if not panel.table.isRowHidden(i)]
+        self.assertEqual(visible, ['Hydrogen bond'])
+
+        empty = self.root / 'second.xml'
+        empty.write_text('<report><bindingsite><interactions/></bindingsite></report>')
+        panel.set_report(empty, 'Second pose')
+        self.assertEqual(panel.table.rowCount(), 0)
+        self.assertIn('No PLIP contacts', panel.heading.text())
+        self.window.inline_contacts = panel
+        self.window.begin_pose_interaction_loading('biotin', 'P1', 3)
+        self.assertTrue(panel.isHidden())
+
+    def test_contact_exports_use_the_filtered_rows_and_protect_saved_inputs(self):
+        import csv
+        from docking_universal.gui.qt import QtCore, QtWidgets
+        from docking_universal.gui.results_review import ContactMeasurementsPanel
+
+        pose = self.root / 'pose.sdf'
+        pose.write_bytes(b'original retained pose')
+        report = self.root / 'plip.xml'
+        report.write_text('<report><bindingsite><interactions><hydrogen_bonds>'
+                          '<hydrogen_bond><reschain>A</reschain><resnr>88</resnr><restype>SER</restype>'
+                          '<dist_d-a>2.9</dist_d-a><dist_h-a>2.0</dist_h-a><don_angle>150</don_angle>'
+                          '<donoridx>690</donoridx><acceptoridx>1120</acceptoridx><protisdon>True</protisdon>'
+                          '</hydrogen_bond><hydrogen_bond><reschain>B</reschain><resnr>49</resnr><restype>ASN</restype>'
+                          '<dist_d-a>3.2</dist_d-a><donoridx>1125</donoridx><acceptoridx>304</acceptoridx><protisdon>False</protisdon>'
+                          '</hydrogen_bond></hydrogen_bonds><hydrophobic_interactions><hydrophobic_interaction>'
+                          '<reschain>A</reschain><resnr>79</resnr><restype>TRP</restype><dist>3.8</dist>'
+                          '</hydrophobic_interaction></hydrophobic_interactions></interactions></bindingsite></report>')
+        panel = ContactMeasurementsPanel(self.window)
+        panel.set_report(report, 'Biotin pose 1', pose=pose)
+        panel.kind.setCurrentIndex(panel.kind.findData('Hydrogen bond'))
+        rows_by_name = {panel.table.item(row, 0).text(): row for row in range(panel.table.rowCount())}
+        ser, asn = rows_by_name['SER A:88'], rows_by_name['ASN B:49']
+        normal_height = panel.table.rowHeight(ser)
+        self.assertIsNone(panel.table.cellWidget(ser, 1))
+        panel.table.cellWidget(ser, 4).click()
+        self.assertIn('Donor 690 (protein)', panel.table.cellWidget(ser, 1).text())
+        self.assertGreater(panel.table.rowHeight(ser), normal_height)
+        panel.table.cellWidget(asn, 4).click()
+        self.assertIsNone(panel.table.cellWidget(ser, 1))
+        self.assertIn('Acceptor 304 (protein)', panel.table.cellWidget(asn, 1).text())
+        panel.table.sortItems(2, QtCore.Qt.SortOrder.DescendingOrder)
+        asn = next(row for row in range(panel.table.rowCount()) if panel.table.item(row, 0).text() == 'ASN B:49')
+        self.assertIn('Donor 1125 (ligand)', panel.table.cellWidget(asn, 1).text())
+        self.assertGreater(panel.table.rowHeight(asn), normal_height)
+        export = self.root / 'contacts.csv'
+        with patch.object(QtWidgets.QFileDialog, 'getSaveFileName', return_value=(str(export), '')):
+            panel.export_contacts_action.trigger()
+        with export.open(newline='') as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual([row['residue'] for row in rows], ['ASN', 'SER'])
+        self.assertEqual((rows[1]['distance_angstrom'], rows[1]['second_distance_angstrom']), ('2.9', '2.0'))
+        self.assertEqual((rows[0]['acceptor_atom_id'], rows[0]['protein_role']), ('304', 'Acceptor'))
+        panel.kind.setCurrentIndex(panel.kind.findData('Hydrophobic contact'))
+        self.assertIsNone(panel.table.cellWidget(asn, 1))
+        with patch.object(QtWidgets.QFileDialog, 'getSaveFileName', return_value=(str(pose), '')), \
+                patch.object(QtWidgets.QMessageBox, 'warning') as warning:
+            panel.export_pose_action.trigger()
+        warning.assert_called_once()
+        self.assertEqual(pose.read_bytes(), b'original retained pose')
 
     def test_legacy_p2rank_draft_migrates_to_automatic_and_saves_new_choices(self):
         group = self.window._form_settings_group()
@@ -3893,6 +4273,7 @@ class DesktopWorkspaceTests(unittest.TestCase):
              QtCore.QSignalBlocker(table):
             self.window._populate_cluster_comparison(compound)
             self.window.cluster_comparison.selectRow(0)
+            self.assertEqual(self.window.cluster_comparison.horizontalHeaderItem(13).text(), 'Energy\nkcal/mol')
             request.assert_called_once_with(analysis, 8, 7, '-8 kcal/mol', False)
             self.assertEqual(self.window.pose_review_mode.currentData(), 'clusters')
             self.assertEqual(self.window.session.selection.cluster_id, 7)
@@ -3902,6 +4283,9 @@ class DesktopWorkspaceTests(unittest.TestCase):
 
     def test_gnina_cluster_opens_its_highest_scoring_member(self):
         from types import SimpleNamespace
+        from PyQt6.QtTest import QTest
+        from docking_universal.gui.qt import QtCore
+
         compound = self.root / 'compound'
         analysis = compound / 'pose_analysis'
         row = {'energy_rank': '4', 'cluster_id': '7', 'site': 'primary site',
@@ -3909,6 +4293,8 @@ class DesktopWorkspaceTests(unittest.TestCase):
                'gnina_rank': 1, 'gnina_pose_id': 5, 'gnina_score': .97}
         poses = [(analysis, SimpleNamespace(cluster_id=7, pose_id=5, energy_kcal_per_mol=-7.0)),
                  (analysis, SimpleNamespace(cluster_id=7, pose_id=8, energy_kcal_per_mol=-8.0))]
+        self.window.show()
+        self.window._activate_workflow_target('screening_results_dock')
         table = self.window.cluster_comparison
         with patch.object(self.window.results_model, 'cluster_comparison', return_value=(row,)), \
              patch.object(self.window.results_model, 'poses', return_value=poses), \
@@ -3917,9 +4303,38 @@ class DesktopWorkspaceTests(unittest.TestCase):
             self.window._populate_cluster_comparison(compound)
             table.selectRow(0)
             request.assert_called_once_with(analysis, 5, 7, 'GNINA 0.97000', False)
-        self.assertEqual(table.horizontalHeaderItem(0).text(), 'GNINA rank')
+        self.assertEqual(table.horizontalHeaderItem(0).text(), 'Rank')
+        self.assertEqual(table.horizontalHeaderItem(13).text(), 'CNNscore')
+        self.assertIn('GNINA CNNscore (unitless)', table.horizontalHeaderItem(13).toolTip())
         self.assertEqual(table.item(0, 10).text(), '4')
         self.assertEqual(table.item(0, 3).text(), '-8.0')
+
+        energy_row = dict(site='site_2', analysis=str(compound / 'site_2' / 'pose_analysis'),
+                          energy_rank='1', cluster_id='1', best_energy_kcal_per_mol='-7.8')
+        self.window._populate_cluster_comparison(compound, (row, energy_row), recovery_rows=())
+        self.assertEqual(table.horizontalHeaderItem(13).text(), 'Score')
+        self.assertEqual({table.item(index, 13).text() for index in range(table.rowCount())},
+                         {'0.970', '-7.8\nkcal/mol'})
+        self.application.processEvents()
+        header = table.horizontalHeader()
+        section = 13
+        point = QtCore.QPoint(header.sectionViewportPosition(section) + header.sectionSize(section) // 2,
+                              header.height() // 2)
+        previous_sort = header.sortIndicatorSection()
+        QTest.mouseClick(header.viewport(), QtCore.Qt.MouseButton.LeftButton, pos=point)
+        guide = self.window.score_help.dialog
+        self.addCleanup(guide.close)
+        self.assertEqual(guide.windowTitle(), 'Ranking scores')
+        self.assertIn('GNINA CNNscore', guide.content.toPlainText())
+        self.assertIn('Docking score with an unrecorded method', guide.content.toPlainText())
+        self.assertIn('10.1186/s13321-025-00973-x', guide.content.toHtml())
+        self.assertEqual(header.sortIndicatorSection(), previous_sort)
+        guide.close()
+        QTest.mouseClick(header.viewport(), QtCore.Qt.MouseButton.LeftButton,
+                         QtCore.Qt.KeyboardModifier.ShiftModifier, point)
+        QTest.keyRelease(header, QtCore.Qt.Key.Key_Shift)
+        self.assertFalse(guide.isVisible())
+        self.assertEqual(header.sortIndicatorSection(), section)
 
     def test_screening_defaults_to_gnina_and_offers_combined_when_available(self):
         panel = self.window.screening_setup_panel
@@ -3953,8 +4368,17 @@ class DesktopWorkspaceTests(unittest.TestCase):
             self.window._populate_cluster_comparison(compound)
             table.selectRow(0)
             request.assert_called_once_with(analysis, 3, 2, 'GNINA 0.93000', False)
+            request.reset_mock()
+            self.window._populate_expanded_pose_results(compound, (row,))
+            self.window.pose_review_mode.setCurrentIndex(1)
+            selection, = self.window.pose_results.selectionModel().selectedRows()
+            self.assertEqual(self.window.pose_results.item(selection.row(), 0).text(), '3')
+            self.assertEqual(self.window.pose_results.item(selection.row(), 16).text(), '1\nBoltz-2')
+            request.assert_called_once_with(analysis, 3, 2, 'GNINA 0.93000', False)
         self.assertEqual(table.item(0, 3).text(), '—')
-        self.assertIn('Boltz-2', table.item(0, 2).text())
+        self.assertEqual(table.item(0, 0).text(), '1\nBoltz-2')
+        self.assertIn('review Boltz-2 pose 3', table.item(0, 0).toolTip())
+        self.assertEqual(table.item(0, 2).text(), 'primary site')
 
     def test_uncached_pose_displays_before_interaction_analysis(self):
         from types import SimpleNamespace
@@ -4065,17 +4489,122 @@ class DesktopWorkspaceTests(unittest.TestCase):
                 browser.dispose()
                 browser.close()
 
-    def test_cluster_comparison_highlights_lowest_energy_across_sites(self):
+    def test_cluster_comparison_shows_the_best_pose_at_each_site(self):
+        from docking_universal.gui.qt import QtCore
         rows = (
-            {'energy_rank': '1', 'cluster_id': '1', 'site': 'site_1', 'best_energy_kcal_per_mol': '-7.5'},
-            {'energy_rank': '1', 'cluster_id': '2', 'site': 'site_2', 'best_energy_kcal_per_mol': '-9.1'},
+            {'energy_rank': '1', 'cluster_id': '1', 'site': 'site_1', 'site_label': 'P3',
+             'best_energy_kcal_per_mol': '-7.5', 'analysis': '/example/site_1/pose_analysis'},
+            {'energy_rank': '2', 'cluster_id': '2', 'site': 'site_1', 'site_label': 'P3',
+             'best_energy_kcal_per_mol': '-6.0', 'analysis': '/example/site_1/pose_analysis'},
+            {'energy_rank': '1', 'cluster_id': '1', 'site': 'site_2', 'site_label': 'L1',
+             'best_energy_kcal_per_mol': '-9.1', 'analysis': '/example/site_2/pose_analysis'},
         )
         with patch.object(self.window.results_model, 'cluster_comparison', return_value=rows):
             self.window._populate_cluster_comparison(self.root)
         table = self.window.cluster_comparison
-        self.assertFalse(table.item(0, 0).font().bold())
-        self.assertTrue(table.item(1, 0).font().bold())
-        self.assertIn('Lowest docking energy', table.item(1, 0).toolTip())
+        def visible_sites():
+            return [table.item(index, 2).text() for index in range(table.rowCount()) if not table.isRowHidden(index)]
+
+        site_filter = self.window.results_review_panel.site_filter
+        self.assertEqual(site_filter.currentText(), 'Best pose per site')
+        self.assertCountEqual(visible_sites(), ['P3', 'L1'])
+        for index in range(table.rowCount()):
+            if not table.isRowHidden(index):
+                self.assertTrue(table.item(index, 0).font().bold())
+        table.sortItems(3, QtCore.Qt.SortOrder.DescendingOrder)
+        self.assertCountEqual(visible_sites(), ['P3', 'L1'])
+        with patch.object(self.window, '_request_pose_interaction'):
+            site_filter.setCurrentIndex(site_filter.findText('P3'))
+            self.assertEqual(visible_sites(), ['P3', 'P3'])
+
+    def test_control_site_cue_prefers_deposited_ligand_fit_over_related_alignment(self):
+        from unittest.mock import Mock
+
+        window = self.window
+        state = window.state
+        state.workflow_data['study_setup'] = {'pathway': 'control', 'site_review_first': True}
+        candidates = state.workflow_data['pocket_candidates']
+        first = candidates[0]
+        candidates.append({**first, 'id': 'L2', 'label': 'L2', 'rank': 2})
+        first['evidence'] = {**first['evidence'], 'input_ligand_evidence': {
+            'status': 'verified', 'all_heavy_atoms_inside': True, 'minimum_face_clearance_angstrom': 2.0,
+            'observations': [{'ligand': 'BTN A:300'}],
+        }}
+        candidates[-1]['evidence'] = {**first['evidence'], 'source': 'input_bound_ligand'}
+        decision = state.pending_decisions[0]
+        decision.options += (DecisionOption('L2', 'Ligand site 2', ''),)
+        decision.maximum_selections = 2
+        choices = {'P1': ((2, '1ABC', 'BTN', 1.4),), 'L2': ((2, '2ABC', 'OTH', 0.7),)}
+        host = Mock(available=True)
+        with patch.object(window, 'host_controller', host), patch.object(window, 'refresh'), \
+                patch.object(window, 'isVisible', return_value=True), \
+                patch('docking_universal.services.preparation_site_issues.candidate_with_model_change_review',
+                      side_effect=lambda state, candidate, **kwargs: candidate), \
+                patch('docking_universal.pocket_sites.experimental_site_choices', return_value=choices):
+            window._render_candidates(state)
+            window._activate_workflow_target('central')
+            window._offer_experimental_sites()
+            prompt = window._experimental_sites_dialog
+            self.assertIn('Review P1 first', prompt.text())
+            self.assertIn('contains deposited BTN A:300', prompt.informativeText())
+            self.assertIn('approve P1 for the control', window.feedback_text.text())
+            self.assertIn('L2 · 2ABC / OTH', prompt.informativeText())
+            self.assertLess(prompt.informativeText().index('P1 · 1ABC'),
+                            prompt.informativeText().index('L2 · 2ABC'))
+            next(button for button in prompt.buttons() if button.text() == 'Review sites').click()
+            self.assertEqual(window._selected_candidate_ids(), ['P1'])
+            host.resolve_pockets.assert_not_called()
+
+    def test_experimental_site_prompt_and_checkbox_share_the_existing_approval(self):
+        from unittest.mock import Mock
+        from docking_universal.gui.qt import QtCore, QtWidgets
+        from PyQt6.QtTest import QTest
+
+        state = self.window.state
+        first = state.workflow_data['pocket_candidates'][0]
+        state.workflow_data['pocket_candidates'].append({**first, 'id': 'P2', 'label': 'P2', 'rank': 2})
+        decision = state.pending_decisions[0]
+        decision.options += (DecisionOption('P2', 'Pocket 2', ''),)
+        decision.maximum_selections = 2
+        choices = {'P1': ((2, '1ABC', 'LIG', 1.4),), 'P2': ((2, '2ABC', 'OTH', 0.7),)}
+        host = Mock(available=True)
+        with patch.object(self.window, 'host_controller', host), patch.object(self.window, 'refresh'), \
+                patch.object(self.window, 'isVisible', return_value=True), \
+                patch('docking_universal.pocket_sites.experimental_site_choices', return_value=choices):
+            self.window._render_candidates(state)
+            self.window._activate_workflow_target('central')
+            self.window._offer_experimental_sites()
+            prompt = self.window.findChild(QtWidgets.QMessageBox, 'experimental_sites_prompt')
+            self.assertIn('Dock both is recommended', prompt.informativeText())
+            self.assertIn('1. P2 · 2ABC / OTH', prompt.informativeText())
+            self.assertIn('protein alignment 0.70 Å Cα RMSD', prompt.informativeText())
+            self.assertIn('Results are reviewed separately for each site', prompt.informativeText())
+            next(button for button in prompt.buttons() if button.text() == 'Review sites').click()
+            host.resolve_pockets.assert_not_called()
+            help_link = self.window.findChild(QtWidgets.QLabel, 'pocket_choice_help')
+            QTest.keyClick(help_link, QtCore.Qt.Key.Key_Return)
+            help_dialog = help_link.explanation_window
+            self.addCleanup(help_dialog.close)
+            self.assertTrue(help_dialog.isVisible())
+            self.assertIn('after docking', help_dialog.content.toPlainText())
+            self.assertIn('individual site', help_dialog.content.toPlainText())
+            help_dialog.close()
+            self.assertEqual(self.window._selected_candidate_ids(), ['P1', 'P2'])
+            checkbox = self.window.select_experimental_sites
+            self.assertTrue(checkbox.isChecked())
+            checkbox.click()
+            self.assertEqual(self.window._selected_candidate_ids(), [])
+            checkbox.click()
+            self.assertEqual(self.window._selected_candidate_ids(), ['P1', 'P2'])
+            self.window._offer_experimental_sites()
+            self.assertIsNone(self.window._experimental_sites_dialog)
+            # Simulate opening this pending decision in a new window.
+            self.window._experimental_sites_offered = self.window._experimental_sites_checked = None
+            self.window._offer_experimental_sites()
+            prompt = self.window._experimental_sites_dialog
+            next(button for button in prompt.buttons() if button.text() == 'Dock both').click()
+            QTest.qWait(50)
+            host.resolve_pockets.assert_called_once_with(decision.id, ['P1', 'P2'], '', state.revision)
 
     def test_cluster_numeric_sort_orders_values_numerically(self):
         from docking_universal.gui.qt import QtCore
@@ -4484,6 +5013,64 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertIn(str(bundle), self.window.finalization_status.text())
         self.assertTrue(self.window.open_bundle_location_button.isEnabled())
 
+    def test_validated_control_shows_recovery_before_screening_on_reopen(self):
+        import zipfile
+
+        state = self.store.load("desktop")
+        state.decisions.clear()
+        state.selected_pocket_ids = ["P1"]
+        state.jobs[0].status = JobStatus.COMPLETED
+        state.workflow_data.update(
+            study_setup={"pathway": "control", "site_review_first": True},
+            latest_control_status="approved",
+            latest_control_output=str(self.root / "control"),
+            control_site_review={"all_selected_sites_validated": True},
+        )
+        bundle = self.root / "control.duprotocol"
+        protocol = {
+            "schema_name": "docking-universal-protocol", "schema_version": 1,
+            "control_status": "approved", "unknown_docking_allowed": True,
+            "acceptance": {"threshold_angstrom": 2, "ranking_pass": True,
+                           "sampling_pass": True, "seed_requirement_pass": True},
+            "seed_results": [
+                {"seed": seed,
+                 "global_top_ranked_pose": {"top_score_rmsd_angstrom": rmsd, "top_score_affinity_kcal_per_mol": -7.3},
+                 "global_best_sampled_pose": {"best_rmsd_angstrom": 0.42}}
+                for seed, rmsd in ((1026, 0.567), (1027, 0.747))
+            ],
+        }
+        with zipfile.ZipFile(bundle, "w") as archive:
+            archive.writestr("bundle_manifest.json", '{"protocol":"protocol.json"}')
+            archive.writestr("protocol.json", json.dumps(protocol))
+        report = self.root / "control" / "report" / "biotin.pdf"
+        report.parent.mkdir(parents=True)
+        report.touch()
+        state.artifacts.extend([
+            ArtifactRecord("control-bundle", "protocol_bundle", str(bundle)),
+            ArtifactRecord("control-report", "final_report", str(report)),
+        ])
+        self.store.save(state)
+        reopened = StudyWindow(self.store, "desktop", settings=self.settings)
+        self.addCleanup(reopened.close)
+        self.assertEqual(reopened.workflow_navigation.currentRow(), 3)
+        self.assertEqual(reopened.feedback_heading.text(), "Control passed")
+        self.assertIn("0.57 to 0.75 Å", reopened.protocol_finalization_panel.introduction.text())
+        self.assertIn("threshold ≤ 2 Å", reopened.protocol_finalization_panel.introduction.text())
+        table = reopened.protocol_finalization_panel.control_seed_table
+        self.assertEqual(table.rowCount(), 2)
+        self.assertEqual([table.item(1, column).text() for column in range(4)], ["1027", "0.75", "0.42", "-7.30"])
+        self.assertTrue(table.isSortingEnabled())
+        self.assertEqual(reopened.open_final_report_button.text(), "Open control report")
+        self.assertTrue(reopened.finalize_button.isHidden())
+        with patch.object(reopened, "_open_or_export_report") as show_report:
+            reopened.open_final_report()
+            show_report.assert_called_once_with(report, None)
+        reopened.protocol_finalization_panel.continue_screening_button.click()
+        self.assertEqual(reopened.workflow_navigation.currentRow(), 4)
+        self.assertIn("preview the workload", reopened.feedback_text.text())
+        reopened.refresh()
+        self.assertEqual(reopened.workflow_navigation.currentRow(), 4)
+
     def test_screening_preview_is_required_before_locked_run(self):
         window = self.window
         class FakeHost:
@@ -4527,7 +5114,8 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertFalse(self.window.start_screening_button.isEnabled())
         self.window.preview_screening()
         self.assertIn("60 sequential docking searches", self.window.screening_status.text())
-        self.assertIn("docking has not started", self.window.screening_status.text())
+        self.assertIn("Docking has not started", self.window.screening_status.text())
+        self.assertIn("approve exploratory use before starting", self.window.screening_status.text())
         self.assertFalse(self.window.screening_setup_panel.inline_explanations['approval'].isHidden())
         self.assertFalse(self.window.start_screening_button.isEnabled())
         self.window.screen_exploratory_approval.setChecked(True)
@@ -4550,9 +5138,9 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertTrue(self.window.screening_setup_panel.inline_explanations['approval'].isHidden())
 
     def test_leaving_results_defers_plip_presentation_without_stopping_batch(self):
-        from types import SimpleNamespace
+        from docking_universal.gui.results_model import CompoundResult
 
-        result = SimpleNamespace(name='first', path=self.root / 'first', status='complete',
+        result = CompoundResult(name='first', path=self.root / 'first', status='complete',
                                  site_count=1, planned_jobs=1, best_score=-7,
                                  scoring_function='Vina', cluster_count=1)
         batch = {'queue': [], 'job': 'current-plip', 'starting': False, 'stopped': False}
@@ -4576,10 +5164,10 @@ class DesktopWorkspaceTests(unittest.TestCase):
             self.assertEqual(self.window._selected_screening_compound(), result.path)
 
     def test_results_review_loads_first_compound_and_preserves_later_selection(self):
-        from types import SimpleNamespace
+        from docking_universal.gui.results_model import CompoundResult
 
         results = [
-            SimpleNamespace(name=name, path=self.root / name, status='complete',
+            CompoundResult(name=name, path=self.root / name, status='complete',
                             site_count=1, planned_jobs=1, best_score=-7,
                             scoring_function='Vina', cluster_count=1)
             for name in ('first', 'second')
@@ -4592,6 +5180,29 @@ class DesktopWorkspaceTests(unittest.TestCase):
             self.window.screening_results.selectRow(1)
             self.window._render_screening_results(self.window.state)
             self.assertEqual(self.window._selected_screening_compound(), results[1].path)
+
+    def test_screening_similarity_warning_follows_compound_on_reopen(self):
+        state = self.store.load("desktop")
+        for name, flag in (("a", "Exact match"), ("b", "")):
+            manifest = self.root / "compounds" / name / "screen_manifest.json"
+            manifest.parent.mkdir(parents=True)
+            hits = [{"site": "P2", "ligand": "2DEF · DEF", "flag": flag}] if flag else []
+            manifest.write_text(json.dumps({"ligand_similarity": {"matches": hits}}))
+            state.artifacts.append(ArtifactRecord(name, "screening_compound_manifest", str(manifest)))
+        self.store.save(state)
+        self.window.close()
+        self.window = StudyWindow(self.store, "desktop", settings=self.settings)
+        self.window._activate_workflow_target("screening_results_dock")
+        self.window._render_screening_results(self.window.state)
+        table = self.window.screening_results
+        banner = self.window.results_review_panel.ligand_warning
+        for index in (0, 1, 0):
+            table.selectRow(index)
+            self.application.processEvents()
+            flagged = self.window._selected_screening_compound().name == "a"
+            self.assertEqual("Exact match" in table.item(index, 1).text(), flagged)
+            self.assertEqual("2DEF" in banner.text(), flagged)
+            self.assertEqual(banner.isHidden(), not flagged)
 
     def test_screening_results_show_scores_as_review_outputs(self):
         compound = self.root / "screen/compounds/ligand_a"
@@ -4751,20 +5362,21 @@ class DesktopWorkspaceTests(unittest.TestCase):
         )
 
     def test_expanded_pose_review_lists_every_retained_pose_and_clears_cluster_image(self):
-        from docking_universal.gui.qt import QtCore
+        import csv
+        from docking_universal.gui.qt import QtCore, QtWidgets
 
         compound = self.root / "screen/compounds/ligand_a"
         analysis = compound / "pose_analysis"
         analysis.mkdir(parents=True)
         manifest = compound / "screen_manifest.json"
-        manifest.write_text(json.dumps({"completion_status": "retained"}))
+        manifest.write_text(json.dumps({"completion_status": "retained", "engine": "vina"}))
         (analysis / "all_poses.sdf").write_text("retained fixture\n")
         (analysis / "receptor.pdb").write_text("END\n")
         (analysis / "pose_inventory.csv").write_text(
             "pose_id,cluster_id,selected_cluster,seed,conformer,model,energy_kcal_per_mol,source\n"
             "1,2,yes,101,state_a,1,-8.1,poses.pdbqt\n"
             "2,2,no,102,state_a,2,-7.7,poses.pdbqt\n"
-            "3,5,yes,103,state_b,1,-7.2,poses.pdbqt\n"
+            "3,5,yes,103,state_b,1,-8.8,poses.pdbqt\n"
         )
         state = self.store.load("desktop")
         state.artifacts.append(ArtifactRecord(
@@ -4790,12 +5402,98 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertEqual(self.window.pose_results.item(0, 0).text(), '3')
         self.assertFalse(self.window.pose_results.isRowHidden(0))
         self.assertTrue(self.window.pose_results.isRowHidden(2))
+        output = self.root / 'ranked.csv'
+        with patch.object(QtWidgets.QFileDialog, 'getSaveFileName', return_value=(str(output), '')):
+            self.window.results_review_panel.export_ranked_poses_button.click()
+        with output.open(newline='') as handle:
+            exported = list(csv.DictReader(handle))
+        self.assertEqual([(row['rank'], row['pose_id']) for row in exported], [('1', '3'), ('2', '1'), ('3', '2')])
+        self.assertEqual({(row['ranking_basis'], row['site_key']) for row in exported}, {('Vina energy', 'primary site')})
         self.window.pose_cluster_filter.setCurrentIndex(0)
         self.window.pose_results.selectRow(1)
         self.window.refresh()
         selected = self.window.pose_results.selectionModel().selectedRows()
         self.assertEqual(len(selected), 1)
         self.assertEqual(self.window.pose_results.item(selected[0].row(), 0).text(), "2")
+
+    def test_pose_table_and_export_keep_predicted_affinity_separate_from_ranking(self):
+        import csv
+        from docking_universal import affinity_reference
+        from docking_universal.gui.qt import QtCore, QtGui, QtWidgets
+        from docking_universal.services.pose_interactions import PoseReviewRecord
+
+        compound = self.root / 'affinity-compound'
+        compound.mkdir()
+        (compound / 'screen_manifest.json').write_text(json.dumps({
+            'engine': 'vina', 'boxes': [{'site_number': 1}, {'site_number': 2}],
+            'site_pose_rankings': [
+                {'site': 1, 'boltz_affinity': {'status': 'completed', 'affinity_log10_ic50_um': -0.4}},
+                {'site': 2, 'boltz_affinity': {'status': 'unavailable', 'affinity_log10_ic50_um': 1.4}},
+            ],
+        }))
+        first = compound / 'site_1' / 'pose_analysis'
+        second = compound / 'site_2' / 'pose_analysis'
+        inventory = [(first, PoseReviewRecord(1, 1, -8.3, 41, 'shape 1', 1, True)),
+                     (first, PoseReviewRecord(2, 1, -7.1, 41, 'shape 1', 2, False)),
+                     (first, PoseReviewRecord(3, 2, None, None, 'Boltz-2', 1, True, .92, 6.8)),
+                     (second, PoseReviewRecord(1, 1, -6.5, 41, 'shape 1', 1, True))]
+        cluster_rows = tuple({'analysis': str(analysis), 'site_label': label,
+                              'cluster_id': '1', 'energy_rank': '1'}
+                             for analysis, label in ((first, 'P1'), (second, 'L1')))
+        receipts = {first: {'pose_scores': [.41, .82], 'pose_affinities_pk': [7.7, 5.3]},
+                    second: {'pose_scores': [.55], 'pose_affinities_pk': [None]}}
+        output = self.root / 'ranked-affinities.csv'
+        with patch.object(self.window, '_selected_screening_compound', return_value=compound), \
+             patch.object(type(self.window.results_model), 'poses', return_value=inventory), \
+             patch.object(type(self.window.results_model), 'cluster_comparison', return_value=cluster_rows), \
+             patch('docking_universal.services.gnina.read_pose_ranking', side_effect=lambda path: (receipts[path], None)), \
+             patch.object(QtWidgets.QFileDialog, 'getSaveFileName', return_value=(str(output), '')):
+            self.window._populate_expanded_pose_results(compound, cluster_rows)
+            table = self.window.pose_results
+            self.assertTrue(table.isColumnHidden(12))
+            self.assertTrue(table.isColumnHidden(13))
+            self.assertEqual(table.horizontalHeaderItem(9).text(), 'Source rank')
+            self.assertEqual(table.horizontalHeaderItem(17).text(), 'CNNscore')
+            self.window.results_review_panel.detailed_columns.setChecked(True)
+            self.assertFalse(table.isColumnHidden(12))
+            self.assertFalse(table.isColumnHidden(13))
+            visible = {}
+            for row in range(table.rowCount()):
+                visible[(table.item(row, 8).text(), table.item(row, 0).text())] = tuple(
+                    table.item(row, column).text() for column in (2, 9, 10, 11, 12, 13))
+            self.assertEqual(visible[('P1', '2')], ('-7.1 kcal/mol', '1', 'GNINA CNNscore', '0.82000', '5.30', '6.40'))
+            self.assertEqual(visible[('P1', '3')], ('—', '1', 'Boltz-2 · GNINA CNNscore', '0.92000', '6.80', '6.40'))
+            self.assertEqual(visible[('L1', '1')][-2:], ('—', '—'))
+            boltz_pose = next(i for i in range(table.rowCount())
+                              if table.item(i, 0).text() == '3')
+            self.window._explain_predicted_affinity(table.item(boltz_pose, 12))
+            dialog = self.window._affinity_explanation
+            self.addCleanup(dialog.close)
+            self.assertIn("rescored the authors’ saved Vina-minimized poses", dialog.content.toPlainText())
+            url = QtCore.QUrl(affinity_reference.PUBLICATION_URL)
+            self.assertIn(url.toString(), dialog.content.toHtml())
+            with patch.object(QtGui.QDesktopServices, 'openUrl') as open_url:
+                dialog.content.anchorClicked.emit(url)
+                dialog.content.anchorClicked.emit(QtCore.QUrl("https://example.com/"))
+                open_url.assert_called_once_with(url)
+            self.window._explain_predicted_affinity(table.item(boltz_pose, 13))
+            self.assertIn("Boltz-2 predicted pIC50 6.40", dialog.content.toPlainText())
+            dialog.close()
+            self.window.score_help.open_item(table.item(boltz_pose, 17))
+            guide = self.window.score_help.dialog
+            self.addCleanup(guide.close)
+            self.assertEqual(guide.windowTitle(), "GNINA score on a Boltz-2 pose")
+            self.assertIn("GNINA 1.3", guide.content.toHtml())
+            self.assertIn("10.1101/2025.06.14.659707", guide.content.toHtml())
+            guide.close()
+            self.window.results_review_panel.export_ranked_poses_button.click()
+        with output.open(newline='') as handle:
+            exported = {(row['site'], row['pose_id']): row for row in csv.DictReader(handle)}
+        self.assertEqual(exported[('P1', '3')]['gnina_predicted_affinity_pk'], '6.8')
+        self.assertEqual(exported[('P1', '3')]['boltz2_predicted_site_pic50'], '6.4')
+        self.assertEqual(exported[('P1', '3')]['energy_kcal_per_mol'], '')
+        self.assertEqual(exported[('L1', '1')]['boltz2_predicted_site_pic50'], '')
+        self.assertEqual(exported[('P1', '2')]['rank'], '1')
 
     def test_expanded_pose_cache_hit_opens_the_exact_pose_diagram(self):
         from docking_universal.gui.qt import QtGui

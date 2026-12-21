@@ -129,7 +129,7 @@ class ApplicationHostClient:
             # Large retained studies and local libraries can take longer to
             # verify and persist than a small status request.
             response = self._read_message(timeout_seconds=max(120.0, self.timeout_seconds)
-                                          if operation in {'resolve_decision', 'inspect_ligand_library', 'inspect_protocol_bundle', 'import_protocol_bundle',
+                                          if operation.startswith("batch_screening_") or operation in {'resolve_decision', 'inspect_ligand_library', 'inspect_protocol_bundle', 'import_protocol_bundle',
                                                            'start_receptor_preparation', 'retry_site_exploration', 'prepare_reviewed_receptor',
                                                            'preview_receptor_changes', 'prepare_receptor_changes',
                                                            'restart_study_setup', 'discard_unsaved_study',

@@ -160,7 +160,7 @@ class ScreeningConsensusTests(unittest.TestCase):
             pose = folder / "model-1.sdf"
             with sdf_writer(pose) as writer:
                 writer.write(self.molecule())
-            candidate = dict(pose_id=2, cluster_id=2, model=1, cnnscore=.8,
+            candidate = dict(pose_id=2, cluster_id=2, model=1, cnnscore=.8, cnnaffinity_pk=6.2,
                              ligand_sha256=sha256(pose), receptor_sha256=sha256(receptor))
             (analysis / CONSENSUS_FILE).write_text(json.dumps(dict(
                 schema_version=1, status="completed", candidate_folder=folder.name,
@@ -171,6 +171,7 @@ class ScreeningConsensusTests(unittest.TestCase):
             self.assertEqual([r.pose_id for r in records], [1, 2])
             self.assertIsNone(records[1].energy_kcal_per_mol)
             self.assertEqual(records[1].score_label, "GNINA 0.80000")
+            self.assertEqual(records[1].gnina_affinity_pk, 6.2)
             plan = build_pose_interaction_plan(analysis, 2, worker_command=("worker",))
             self.assertIn("--cnnscore", plan.command)
             self.assertNotIn("--score", plan.command)

@@ -83,12 +83,13 @@ def main() -> int:
                     **capabilities,
                 },
             }), flush=True)
-            serve_json_lines(dispatcher, sys.stdin, sys.stdout)
+            try:
+                serve_json_lines(dispatcher, sys.stdin, sys.stdout)
+            finally:
+                dispatcher.shutdown()
     except HostAlreadyRunning as exc:
         print(json.dumps({"type": "fatal", "error": str(exc)}), file=sys.stderr)
         return 2
-    finally:
-        dispatcher.shutdown()
     return 0
 
 

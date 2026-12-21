@@ -40,7 +40,7 @@ def protocol_summary_rows(engine, manifest, configured, *, seed_count=None):
 
 
 def compound_overview_rows(records, engine=None):
-    rows = [['Ligand','Best docking score','Scoring function','Top cluster','Clusters','Status']]
+    rows = [['Ligand','Best docking score','Scoring function','Lowest-energy cluster','Clusters','Status']]
     for result in records:
         score = result.get('best_energy_kcal_per_mol','Unavailable')
         rows.append([result['name'],f'{score} kcal/mol' if str(score) not in {'','Unavailable','NA'} else 'Unavailable',

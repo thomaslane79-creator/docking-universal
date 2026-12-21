@@ -306,6 +306,16 @@ def main():
             raise SystemExit("Cancelled")
 
     ensemble = out / "independent_ensemble.sdf"
+    similarity_check = None
+    if protocol_path:
+        from docking_universal.services.ligand_similarity import screen_ligand, warning_text
+        similarity_check = screen_ligand(ligand, protocol_path, protocol, boxes)
+        notice = warning_text(similarity_check)
+        if notice:
+            print(f"Experimental ligand warning for {ligand.stem} · {notice}", flush=True)
+        if similarity_check["issues"]:
+            print("Some experimental ligand comparisons were unavailable. See screen_manifest.json.",
+                  file=sys.stderr)
     ensemble_command = [
         sys.executable, libexec / "docking-universal-ensemble.py", ligand,
         "--out", ensemble, "--ph", parameters["ph"], "--conformers", conformers,
@@ -369,6 +379,8 @@ def main():
         writer = csv.DictWriter(handle, fieldnames=["site", "seed", *fields])
         writer.writeheader()
         writer.writerows(rows)
+    from docking_universal.pocket_metadata import region_display_labels
+    site_labels = region_display_labels(boxes)
     manifest = {
         "workflow": "target_locked_unknown_docking" if protocol_path and kind == CONTROL_VALIDATED else "exploratory_unknown_docking",
         "completion_status": workflow_status,
@@ -378,9 +390,12 @@ def main():
         "protocol_sha256": sha256(protocol_path) if protocol_path else None,
         "ligand": str(ligand),
         "ligand_sha256": sha256(ligand),
+        "ligand_similarity": similarity_check,
         "receptor": str(receptor),
         "box": str(box),
-        "boxes": [{"site_number": site, "box": str(path)} for site, _, path in site_roots],
+        "boxes": [{"site_number": region["site_number"], "box": str(region["box"]),
+                   "display_label": site_labels.get(str(region.get("box_label")),
+                                                    f"Site {region['site_number']}")} for region in boxes],
         "docking_site_count": len(boxes),
         "engine": engine,
         "pose_ranking": ranking_method,

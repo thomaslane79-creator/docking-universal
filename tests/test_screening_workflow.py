@@ -148,6 +148,254 @@ class ScreeningWorkflowTests(unittest.TestCase):
         args = json.loads((self.root / "screen-out/launch_args.json").read_text())
         self.assertEqual(args[args.index("--cluster-rmsd") + 1], "2.0")
 
+    def test_batch_pairs_keep_their_protocol_and_stop_separately(self):
+        from rdkit import Chem
+        from docking_universal.services.ligand_library import inspect_ligand_library
+        from docking_universal.services.screening import read_protocol_record
+
+        self.controller.create_study("second", "Second receptor")
+        other_protocol = json.loads((self.root / "protocol.json").read_text())
+        other_protocol["target"] = "Second target"
+        other_protocol["parameters"]["seeds"] = [999]
+        other_receptor = self.root / "second-receptor.pdbqt"
+        other_receptor.write_text("SECOND RECEPTOR\n")
+        digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+        other_protocol["locked_inputs"].update(receptor=str(other_receptor), receptor_sha256=digest(other_receptor))
+        protocol_path = self.root / "second.json"
+        protocol_path.write_text(json.dumps(other_protocol))
+        other_bundle = create_bundle(protocol_path, self.root, self.root / "second.duprotocol")
+        other_state = self.store.load("second")
+        other_state.artifacts.append(ArtifactRecord("second", "protocol_bundle", str(other_bundle), digest(other_bundle)))
+        self.store.save(other_state)
+        writer = Chem.SDWriter(str(self.ligands))
+        for name, smiles in (("Ethanol", "CCO"), ("Isopropanol", "CC(C)O")):
+            molecule = Chem.MolFromSmiles(smiles)
+            molecule.SetProp("_Name", name)
+            writer.write(molecule)
+        writer.close()
+        library = inspect_ligand_library(self.ligands)
+        selection = {"fingerprint": library["fingerprint"], "record_ids": [record["record_id"] for record in library["records"]]}
+        payload = {"study_ids": ["screen", "second"], "ligand_source": str(self.ligands),
+                   "ligand_selection": selection, "output_directory": str(self.root),
+                   "protocol_choices": {"screen": digest(self.bundle), "second": digest(other_bundle)}}
+        worker = self.preparation.parent / "docking-universal-run.py"
+        worker.write_text(worker.read_text() + """
+if (out.parents[2] / 'parallel-check').exists():
+    import time
+    while not (out.parent / 'release').exists():
+        time.sleep(0.03)
+elif out.parent.name == 'receptor-001':
+    import time
+    (out/'screening_progress.json').write_text(json.dumps({
+        'schema_version': 1, 'phase': 'docking', 'message': 'Fixture is docking',
+    }))
+    time.sleep(60)
+""")
+
+        def request(operation, request_id, data=None):
+            return self.dispatcher.dispatch(Command("screen", "session", request_id, operation, data or {}))
+
+        with patch("docking_universal.services.gnina.find_gnina", return_value=None):
+            stale = dict(payload, protocol_choices=dict(payload['protocol_choices'], second='stale'))
+            self.assertIn('selected protocol', request('batch_screening_plan', 'stale-choice', stale).error)
+            plan = request("batch_screening_plan", "plan", payload).result["plan"]
+            self.assertEqual(plan["job_count"], 4)
+            approved = dict(payload, review_sha256=plan["review_sha256"])
+            self.assertEqual(request("batch_screening_enqueue", "no-approval", approved).status, "rejected")
+            approved["exploratory_use_approved"] = True
+            self.assertEqual(request("batch_screening_enqueue", "enqueue", approved).status, "applied")
+            self.assertEqual(request("batch_screening_enqueue", "enqueue", approved).status, "replayed")
+            queue = self.dispatcher.batch_queue
+            rows = queue.status()["rows"]
+            self.assertEqual(len(rows), 4)
+            first, waiting, third, fourth = rows
+            queue.tick()
+            self.wait_for(lambda state: state.active_job and "Fixture is docking" in (state.active_job.progress_message or ""))
+            self.assertEqual(queue.status()["rows"][0]["total"], 4)
+            self.assertEqual(request("batch_screening_stop", "stop-waiting", {"job_id": waiting["id"]}).status, "applied")
+            self.assertEqual(request("batch_screening_stop", "stop-active", {"job_id": first["id"]}).status, "applied")
+            self.wait_for(lambda state: not state.active_job)
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                queue.tick()
+                results = queue.status()["rows"]
+                if all(row["status"] in {"cancelled", "completed", "failed", "interrupted"} for row in results):
+                    break
+                time.sleep(0.03)
+            self.assertEqual([row["status"] for row in results],
+                             ["cancelled", "cancelled", "completed", "completed"])
+            self.assertFalse(Path(waiting["output"]).exists())
+            self.assertTrue((Path(first["output"]) / "launch_args.json").is_file())
+            for row, protocol in ((first, self.bundle), (third, other_bundle), (fourth, other_bundle)):
+                args = json.loads((Path(row["output"]) / "launch_args.json").read_text())
+                self.assertEqual(Path(args[args.index("--protocol") + 1]), protocol)
+                review = Path(args[args.index("--ligand-selection") + 1])
+                self.assertEqual(json.loads(review.read_text())["record_ids"], [row["compound_id"]])
+            self.assertEqual(read_protocol_record(self.bundle)["parameters"]["seeds"], [101, 102])
+            self.assertEqual(read_protocol_record(other_bundle)["parameters"]["seeds"], [999])
+            self.assertEqual(digest(other_bundle), other_state.artifacts[-1].sha256)
+
+            (self.root / "parallel-check").touch()
+            self.assertEqual(request("batch_screening_enqueue", "parallel-enqueue", approved).status, "applied")
+            enabled = request("batch_screening_parallelism", "enable-parallel", {"parallel_cpu": True})
+            self.assertTrue(enabled.result["queue"]["parallel_cpu"])
+            queue.tick()
+            queue.tick()
+            queue.tick()
+            first, waiting, third, fourth = queue.status()["rows"][-4:]
+            self.assertEqual([row["status"] for row in (first, waiting, third, fourth)],
+                             ["running", "queued", "running", "queued"],
+                             [row.get("error") for row in (first, waiting, third, fourth)])
+            self.assertNotEqual(first["study_id"], third["study_id"])
+            self.assertEqual(request("batch_screening_stop", "stop-parallel-waiting", {"job_id": waiting["id"]}).status,
+                             "applied")
+            self.assertEqual(request("batch_screening_stop", "stop-parallel-running", {"job_id": first["id"]}).status,
+                             "applied")
+            self.wait_for(lambda state: not state.active_job)
+            queue.tick()
+            stopped, _, continuing, _ = queue.status()["rows"][-4:]
+            self.assertEqual(stopped["status"], "cancelled")
+            self.assertEqual((continuing["status"], continuing["job_id"]), ("running", third["job_id"]))
+            self.assertEqual(Path(third["output"]).parent.name, "receptor-002")
+            (Path(third["output"]).parent / "release").touch()
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                queue.tick()
+                if queue.status()["rows"][-1]["status"] == "completed":
+                    break
+                time.sleep(0.03)
+            self.assertEqual([row["status"] for row in queue.status()["rows"][-4:]],
+                             ["cancelled", "cancelled", "completed", "completed"])
+            for row in (third, fourth):
+                self.assertEqual(json.loads((Path(row["output"]) / "launch_cpu.json").read_text()), "1")
+
+    def test_batch_retry_keeps_history_and_reuses_the_reviewed_inputs(self):
+        from rdkit import Chem
+        from docking_universal.services.ligand_library import inspect_ligand_library
+
+        with Chem.SDWriter(str(self.ligands)) as writer:
+            writer.write(Chem.MolFromSmiles("CCO"))
+        library = inspect_ligand_library(self.ligands)
+        selection = {"fingerprint": library["fingerprint"], "record_ids": [library["records"][0]["record_id"]]}
+        payload = {"study_ids": ["screen"], "ligand_source": str(self.ligands),
+                   "ligand_selection": selection, "output_directory": str(self.root)}
+
+        def request(operation, request_id, data):
+            return self.dispatcher.dispatch(Command("screen", "session", request_id, operation, data))
+
+        with patch("docking_universal.services.gnina.find_gnina", return_value=None):
+            plan = request("batch_screening_plan", "plan", payload).result["plan"]
+            approved = dict(payload, review_sha256=plan["review_sha256"], exploratory_use_approved=True)
+            self.assertEqual(request("batch_screening_enqueue", "enqueue", approved).status, "applied")
+        queue = self.dispatcher.batch_queue
+        original_batch = queue.batches[0]
+        original = original_batch["jobs"][0]
+        job_id = {"job_id": original["id"]}
+        self.assertEqual(request("batch_screening_retry", "retry-queued", job_id).status, "rejected")
+        self.assertEqual(request("batch_screening_stop", "stop", job_id).status, "applied")
+        original_state = dict(original)
+        Path(original["output"]).mkdir(parents=True)
+        retained = Path(original["output"]) / "retained.txt"
+        retained.write_text("first attempt")
+
+        self.assertEqual(request("batch_screening_retry", "retry-stopped", job_id).result["attempt"], 2)
+        self.assertEqual(request("batch_screening_retry", "retry-stopped", job_id).status, "replayed")
+        self.assertIn("already in the queue", request("batch_screening_retry", "duplicate", job_id).error)
+        retry_batch = queue.batches[1]
+        failed = retry_batch["jobs"][0]
+        for key in ("receptors", "source", "selection", "exploratory_use_approved"):
+            self.assertEqual(retry_batch[key], original_batch[key])
+        Path(failed["output"]).mkdir(parents=True)
+        queue.tick()
+        self.assertEqual(failed["status"], "failed")
+        self.assertIn("output folder already exists", failed["error"])
+        failed_state = dict(failed)
+        self.assertEqual(request("batch_screening_retry", "retry-failed", {"job_id": failed["id"]}).result["attempt"], 3)
+
+        reopened = CommandDispatcher(self.controller, "reopened", self.preparation).batch_queue
+        replay = reopened.retry(failed["id"], "retry-failed")
+        self.assertEqual(replay["id"], queue.batches[2]["jobs"][0]["id"])
+        self.assertEqual(len(reopened.batches), 3)
+        self.assertEqual(replay["retry_of"], failed["id"])
+        self.assertEqual(replay["original_job_id"], original["id"])
+        self.assertEqual(len({original["output"], failed["output"], replay["output"]}), 3)
+        self.assertEqual(original, original_state)
+        self.assertEqual(failed, failed_state)
+        self.assertEqual(retained.read_text(), "first attempt")
+
+        request("batch_screening_stop", "stop-retry", {"job_id": replay["id"]})
+        with self.bundle.open("ab") as handle:
+            handle.write(b"modified after approval")
+        rejected = request("batch_screening_retry", "retry-modified", job_id)
+        self.assertEqual(rejected.status, "rejected")
+        self.assertIn("approved receptor protocol changed", rejected.error)
+        self.assertEqual(len(queue.batches), 3)
+
+    def test_batch_new_protocol_drafts_preserve_saved_and_public_coordinates(self):
+        source = self.root / 'retained.pdb'
+        source.write_text(''.join(
+            f'ATOM  {index:5d}  CA  ALA A{index:4d}    {index:8.3f}{0:8.3f}{0:8.3f}{1:6.2f}{20:6.2f}           C\n'
+            for index in range(1, 25)) + 'END\n')
+        digest = hashlib.sha256(source.read_bytes()).hexdigest()
+        state = self.store.load('screen')
+        state.artifacts.append(ArtifactRecord('source', 'source_receptor_structure', str(source), digest))
+        self.store.save(state)
+
+        def request(operation, request_id, payload):
+            return self.dispatcher.dispatch(Command('screen', 'session', request_id, operation, payload))
+
+        with patch('docking_universal_pocket_evidence.sequence_search', return_value=['1STP_1', '1STP_2', '1SWB_1']) as search:
+            result = request('batch_screening_search_receptors', 'search', {'study_id': 'screen'})
+            self.assertEqual(result.result['entries'], ['1STP', '1SWB'])
+            self.assertEqual(search.call_args.args[0], 'A' * 24)
+        result = request('batch_screening_create_receptor', 'fresh', {'source_study_id': 'screen'})
+        self.assertEqual(result.status, 'applied', result.error)
+        draft = self.store.load(result.result['study_id'])
+        path = Path(draft.workflow_data['restart_setup_draft']['input_pdb'])
+        self.assertEqual(path.read_bytes(), source.read_bytes())
+        self.assertNotEqual(path, source)
+        self.assertEqual(self.store.load('screen').artifacts, state.artifacts)
+        self.assertFalse(draft.artifacts or draft.approvals or draft.jobs)
+        with self.assertRaisesRegex(ValueError, 'finalized, approved protocol'):
+            self.dispatcher.batch_queue._protocol(draft)
+        with patch('docking_universal.services.batch_receptors.download_pdb_entry', return_value=source) as download:
+            public = request('batch_screening_create_receptor', 'remote', {'pdb_id': '1SWB'})
+            self.assertEqual(public.status, 'applied', public.error)
+            self.assertEqual(download.call_args.args[0], '1SWB')
+        inventory = {item['id']: item for item in self.dispatcher.batch_queue.sources()}
+        self.assertEqual(inventory['screen']['chains'], ['A'])
+        self.assertEqual(inventory[draft.study_id]['protocol_sha256'], '')
+
+    def test_reopened_batch_waits_and_rejects_changed_approved_inputs(self):
+        from rdkit import Chem
+        from docking_universal.services.ligand_library import inspect_ligand_library
+
+        with Chem.SDWriter(str(self.ligands)) as writer:
+            writer.write(Chem.MolFromSmiles("CCO"))
+        library = inspect_ligand_library(self.ligands)
+        selection = {"fingerprint": library["fingerprint"], "record_ids": [library["records"][0]["record_id"]]}
+        payload = {"study_ids": ["screen"], "ligand_source": str(self.ligands),
+                   "ligand_selection": selection, "output_directory": str(self.root)}
+        plan = self.dispatcher.batch_queue.plan(payload)
+        batch = self.dispatcher.batch_queue.enqueue(
+            dict(payload, review_sha256=plan["review_sha256"], exploratory_use_approved=True), "batch-request")
+        self.dispatcher.shutdown()
+        self.dispatcher = CommandDispatcher(self.controller, "reopened", self.preparation)
+        queue = self.dispatcher.batch_queue
+        self.assertTrue(queue.status()["paused"])
+        queue.tick()
+        self.assertFalse(self.store.load("screen").jobs)
+        state = self.store.load("screen")
+        state.artifacts = []
+        self.store.save(state)
+        queue.paused = False
+        queue.tick()
+        row, = queue.status()["rows"]
+        self.assertEqual(row["status"], "failed")
+        self.assertIn("finalized, approved protocol", row["error"])
+        self.assertFalse(Path(batch["output"]).exists())
+        self.assertFalse(self.store.load("screen").jobs)
+
     def test_failed_screening_restarts_with_same_inputs_and_preserves_partial_output(self):
         worker = self.preparation.parent / 'docking-universal-run.py'
         successful = worker.read_text()

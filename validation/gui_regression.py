@@ -14,7 +14,7 @@ CORE = (
     "test_pdb_lookup_status", "test_pocket_sites", "test_active_study_session", "test_desktop_workspace",
     "test_pocket_plot", "test_pocket_evidence", "test_study_viewer", "test_linked_pose_review", "test_cluster_contacts",
     "test_embedded_pymol_adapter", "test_protocol_finalization", "test_workflow_panels",
-    "test_gui_evidence_browser", "test_ligand_charges_gui", "test_gui_option_clicks", "test_gui_release_journey",
+    "test_gui_evidence_browser", "test_ligand_charges_gui", "test_gui_option_clicks", "test_gui_release_journey", "test_pose_recovery_gui", "test_run_reports",
 )
 EXTENDED = (
     "test_gui_full_journey", "test_gui_protocol_import", "test_study_launcher", "test_receptor_model_review_gui",

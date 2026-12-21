@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import csv
 import json
+import math
+from collections import defaultdict
 from dataclasses import dataclass
 from pathlib import Path
 
 from ..services.pose_interactions import read_pose_inventory, PoseInteractionPlan, validate_pose_interaction_outputs
-from ..reporting import scoring_function_label
+from ..services.run_reports import screening_run_identities
+from ..reporting import engine_display_name, scoring_function_label
+from ..pocket_metadata import region_display_label
 from ..pose_visuals import approved_interaction_diagram
 from ..state import StudyState
 
@@ -23,6 +27,10 @@ class CompoundResult:
     best_score: object
     cluster_count: int
     scoring_function: str = "Not recorded"
+    ligand_warning: str = ""
+    run_label: str = ""
+    run_status: str = ""
+    engine: str = ""
 
 
 @dataclass(frozen=True)
@@ -70,6 +78,7 @@ class ResultsReviewModel:
             if item.kind == "screening_compound_manifest" and Path(item.path).is_file()
         )
         results = []
+        runs = screening_run_identities(state)
         for manifest_path in manifests:
             try:
                 manifest = json.loads(manifest_path.read_text())
@@ -95,6 +104,7 @@ class ResultsReviewModel:
                 except OSError:
                     pass
             from ..services.compound_identity import retained_compound_name_for_path
+            from ..services.ligand_similarity import warning_text
             results.append(CompoundResult(
                 compound, retained_compound_name_for_path(compound),
                 manifest.get("completion_status") or manifest.get("run_status") or "retained",
@@ -102,6 +112,9 @@ class ResultsReviewModel:
                 manifest.get("docking_job_count", "NA"),
                 min(scores) if scores else "NA", clusters,
                 scoring_function_label(manifest.get("engine")),
+                warning_text(manifest.get("ligand_similarity")),
+                *runs.get(compound.parent.parent.resolve(), ('', '')),
+                engine=manifest.get("engine") or "",
             ))
         return tuple(results)
 
@@ -111,6 +124,7 @@ class ResultsReviewModel:
         from ..services.boltz_consensus import read_consensus
         from ..services.gnina import read_ranking
 
+        labels = site_labels(compound, screen_manifest(compound))
         rows = []
         for summary in sorted(Path(compound).glob('**/cluster_summary.csv')):
             analysis = summary.parent
@@ -121,7 +135,8 @@ class ResultsReviewModel:
                 with summary.open(newline='') as handle:
                     base = {}
                     for row in csv.DictReader(handle):
-                        values = {**row, 'site': site, 'analysis': str(analysis)}
+                        values = {**row, 'site': site, 'site_label': labels.get(site, site.replace('site_', 'Site ')),
+                                  'analysis': str(analysis)}
                         rank = scored.get(row.get('cluster_id'))
                         if rank:
                             values.update(gnina_rank=rank["rank"], gnina_score=rank["cnnscore"],
@@ -137,6 +152,7 @@ class ResultsReviewModel:
                     for selection in consensus["clusters"]:
                         identity = str(selection["cluster_id"])
                         values = base.get(identity, {"cluster_id": identity, "site": site,
+                                                     "site_label": labels.get(site, site.replace('site_', 'Site ')),
                                                      "analysis": str(analysis), "pose_count": 1})
                         rows.append(dict(values, gnina_rank=selection["rank"], gnina_score=selection["cnnscore"],
                                          gnina_pose_id=selection["pose_id"], combined_ranking=True,
@@ -157,7 +173,8 @@ class ResultsReviewModel:
         cluster = diagram.parent.parent
         analysis = cluster.parent
         cluster_id = cluster.name.removeprefix("cluster_")
-        site = analysis.parent.name if analysis.parent != compound else "primary site"
+        key = analysis.parent.name if analysis.parent != compound else 'primary site'
+        site = site_display_name(compound, key)
         values = {}
         summary = analysis / "cluster_summary.csv"
         if summary.is_file():
@@ -235,8 +252,130 @@ class ResultsReviewModel:
                     continue
         return tuple(rows)
 
+    @classmethod
+    def ranked_poses(cls, compound: Path, *, inventory=None, cluster_rows=None, recovery_rows=None) -> tuple[dict, ...]:
+        """Rank every retained pose within its site and scoring model."""
+        from ..services.gnina import read_pose_ranking
+        from ..services import pose_recovery
+
+        manifest = screen_manifest(compound)
+        engine = manifest.get('engine')
+        energy_label = scoring_function_label(engine)
+        labels = site_labels(compound, manifest)
+        boxes = manifest.get('boxes') or []
+        site_keys = {str(box['site_number']): 'primary site' if len(boxes) == 1 else f"site_{box['site_number']}"
+                     for box in boxes if isinstance(box, dict) and 'site_number' in box}
+        site_affinities = {}
+        for ranking in manifest.get('site_pose_rankings') or []:
+            if not isinstance(ranking, dict):
+                continue
+            affinity = ranking.get('boltz_affinity')
+            if isinstance(affinity, dict) and affinity.get('status') == 'completed':
+                estimate = affinity.get('affinity_log10_ic50_um')
+                site = site_keys.get(str(ranking.get('site')))
+                if site and type(estimate) in (int, float) and math.isfinite(estimate):
+                    site_affinities[site] = 6 - estimate
+        clusters = defaultdict(list)
+        if cluster_rows is None:
+            cluster_rows = cls.cluster_comparison(compound)
+        if recovery_rows is None:
+            recovery_rows = pose_recovery.review_rows(compound, cluster_rows)
+        confidence = pose_recovery.by_leading_pose(recovery_rows)
+        for row in cluster_rows:
+            clusters[Path(row['analysis'])].append(row)
+        by_analysis = defaultdict(list)
+        for analysis, pose in cls.poses(compound) if inventory is None else inventory:
+            by_analysis[analysis].append(pose)
+
+        export = []
+        for analysis, poses in by_analysis.items():
+            site = analysis.parent.name if analysis.parent != compound else 'primary site'
+            site_clusters = clusters[analysis]
+            fallback_label = labels.get(site, site.replace('site_', 'Site '))
+            site_label = site_clusters[0].get('site_label', fallback_label) if site_clusters else fallback_label
+            energy_best = {}
+            for pose in poses:
+                energy = pose.energy_kcal_per_mol
+                if energy is not None and math.isfinite(energy):
+                    candidate = (energy, pose.pose_id)
+                    energy_best[pose.cluster_id] = min(energy_best.get(pose.cluster_id, candidate), candidate)
+            reviewed = {}
+            for row in site_clusters:
+                representative = row.get('gnina_pose_id')
+                rank = row.get('gnina_rank')
+                if representative is None and str(row['cluster_id']).isdigit():
+                    best = energy_best.get(int(row['cluster_id']))
+                    if best is not None:
+                        representative, rank = best[1], row.get('energy_rank')
+                if representative is not None:
+                    reviewed[representative] = rank
+            receipt, _ = read_pose_ranking(analysis)
+            scores = receipt.get('pose_scores', ())
+            affinities = receipt.get('pose_affinities_pk') or ()
+            groups = defaultdict(list)
+            for pose in poses:
+                energy = pose.energy_kcal_per_mol
+                if energy is None:
+                    basis = 'Boltz-2 · GNINA CNNscore'
+                    cnnscore = pose.gnina_score
+                    affinity = pose.gnina_affinity_pk
+                elif 0 < pose.pose_id <= len(scores):
+                    basis = 'GNINA CNNscore'
+                    cnnscore = scores[pose.pose_id - 1]
+                    affinity = affinities[pose.pose_id - 1] if affinities else None
+                else:
+                    basis = f'{energy_label} energy' if engine else 'Docking energy (scoring function unavailable)'
+                    cnnscore = affinity = None
+                score = -cnnscore if cnnscore is not None else energy
+                sortable = score if score is not None and math.isfinite(score) else math.inf
+                groups[basis].append((sortable, pose.pose_id, dict(
+                    site=site_label, site_key=site, ranking_basis=basis, pose_id=pose.pose_id,
+                    rank_scope='Within site and pose source',
+                    pose_source=('Boltz-2' if energy is None else engine_display_name(engine) if engine else ''),
+                    cluster_id=pose.cluster_id, cluster_review_rank=reviewed.get(pose.pose_id),
+                    energy_kcal_per_mol=energy if energy is not None and math.isfinite(energy) else None,
+                    energy_scoring_function=energy_label if energy is not None else '',
+                    gnina_cnnscore=cnnscore,
+                    gnina_predicted_affinity_pk=(affinity if type(affinity) in (int, float) and math.isfinite(affinity) else None),
+                    boltz2_predicted_site_pic50=site_affinities.get(site),
+                    seed=pose.seed, conformer=pose.conformer, model=pose.model,
+                    selected_cluster='yes' if pose.selected_cluster else 'no',
+                    **pose_recovery.confidence_fields(confidence.get((str(analysis), str(pose.pose_id)))),
+                )))
+            for ranked in groups.values():
+                for rank, (score, _, row) in enumerate(sorted(ranked, key=lambda row: row[:2]), 1):
+                    export.append(dict(rank=rank if math.isfinite(score) else None, **row))
+        return tuple(export)
+
     @staticmethod
     def cached_pose_diagram(analysis: Path, pose_id: int) -> Path | None:
         cache = analysis / "pose_interactions" / f"pose_{pose_id:04d}"
         diagram = cache / "interaction_diagram.png"
         return diagram if approved_interaction_diagram(diagram) else None
+
+
+def screen_manifest(compound):
+    try:
+        data = json.loads((Path(compound) / 'screen_manifest.json').read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def site_labels(compound, manifest):
+    boxes = manifest.get('boxes') or []
+    try:
+        study = json.loads((Path(compound).parent.parent / 'study_manifest.json').read_text())
+        recorded = {str(region['site_number']): region_display_label(region)
+                    for region in study.get('selected_docking_regions') or ()}
+    except (OSError, ValueError, AttributeError, KeyError, TypeError):
+        recorded = {}
+    return {('primary site' if len(boxes) == 1 else f"site_{box['site_number']}"):
+            (box.get('display_label') or recorded.get(str(box['site_number'])) or f"Site {box['site_number']}")
+            for box in boxes if isinstance(box, dict) and 'site_number' in box}
+
+
+def site_display_name(compound, site):
+    if not compound:
+        return str(site).replace('site_', 'Site ')
+    return site_labels(compound, screen_manifest(compound)).get(site, str(site).replace('site_', 'Site '))

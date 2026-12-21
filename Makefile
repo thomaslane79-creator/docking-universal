@@ -8,7 +8,7 @@ test:
 	PYTHONPATH="$(CURDIR)/libexec" $${DOCKING_UNIVERSAL_PYTHON:-python} -m unittest tests/test_pocket_sites.py tests/test_pdb_lookup_status.py tests/test_backend_provenance.py
 	PYTHONPATH="$(CURDIR)/libexec" $${DOCKING_UNIVERSAL_PYTHON:-python} -m unittest tests/test_darwin_processes.py
 	PYTHONPATH="$(CURDIR)/libexec" $${DOCKING_UNIVERSAL_PYTHON:-python} -m unittest tests/test_reproducibility.py
-	PYTHONPATH="$(CURDIR)/libexec" $${DOCKING_UNIVERSAL_PYTHON:-python} -m unittest tests/test_screening_consensus.py tests/test_reference_dock.py tests/test_template_guidance.py
+	PYTHONPATH="$(CURDIR)/libexec" $${DOCKING_UNIVERSAL_PYTHON:-python} -m unittest tests/test_screening_consensus.py tests/test_pose_recovery.py tests/test_reference_dock.py tests/test_template_guidance.py
 	PYTHONPATH="$(CURDIR)/libexec" $${DOCKING_UNIVERSAL_PYTHON:-python} -m unittest tests/test_site_first_workflow.py tests/test_receptor_model_review.py tests/test_alternate_comparison.py tests/test_failed_preparation_recovery.py tests/test_preparation_issue_projection.py tests/test_adfr_output_validation.py tests/test_sidechain_candidate.py tests/test_reviewed_connectivity.py tests/test_site_reference_review.py tests/test_reclustering.py tests/test_reviewed_exclusions.py tests/test_receptor_model_history.py
 	PYTHONPATH="$(CURDIR)/libexec" $${DOCKING_UNIVERSAL_PYTHON:-python} -m unittest tests/test_figure_theme.py tests/test_report_synchronization.py tests/test_report_paired_interactions.py tests/test_report_snapshot_framing.py tests/test_report_pagination.py tests/test_system_validation.py tests/test_contract_worker.py tests/test_protein_coverage.py
 	PYTHONPATH="$(CURDIR)/libexec" $${DOCKING_UNIVERSAL_PYTHON:-python} -m unittest tests/test_meeko_export.py

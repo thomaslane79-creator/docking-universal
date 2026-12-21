@@ -1,5 +1,80 @@
 # GUI idea backlog and implementation gate
 
+### Known-ligand control review
+
+The biotin walkthrough advanced to screening before showing experimental
+pose recovery. Keep the completed control visible, show its measured RMSD
+and report, and continue only when the user chooses to. Use the workflow
+banner to point to the evidence for each decision.
+
+The paired Dockey walkthrough also showed that its pose table exposes exact
+contacts immediately. Put the retained per-seed RMSDs and links to the
+original and lowest-energy PLIP views on the existing control review screen.
+Show recorded contact distances and angles from the paired viewer. This
+addresses evidence discoverability without adding docking or pose generation.
+
+In screening Results Review, show the same retained measurements inline for
+the selected pose, with interaction-type filtering. Clear the table when
+there is no exact selected pose or the contact calculation is pending.
+The compact-window replay showed that the preview and table compete for
+vertical space. Give the table a resizable boundary and keep the initial
+three contact rows visible. Offer export of the displayed pose and filtered
+contact rows, matching the saved-evidence task verified in Dockey.
+
+The PLK1 replay at 1280 × 800 exposed unreadable labels in the default
+inline diagram. Narrow the workflow rail on small windows and place the
+Results actions on existing rows. Fit the diagram beside a usable 3D
+viewport, keep the first three contact rows visible, and respect the manual
+divider. Verify at 1280 × 800 and 1280 × 720 with both side panels open.
+
+The user approved optional donor and acceptor details inside the contact
+row and a CSV for all ranked poses in the selected compound. Keep distance
+visible when details are collapsed. The export identifies the site,
+ranking basis, and any retained cluster representative separately.
+Show predicted affinities in the all-pose table and CSV alongside the
+energies and ranking scores. GNINA pK belongs to the scored pose. The
+optional Boltz-2 pIC50 belongs to the ligand and site in the affinity pass.
+Put the calibrated first-pose and any-of-the-top-three estimates and their
+95% intervals on the leading cluster representative's row and in the CSV.
+Use the same verified ranking as the pose-confidence chart and leave the
+top-three endpoint empty when fewer than three representatives are retained.
+Use approved pocket labels and stable run and retry names in Results Review
+and exports. Keep the compact tables focused on cluster rank, ranking score,
+and the two confidence endpoints. Offer source rank and other columns under
+Details and keep the full CSV available in either view.
+Keep the recommended box as the starting point. Use the existing explicit
+site expansion preview for boxes that need to cover multiple retained ligands.
+
+### Experimental binding-site suggestions
+
+The user requested an automatic suggestion of all distinct sites with
+experimental ligand evidence. Use verified observations within selectable
+candidate boxes, with the existing site grouping and approval path.
+Suggest considering all supported regions when the evidence is comparable.
+Keep the highest-ranked pose per site visible in Results Review.
+
+### Template similarity warnings (2026-12-20)
+
+Gate 1. Results Review silently skipped identical ligands and left very
+close analogues unmarked. The scaffold audit found that even the 12AZ and
+12AV ligands share heavy-atom connectivity despite bond-order differences.
+Flag identity and similarity in the existing template scan, picker and saved
+comparison. Check exact-only, mixed and unrelated evidence, including on
+reopen. Also check every screened compound against retained experimental
+chemistry. An unmarked library hit on a known ligand could be misinterpreted
+as a novel prediction. Test the compound list and exports with mixed inputs.
+Keep the same docking and selection rules. No workflow is displaced.
+
+### Pose recovery in Results Review (2026-12-19)
+
+The user prioritized this after reviewing the family-held-out examples. A raw
+ranking score can be mistaken for the chance that a pose matches experiment.
+Use the existing results and report path to show the leading pose and cumulative
+shortlist with uncertainty for supported methods only. Keep observed control
+RMSDs separate. Test new and reopened runs, unavailable methods, and a single
+opening benchmark explanation in combined exports. No change to ranking,
+screening defaults or active benchmark jobs.
+
 Status: active scope-control record, established 2026-09-24.
 
 ### Pocket reference score comparison (2026-12-17)
@@ -386,6 +461,11 @@ Docked-pose 2D/3D review offers the same opt-in surface controls. Its map is
 verified against the receptor loaded for that pose, including predicted
 receptors. The display is focused around the ligand and retains the surface
 choices when moving between poses on the same receptor.
+
+The embedded viewer retains the computed receptor mesh while the surface is
+hidden and reuses it when switching between electrostatic and combined
+coloring. Changing the crop or receptor rebuilds the surface. Initial APBS
+calculation and P2Rank pocket-grid generation are separate steps.
 
 The ligand QM view colors its 3D molecular surface by the vacuum
 electrostatic potential of the calculated partial point charges. The 2D
@@ -2123,17 +2203,38 @@ Copy this block for each new idea:
 ### Parallel studies or simultaneous docking jobs
 
 - Date recorded: 2026-09-24.
-- Status: deferred.
+- Status: the user approved the serial multi-receptor queue after the Dockey
+  comparison and then approved optional overlap between two CPU Vina jobs in
+  distinct receptor studies. Keep one thread per job and use CPU GNINA
+  rescoring in this mode. GPU jobs and other stages retain exclusive access.
+- Acceptance: queue distinct receptor–compound pairs using finalized
+  protocols, retain progress and separate outputs, and stop either a waiting
+  pair or the active pair while the other pairs remain eligible. Reopening
+  restores the queue in a paused state.
+- Retry (user approved): allow retries for stopped and failed entries using
+  their original approved inputs. Keep all attempts visible with distinct
+  output paths. Verify both kinds of retry with the two-receptor Biotin batch.
+- Results handoff (gate 4): [Dockey's task-to-pose navigation](https://dockey.readthedocs.io/en/latest/pose.html)
+  exposes a gap in the native two-receptor batch walkthrough. The current
+  queue opens folders but requires manually finding the corresponding study
+  and run to review poses. Open Results Review from a completed row and select
+  its registered compound output by run path. Test within a study and across
+  studies, including the same compound name in separate runs. This reuses
+  the retained docking results and the existing pose review.
+- Receptor and protocol selection: the user approved showing retained receptor
+  identity and changes beside the protocol choices. Keep checked receptors and
+  the draft when a new protocol goes through normal setup and approval. Show
+  alternate saved protocols for matching coordinates and offer an explicitly
+  requested related-structure search. Verify exact protocol identity at queue
+  preview and verify that an unfinished new study cannot enter the queue.
 - User/scientific problem: experienced users may eventually want throughput
   across studies.
-- Proposed behavior: manage several independent jobs concurrently.
+- Acceptance for overlap: start two distinct receptor studies, stop one
+  without interrupting the other, verify each job's settings and output, and
+  confirm that same-study jobs still wait for the current attempt.
 - Dependencies and risks: resource scheduling, process ownership, progress and
   cancellation semantics, GPU/CPU contention, and substantially broader failure
-  recovery. The current design deliberately has one authoritative run.
-- Smallest acceptance test: isolated outputs and deterministic cancellation for
-  two concurrent studies without oversubscription or state crossover.
-- Revisit condition: single-run lifecycle, recovery, and shutdown are proven on
-  supported platforms.
+  recovery. Each receptor study still has one authoritative run.
 
 ### Direct manipulation of docking boxes in 3D
 

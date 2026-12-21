@@ -11,6 +11,7 @@ from docking_universal_bundle import (CONTROL_VALIDATED, LIGAND_GUIDED_EXPLORATO
                                       SITE_GUIDED_EXPLORATORY,
                                       build_receptor_modification_warning, protocol_type)
 from docking_universal.pose_visuals import RANK_COLOR_HEX, approved_interaction_diagram
+from docking_universal import affinity_reference, score_guidance
 from docking_universal.reporting import (engine_display_name, scoring_function_label,
     engine_parameter_rows, protocol_summary_rows, compound_overview_rows)
 from docking_universal.pocket_metadata import (
@@ -442,8 +443,8 @@ def single_compound_summary_rows(result, engine=None):
     rows += [
         ["Best retained docking score", f"{best_score} kcal/mol" if best_score != "Unavailable" else best_score],
         ["Scoring function", scoring_function_label(engine)],
-        ["Top-ranked cluster", result["top_cluster"]],
-        ["Top-cluster population", result["top_cluster_population"]],
+        ["Lowest-energy cluster", result["top_cluster"]],
+        ["Poses in that cluster", result["top_cluster_population"]],
         ["Distinct pose clusters", result["cluster_count"] or "Unavailable"],
     ]
     return rows
@@ -2231,6 +2232,29 @@ def build_report(resources):
         if any(protein.get("fragment") for protein in identity.get("proteins") or []) or len(identity.get("proteins") or []) > 1:
             story.append(Paragraph("Construct details: " + escape(target_details), styles["SmallDU"]))
         story += [Paragraph("Source species: " + escape(source_species), styles["BodyText"]), Spacer(1,8)]
+    from docking_universal import recovery_report
+    from docking_universal.services import pose_recovery
+    names_by_id = {row["compound_id"]: name for row, name in zip(compounds, ligand_names) if "compound_id" in row}
+    pose_rankings = [dict(site, compound=names_by_id.get(site.get("compound_id")) or site.get("compound", ""))
+                     for site in summary.get("site_pose_rankings") or []]
+    confidence = pose_recovery.report_rows(dict(summary, site_pose_rankings=pose_rankings), args.study) if has_docking else []
+    confidence_note = recovery_report.introduction(summary, confidence)
+    if confidence_note:
+        if confidence and pose_recovery.benchmark_text(confidence):
+            story.append(recovery_report.pdf_introduction(pose_recovery.panels_for(confidence), styles["SmallDU"]))
+        else:
+            story.append(Paragraph(escape(confidence_note), styles["SmallDU"]))
+        story.append(Spacer(1, 6))
+
+    score_guides_shown = set()
+
+    def score_notes(keys):
+        notes = []
+        for key in keys:
+            if key in score_guidance.GUIDES and key not in score_guides_shown:
+                score_guides_shown.add(key)
+                notes += [Paragraph(score_guidance.GUIDES[key].markup(), styles["SmallDU"]), Spacer(1, 6)]
+        return notes
     coordinate_evidence = (protocol or {}).get("coordinate_source", {}).get("evidence", {})
     if coordinate_evidence:
         from xml.sax.saxutils import escape as escape_coordinate_text
@@ -2296,6 +2320,8 @@ def build_report(resources):
                             + (f'The control tested {tested}; {untested} remains exploratory. ' if untested else '')
                             + 'A passing control does not establish prospective accuracy or binding affinity.', styles['BodyText']),
                   Spacer(1, 5), table(control_rows, [2.55*inch, 4.15*inch], compact=True), Spacer(1, 8)]
+        if measured_control.get('lowest_energy_kcal_per_mol') is not None:
+            control_summary += score_notes([score_guidance.energy_guide(measured_control.get('engine') or score_engine)])
         if not full_study:
             story += control_summary
         # The complete cluster table belongs in a protocol/control report,
@@ -2713,11 +2739,12 @@ def build_report(resources):
             ), Spacer(1,6),
         ]
         configuration_table = table(configuration_rows, [2.55*inch, 4.15*inch], compact=True)
+        pocket_notes = score_notes([cavity.get("pocket_engine")])
         if full_study:
             supporting_tables += [Paragraph("Docking-region details", styles["Heading2"]),
-                                  configuration_table, Spacer(1,8)]
+                                  configuration_table, Spacer(1,4), *pocket_notes, Spacer(1,4)]
         else:
-            story += [configuration_table, Spacer(1,8)]
+            story += [configuration_table, Spacer(1,4), *pocket_notes, Spacer(1,4)]
         evidence_summary = pdb_evidence.get("summary") or {}
         repeated_site_sources = set()
         evidence_available = pdb_evidence.get("status") in PDB_EVIDENCE_AVAILABLE
@@ -3182,7 +3209,7 @@ def build_report(resources):
     }
     compare_sites = full_study and any(len(result['sites']) > 1 for result in compound_results)
     if compare_sites:
-        comparison_rows = [['Ligand', 'Search region', 'Best score (kcal/mol)', 'Top cluster', 'Poses in top cluster', 'Total clusters']]
+        comparison_rows = [['Ligand', 'Search region', 'Best score (kcal/mol)', 'Lowest-energy cluster', 'Poses in that cluster', 'Total clusters']]
         for result in compound_results:
             for position, site in enumerate(result['sites'], 1):
                 site_key = str(site['site'] or '').removeprefix('site_') or str(position)
@@ -3203,7 +3230,18 @@ def build_report(resources):
         if at_a_glance_note:
             story += [Spacer(1,4), Paragraph(at_a_glance_note, styles["SmallDU"])]
         story += [Spacer(1,10)]
-    pose_rankings = summary.get("site_pose_rankings") or []
+    if has_docking:
+        story += score_notes([score_guidance.energy_guide(summary.get("configured_engine") or score_engine)])
+    from docking_universal.services import ligand_similarity
+    similarity_rows = ligand_similarity.report_rows(compounds) if has_docking else []
+    if similarity_rows:
+        story += [Paragraph(ligand_similarity.HEADING, styles["Heading2"]),
+                  Paragraph(escape(ligand_similarity.GUIDANCE), styles["SmallDU"]),
+                  Spacer(1, 4), table([["Compound", "Experimental ligand"]] + similarity_rows,
+                                      [1.9*inch, 4.8*inch], compact=True, split_rows=True),
+                  Spacer(1, 8)]
+    if similarity_rows:
+        story += score_notes(["similarity"])
     if pose_rankings:
         from docking_universal.services.gnina import POSE_RANKING_LABELS
 
@@ -3213,14 +3251,16 @@ def build_report(resources):
             Paragraph(escape(", ".join(labels)) + ". GNINA CNNscores are unitless. "
                       "The docking energy tables summarize the configured docking search.", styles["SmallDU"]),
         ]
+        story += score_notes(score_guidance.ranking_guides(pose_rankings))
         show_gnina_affinity = any("cnnaffinity_pk" in next(iter(site.get("representatives", [])), {})
                                   for site in pose_rankings)
         show_boltz_affinity = any("boltz_affinity" in site for site in pose_rankings)
         if len(pose_rankings) <= 8 or show_gnina_affinity or show_boltz_affinity:
+            has_retained_affinity = False
             ranking_rows = [["Ligand", "Region", "Ranking", "Leading pose", "CNNscore"]]
             widths = [1.5, .8, 1.75, 1.35, .85]
             if show_gnina_affinity or show_boltz_affinity:
-                widths = [1.10, .55, 1.4, .95, .57]
+                widths = [1.20, .60, 1.48, .97, .78]
             if show_gnina_affinity:
                 ranking_rows[0].append("GNINA pK")
                 widths.append(.78)
@@ -3238,21 +3278,31 @@ def build_report(resources):
                 row = [site["compound"], region, label, pose, f"{lead['cnnscore']:.5f}" if lead else "—"]
                 if show_gnina_affinity:
                     pk = lead.get("cnnaffinity_pk")
+                    has_retained_affinity |= pk is not None
                     row.append(f"{pk:.2f}" if pk is not None else "—")
                 if show_boltz_affinity:
                     affinity = site.get("boltz_affinity", {})
-                    estimate = affinity.get("affinity_log10_ic50_um")
-                    row.append(f"{6 - estimate:.2f}" if affinity.get("status") == "completed" and estimate is not None
+                    estimate = affinity_reference.boltz_pic50(site)
+                    has_retained_affinity |= estimate is not None
+                    row.append(f"{estimate:.2f}" if estimate is not None
                                else "Unavailable" if affinity else "—")
                 ranking_rows.append(row)
             story += [Spacer(1, 4), table(ranking_rows, [width * inch for width in widths], compact=True)]
             if show_gnina_affinity:
-                story.append(Paragraph("GNINA pK estimates the leading pose’s affinity on its scored receptor. "
-                                       "The model was trained on a mix of Kd, Ki and IC50 labels.", styles["SmallDU"]))
+                story.append(Paragraph(affinity_reference.GNINA_NOTE, styles["SmallDU"]))
             if show_boltz_affinity:
-                story.append(Paragraph("Boltz-2 pIC50 is an optional prediction from a separate pass on its own "
-                                       "predicted complex. Affinity estimates do not affect pose ranking.", styles["SmallDU"]))
+                story.append(Paragraph(affinity_reference.BOLTZ_NOTE, styles["SmallDU"]))
+            if has_retained_affinity:
+                story += [Spacer(1, 4), Paragraph(affinity_reference.pilot_markup(), styles["SmallDU"])]
         story.append(Spacer(1, 8))
+    if confidence:
+        story += [Paragraph(pose_recovery.HEADING, styles["Heading2"])]
+        if any(row["status"] == "estimated" for row in confidence):
+            story.append(Paragraph("Each interval describes pose recovery within 2 Å for a known binder "
+                                   "at the listed site. See How to read pose confidence at the start of the report."
+                                   + recovery_report.calibration_links(pose_recovery.panels_for(confidence)),
+                                   styles["SmallDU"]))
+        story += [recovery_report.pdf_table(confidence, table), Spacer(1, 8)]
     inventory = read_json(args.study / "inputs" / "compound_library_inventory.json")
     inventory_rows = inventory.get("compounds", inventory.get("entries", []))
     inventory_by_id = {str(x.get("compound_id")): x for x in inventory_rows}

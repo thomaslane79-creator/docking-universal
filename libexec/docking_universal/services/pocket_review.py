@@ -182,10 +182,11 @@ def _other_input_ligands(state, selected):
         return []
     try:
         stats = tuple((Path(a.path).stat().st_mtime_ns, Path(a.path).stat().st_size)
-                      for a in (source, normalized, selected))
+                      for a in (source, normalized, selected) if a is not None)
     except OSError:
         return []
-    key = (source.path, source.sha256, normalized.path, normalized.sha256, selected.sha256, stats)
+    key = (source.path, source.sha256, normalized.path, normalized.sha256,
+           selected.sha256 if selected is not None else None, stats)
     cached = getattr(state, '_input_ligand_observations', None)
     if cached and cached[0] == key:
         return cached[1]
@@ -197,7 +198,7 @@ def _other_input_ligands(state, selected):
             return []
         entries = [item for item in input_molecules(source.path)
                    if item.get('kind') == 'component' and not item.get('supporting_component')]
-        selected_lines = Path(selected.path).read_text().splitlines()
+        selected_lines = Path(selected.path).read_text().splitlines() if selected is not None else []
         selected_ids = {(line[17:20].strip(), line[21:22].strip() or '_',
                          line[22:26].strip(), line[26:27].strip()) for line in selected_lines
                         if line.startswith(('ATOM  ', 'HETATM'))}

@@ -1,5 +1,42 @@
 # Complete interactive GUI workflow plan
 
+After a passed known-ligand control, keep the control review open with its
+experimental RMSD, report, and an explicit action to continue to screening.
+Use the workflow banner for the next action and the evidence for required
+decisions. Carry the preparation recorded by the control into its reports.
+
+During site review, suggest all distinct regions with verified experimental
+ligand evidence. Use the existing review and approval actions to proceed.
+Rank and present the best pose within each docked region in Results Review.
+
+The user approved a multi-receptor screening queue after the Dockey walkthrough.
+Queue one entry per selected receptor study and compound. Each entry retains
+the reviewed protocol and uses the existing screening and cancellation path.
+The queue advances serially by default, displays progress and retains results in
+separate folders. The optional CPU mode overlaps two Vina jobs in different
+studies, including CPU GNINA rescoring, with a one-thread limit per job.
+The queue pauses after a host restart and supports stopping one entry at a time.
+Retrying a stopped or failed entry appends a numbered attempt with the original
+approved settings and its own output folder.
+Open a completed queue entry directly in Results Review and select the compound
+from that job's registered output, including when another study owns the result.
+The user approved receptor details, multiple selections, and a per-receptor
+protocol choice in the batch form. Starting a fresh protocol creates a separate
+study with the retained coordinates and returns to the batch after approval.
+An optional sequence search can propose related public PDB structures for a
+new study. Searching and selecting a structure grant no docking authority.
+
+2026-12-20 template review. Explain excluded matches and flag very similar
+templates before local refinement and in the analysis. Preserve ranking and
+the distinction between guided placement and independent pose recovery.
+Include nonblocking warnings in virtual screening, compound review and
+screening reports even when template placement is never requested.
+
+2026-12-19 priority for Results Review and reports: give the same experimental
+pose recovery estimates and family intervals for the same saved ranks. Calibrate
+against the corresponding ranking method and site selection. Show benchmark
+context once at the beginning of each export and flag unsupported settings.
+
 The December 17 acceptance update prioritizes crashes, failed stages and missing
 results. Use the saved pre-update comparison, then follow each new native
 engine from a private setup through protocol, screening and Results review.

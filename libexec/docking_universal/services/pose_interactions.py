@@ -21,6 +21,7 @@ class PoseReviewRecord:
     model: int | None
     selected_cluster: bool
     gnina_score: float | None = None
+    gnina_affinity_pk: float | None = None
 
     @property
     def score_label(self) -> str:
@@ -139,6 +140,7 @@ def read_pose_inventory(analysis_root: Path | str) -> list[PoseReviewRecord]:
         records.extend(PoseReviewRecord(
             int(row["pose_id"]), int(row["cluster_id"]), None, None, "Boltz-2",
             int(row["model"]), row["pose_id"] in selected, float(row["cnnscore"]),
+            row.get("cnnaffinity_pk"),
         ) for row in consensus["candidates"])
     return sorted(records, key=lambda record: record.pose_id)
 

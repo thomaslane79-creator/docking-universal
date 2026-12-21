@@ -461,6 +461,22 @@ class LinkedIdentityTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 interaction_contacts(query.interactions)
 
+    def test_contact_measurements_keep_the_source_residue_and_donor_distances(self):
+        from docking_universal.viewer.plip_contacts import ContactMeasurement, contact_measurements
+
+        with TemporaryDirectory() as directory:
+            report = Path(directory) / 'report.xml'
+            report.write_text(
+                '<report><bindingsite><interactions><hydrogen_bonds><hydrogen_bond>'
+                '<reschain>A</reschain><resnr>88</resnr><restype>SER</restype>'
+                '<dist_d-a>2.9</dist_d-a><dist_h-a>2.0</dist_h-a><don_angle>150</don_angle>'
+                '</hydrogen_bond></hydrogen_bonds></interactions></bindingsite></report>'
+            )
+            self.assertEqual(contact_measurements(report), [
+                ContactMeasurement(dict(chain='A', number='88', name='SER'), 'Hydrogen bond',
+                                   (('D–A', 2.9), ('H–A', 2.0)), 150),
+            ])
+
     def test_control_requires_experimental_coordinates_and_specific_retained_layout(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

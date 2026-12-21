@@ -52,6 +52,7 @@ class ProtocolWorkflowRunner:
         self._cancellations: dict[str, threading.Event] = {}
         self._evidence_stops: dict[str, threading.Event] = {}
         self._threads: dict[str, threading.Thread] = {}
+        self._batch_lease = None
 
     @staticmethod
     def _screening_source_hashes(source):
@@ -1575,6 +1576,8 @@ class ProtocolWorkflowRunner:
         *,
         request_id: str,
         expected_revision: int,
+        parallel_batch_studies: frozenset[str] = frozenset(),
+        parallel_batch_cpu: bool = False,
     ) -> dict[str, Any]:
         """Run the existing locked-protocol screening workflow as one GUI stage."""
         state = self.controller.get_study(study_id)
@@ -1586,7 +1589,7 @@ class ProtocolWorkflowRunner:
             raise RevisionConflictError(
                 f"Study {study_id} changed from revision {expected_revision} to {state.revision}"
             )
-        self._assert_no_active_stage()
+        self._assert_no_active_stage(parallel_batch_studies)
         allowed = {
             "ligand_source", "output_directory", "analysis", "representatives",
             "cluster_rmsd", "exploratory_use_approved", "stop_on_error",
@@ -1595,7 +1598,7 @@ class ProtocolWorkflowRunner:
         unknown = set(payload) - allowed
         if unknown:
             raise ValueError(f"Unknown screening options: {', '.join(sorted(unknown))}")
-        cpu = payload.get('cpu')
+        cpu = 1 if parallel_batch_cpu else payload.get('cpu')
         if cpu is not None and (type(cpu) is not int or not 0 <= cpu <= 1024):
             raise ValueError('CPU threads must be an integer from 0 to 1024 (0 means engine automatic)')
         if not payload.get("ligand_source") or not payload.get("output_directory"):
@@ -1620,6 +1623,8 @@ class ProtocolWorkflowRunner:
             gnina_available=plan.get("gnina_available", False),
             boltz_available=plan.get("boltz_available", False),
         )
+        if parallel_batch_cpu and (plan["engine"] != "vina" or pose_ranking not in {"engine", "gnina"}):
+            raise ValueError("Parallel batch jobs require CPU Vina with engine scores or GNINA ranking.")
         predict_affinity = payload.get("boltz_affinity", False)
         if type(predict_affinity) is not bool:
             raise ValueError("Boltz-2 affinity must be selected explicitly")
@@ -1653,12 +1658,16 @@ class ProtocolWorkflowRunner:
             selection_path = selection_root / f"ligand-selection-{uuid4().hex}.json"
             selection_path.write_text(json.dumps(payload["ligand_selection"], indent=2) + "\n")
             command += ["--ligand-selection", str(selection_path)]
+        environment = {**os.environ, 'DOCKING_UNIVERSAL_CPU': str(cpu)} if cpu is not None else None
+        if parallel_batch_cpu:
+            environment.update(DOCKING_UNIVERSAL_GNINA_CPU_ONLY="1", OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1",
+                               MKL_NUM_THREADS="1", VECLIB_MAXIMUM_THREADS="1")
         process = ProcessRequest(
             command=tuple(command), cwd=output.parent,
             # Isolated execution override: all nested docking children inherit
             # it and record the resolved count/source in their run manifests.
             # Never mutate the host environment or the reusable protocol.
-            environment={**os.environ, 'DOCKING_UNIVERSAL_CPU': str(cpu)} if cpu is not None else None,
+            environment=environment,
             # The legacy screen runner requires a nonexistent output root for
             # a new study. Keep host-owned launch logs beside it so JobService
             # does not accidentally create the study directory first.
@@ -1685,7 +1694,7 @@ class ProtocolWorkflowRunner:
                         output, int(plan["total_docking_jobs"]),
                     ),
                     request_id=request_id, expected_revision=expected_revision,
-                    on_job_persisted=job_persisted,
+                    on_job_persisted=job_persisted, batch_lease=batch_lease,
                 )
                 self._register_screening_outputs(study_id, output, result.status.value)
             except Exception as exc:
@@ -1696,15 +1705,34 @@ class ProtocolWorkflowRunner:
                 with self._guard:
                     self._cancellations.pop(study_id, None)
                     self._threads.pop(study_id, None)
+                    if batch_lease is not None and not self._threads:
+                        batch_lease.__exit__(None, None, None)
+                        self._batch_lease = None
 
         output.parent.mkdir(parents=True, exist_ok=True)
         thread = threading.Thread(target=work, name=f"du-screen-{study_id}", daemon=True)
+        batch_lease = None
         with self._guard:
-            if self._threads:
+            if study_id in self._threads or self._threads.keys() - parallel_batch_studies:
                 raise ActiveStageError("Another scientific workflow is already running")
+            if parallel_batch_cpu:
+                if self._batch_lease is None:
+                    from .jobs import _ScientificJobLease
+                    # Both workers belong to this host's queue. Retain exclusive
+                    # workspace ownership until the last one registers its outputs.
+                    self._batch_lease = _ScientificJobLease(self.controller.store).__enter__()
+                batch_lease = self._batch_lease
             self._cancellations[study_id] = cancellation
             self._threads[study_id] = thread
-            thread.start()
+            try:
+                thread.start()
+            except RuntimeError:
+                self._cancellations.pop(study_id)
+                self._threads.pop(study_id)
+                if batch_lease is not None and not self._threads:
+                    batch_lease.__exit__(None, None, None)
+                    self._batch_lease = None
+                raise
         if not persisted.wait(45):
             raise RuntimeError('Screening startup is taking longer than expected. Check the study status before retrying; startup may still complete.')
         if 'job_id' not in start_result:
@@ -1806,9 +1834,11 @@ class ProtocolWorkflowRunner:
         for worker in workers:
             worker.join(max(0.0, deadline - time.monotonic()))
 
-    def _assert_no_active_stage(self) -> None:
+    def _assert_no_active_stage(self, parallel_batch_studies: frozenset[str] = frozenset()) -> None:
         for state in self.controller.store.list_studies():
-            if state.active_job:
+            job = state.active_job
+            if job and not (state.study_id in parallel_batch_studies and job.stage == "screening"
+                            and job.request_id and job.request_id.startswith("batch-")):
                 raise ActiveStageError(
                     f"Study {state.study_id} already has an active stage: {state.active_job.stage}"
                 )
@@ -1816,7 +1846,7 @@ class ProtocolWorkflowRunner:
         # releases the serialized slot. Finish that short cleanup before a new
         # request, never overlap scientific workers or join under their lock.
         with self._guard:
-            finishing=list(self._threads.values())
+            finishing = [worker for study_id, worker in self._threads.items() if study_id not in parallel_batch_studies]
         for thread in finishing:
             if thread is not threading.current_thread() and thread.is_alive():
                 thread.join(timeout=.5)
