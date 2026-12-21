@@ -252,8 +252,13 @@ elif out.parent.name == 'receptor-001':
             self.assertEqual(request("batch_screening_stop", "stop-parallel-running", {"job_id": first["id"]}).status,
                              "applied")
             self.wait_for(lambda state: not state.active_job)
-            queue.tick()
-            stopped, _, continuing, _ = queue.status()["rows"][-4:]
+            deadline = time.monotonic() + 5
+            while True:
+                queue.tick()
+                stopped, _, continuing, _ = queue.status()["rows"][-4:]
+                if stopped["status"] != "stopping" or time.monotonic() >= deadline:
+                    break
+                time.sleep(0.03)
             self.assertEqual(stopped["status"], "cancelled")
             self.assertEqual((continuing["status"], continuing["job_id"]), ("running", third["job_id"]))
             self.assertEqual(Path(third["output"]).parent.name, "receptor-002")
