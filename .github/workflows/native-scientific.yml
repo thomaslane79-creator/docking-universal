@@ -23,10 +23,14 @@ on:
       - libexec/docking-universal-prepare-native.py
       - libexec/docking-universal-application-host.py
       - libexec/docking_universal/host.py
+      - libexec/docking_universal/jobs.py
       - libexec/docking_universal/orchestration.py
+      - libexec/docking_universal/services/batch_screening.py
+      - libexec/docking_universal/gui/batch_screening.py
       - libexec/docking_universal/processes.py
       - libexec/docking_universal/state.py
       - tests/test_state_transactions.py
+      - tests/test_screening_workflow.py
       - libexec/docking_universal/vina_cli.py
       - libexec/docking_universal_dock.py
       - validation/native_windows_vina.py
@@ -125,6 +129,13 @@ jobs:
             ${{ runner.temp }}/du-native-scientific/solve.stderr.log
             ${{ runner.temp }}/du-native-scientific/probe.stdout.json
             ${{ runner.temp }}/du-native-scientific/probe.stderr.log
+      - name: Verify parallel batch cancellation and retry on native Windows
+        shell: powershell
+        run: |
+          $scientific = "$env:RUNNER_TEMP\du-native-scientific\Native scientific test\scientific"
+          $env:PYTHONPATH = "$env:GITHUB_WORKSPACE\libexec"
+          & "$env:CONDA\Scripts\conda.exe" run --no-capture-output --prefix $scientific python -m unittest -v tests.test_screening_workflow.ScreeningWorkflowTests.test_batch_pairs_keep_their_protocol_and_stop_separately tests.test_screening_workflow.ScreeningWorkflowTests.test_batch_retry_keeps_history_and_reuses_the_reviewed_inputs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
       - name: Rehearse native public receptor preparation through docking and reports
         shell: powershell
         run: |

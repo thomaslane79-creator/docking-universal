@@ -1229,6 +1229,30 @@ class DesktopWorkspaceTests(unittest.TestCase):
         self.assertEqual(len(switched), 1)
         self.assertIn('unavailable', queue.notice.text())
 
+    def test_batch_parallel_checkbox_requests_cpu_parallelism(self):
+        from unittest.mock import Mock
+
+        from PyQt6.QtTest import QTest
+        from docking_universal.gui.batch_screening import BatchScreeningDialog
+        from docking_universal.gui.qt import QtCore
+
+        client = Mock()
+        dialog = BatchScreeningDialog(client, "desktop", parent=self.window)
+        self.addCleanup(dialog.close)
+        self.assertFalse(dialog.parallel_cpu.isChecked())
+        for enabled in (True, False):
+            client.request.reset_mock()
+            client.request.return_value = {"result": {"queue": {
+                "paused": False, "parallel_cpu": enabled, "rows": [],
+            }}}
+            QTest.mouseClick(dialog.parallel_cpu, QtCore.Qt.MouseButton.LeftButton,
+                             pos=QtCore.QPoint(8, dialog.parallel_cpu.height() // 2))
+            deadline = time.monotonic() + 2
+            while dialog._task is not None and time.monotonic() < deadline:
+                QTest.qWait(10)
+            client.request.assert_called_once_with("desktop", "batch_screening_parallelism", {"parallel_cpu": enabled})
+            self.assertEqual(dialog.parallel_cpu.isChecked(), enabled)
+
     def test_batch_retry_button_requests_the_selected_attempt(self):
         from unittest.mock import Mock
 
